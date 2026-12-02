@@ -64,7 +64,7 @@ jobs:
       target: ${{ steps.sync.outputs.target }}
       branches: ${{ steps.sync.outputs.branches }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 1
@@ -120,14 +120,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.watch.outputs.yacer }}
           path: CoreELEC-yacer
           fetch-depth: 1
           persist-credentials: false
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.MIRROR_REPO }}
           ref: ${{ needs.watch.outputs.candidate }}
@@ -135,7 +135,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -163,7 +163,7 @@ jobs:
       matrix:
         branch: ${{ fromJSON(needs.watch.outputs.branches) }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.branch }}
           path: CoreELEC-yacer
@@ -174,7 +174,7 @@ jobs:
         id: pin
         run: echo "sha=$(tr -d '[:space:]' < CoreELEC-yacer/coreelec.pin)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.MIRROR_REPO }}
           ref: ${{ needs.watch.outputs.target }}
@@ -185,7 +185,7 @@ jobs:
       # The tree the branch's stacks were written against, to name the
       # upstream commits behind a failure. Without it the failures are still
       # all listed, only not explained.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.pin.outputs.sha != needs.watch.outputs.target
         continue-on-error: true
         with:
@@ -195,11 +195,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/yacer-patch-stack
           key: yacer-histories-${{ github.run_id }}-${{ strategy.job-index }}
@@ -227,7 +227,7 @@ jobs:
     needs: [watch, apply, tests]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.watch.outputs.yacer }}
           sparse-checkout: scripts

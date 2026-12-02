@@ -62,7 +62,7 @@ jobs:
       # The layout the test tooling expects: the mirror and our branch side by
       # side, the way the two worktrees sit on a workstation. Our branch first:
       # it names the CoreELEC commit to test against.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.yacer || '' }}
           path: CoreELEC-yacer
@@ -82,7 +82,7 @@ jobs:
           echo "sha=$ce" >> "$GITHUB_OUTPUT"
           echo "coreelec ${ce:0:10}${GIVEN:+ (candidate)}"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ env.MIRROR_REPO }}
           ref: ${{ steps.mirror.outputs.sha }}
@@ -92,7 +92,7 @@ jobs:
 
       # Pin the interpreter rather than taking whatever the image ships: the
       # harness uses tarfile extraction filters, whose default changed in 3.14.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -111,7 +111,7 @@ jobs:
       # 42 MB, and it never changes for a given pin. The epoch is here to
       # invalidate every entry at once if a cached archive is ever bad.
       - name: Cache the pinned Kodi archive
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: CoreELEC/sources/kodi
           key: kodi-source-v1-${{ steps.pin.outputs.pin }}
@@ -260,7 +260,7 @@ jobs:
 
       - name: Upload the report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-results-${{ github.run_attempt }}
           path: ${{ runner.temp }}/results.xml
