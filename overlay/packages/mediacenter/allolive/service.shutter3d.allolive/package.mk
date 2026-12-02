@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 PKG_NAME="service.shutter3d.allolive"
-PKG_VERSION="0.1.15"
-PKG_SHA256="cd9270001ad97b2df7c3e335216a4582c41409b641787c32b97385d814493069"
+PKG_VERSION="0.1.17"
+PKG_SHA256="a7663da9166a3607b6f18bc915b24535d60ce9566e8d51f908330a82ba2e7934"
 PKG_LICENSE="PolyForm-Noncommercial-1.0.0"
 PKG_SITE="https://github.com/allolive/kodi_addons"
 PKG_URL="https://github.com/allolive/kodi_addons/releases/download/ce22/${PKG_NAME}-${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.zip"
