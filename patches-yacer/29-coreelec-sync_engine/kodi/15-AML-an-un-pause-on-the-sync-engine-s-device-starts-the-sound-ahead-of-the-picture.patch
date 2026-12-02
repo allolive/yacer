@@ -1,0 +1,402 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 15:00:00 -0500
+Subject: [PATCH] AML: an un-pause on the sync engine's device starts the sound
+ ahead of the picture
+
+The owner's decision: a resume starts with an audio lead-in. On an un-pause
+the engine plays the end of the sound already heard again (its history,
+L = YSE_LEADIN_MS, 500 ms by default) while the picture holds, and the
+picture moves as the lead-in reaches where the clock stopped.
+
+The timed start (yse_shm.h page proto 2, agreed with the engine): with the
+clock still stopped, Kodi asks on the page (start_kind UNPAUSE, start_seq
+one more; the start fields outside the seqlock, the number written last),
+and the engine answers in /run/yse/start (one answer per request, written
+whole) with the CLOCK_MONOTONIC_RAW instant at which its first held frame
+is told. The player restarts the clock at once, moved so that it reads
+where it stopped at that instant: it runs meanwhile over the sound played
+again, the subtitles of that span shown again with it, and the picture
+holds, the frames before the stop having been shown before it. Nothing
+waits on the instant itself, so a late wake costs nothing, and the delay
+the engine tells from then puts the first written sample on the clock
+exactly (ActiveAE measures no error).
+
+Kodi waits for the answer for the lead-in configured (leadin_cfg_ms, in
+the answer file from the core's start): an answer later than that could
+not have its lead-in heard in full. With none, or without a stream open on
+the engine's device (the ALSA sink says when it opens and closes one there),
+the clock starts at once as before, and the restart the page then gives
+wins over a late answer.
+
+Shared code, kept to one generic accessor and its use: only the player
+restarts the master clock, ahead of the stream players, so the player asks
+the platform through CProcessInfo (SetTimedResume / GetTimedResume, as the
+presentation phase is asked) with the clock still stopped, and moves the
+clock it restarts by the answer. The request, the answer and the wait are
+AML code (AMLSyncEngine); the AML codec offers the un-pause while it lives.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index 9bea134..3e25d3a 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -871,6 +871,8 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+   device = snd_pcm_name(m_pcm);
+   m_device = device;
+   m_engine = engine;
++  if (m_engine)
++    AMLSyncEngine::SetEngineStreamOpen(true);
+ 
+   CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Opened device \"{}\"", device);
+ 
+@@ -1193,6 +1195,8 @@ bool CAESinkALSA::InitializeSW(const ALSAConfig &inconfig)
+ void CAESinkALSA::Deinitialize()
+ {
+   m_heldPrepared = false;
++  if (std::exchange(m_engine, false))
++    AMLSyncEngine::SetEngineStreamOpen(false);
+   if (m_pcm)
+   {
+     Stop();
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 0ecb63e..476730d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2340,12 +2340,15 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+           CAMLGenlock::ResetPlacement();
+         return phase;
+       });
++  // an un-pause on the sync engine's device starts the sound ahead of the picture
++  m_processInfo.SetTimedResume([] { return AMLSyncEngine::TimedUnpause(); });
+ }
+ 
+ 
+ CAMLCodec::~CAMLCodec()
+ {
+   m_processInfo.SetPresentationPhase(nullptr);
++  m_processInfo.SetTimedResume(nullptr);
+   delete am_private;
+   am_private = NULL;
+   delete m_dll, m_dll = NULL;
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+index f3f91ff..b576520 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+@@ -134,6 +134,25 @@ public:
+     return m_presentationPhase(clock, pts);
+   }
+ 
++  // Leaving a pause, a platform whose output can start the sound ahead of the
++  // picture (the end of what was heard, played again) says, with the clock still
++  // stopped, how long from now until the clock should read what it stopped at,
++  // in microseconds; the clock runs meanwhile over the sound played again. None:
++  // the clock starts at once. Asked on the player's thread, which waits for it.
++  using TimedResume = std::function<std::optional<double>()>;
++  void SetTimedResume(TimedResume resume)
++  {
++    std::unique_lock lock(m_timedResumeLock);
++    m_timedResume = std::move(resume);
++  }
++  std::optional<double> GetTimedResume() const
++  {
++    std::unique_lock lock(m_timedResumeLock);
++    if (!m_timedResume)
++      return std::nullopt;
++    return m_timedResume();
++  }
++
+   virtual bool AllowDTSHDDecode();
+   virtual bool WantsRawPassthrough() { return false; }
+ 
+@@ -236,6 +255,8 @@ protected:
+   std::atomic<double> m_audioSyncError{DVD_NOPTS_VALUE};
+   mutable std::mutex m_presentationPhaseLock;
+   PresentationPhase m_presentationPhase;
++  mutable std::mutex m_timedResumeLock;
++  TimedResume m_timedResume;
+   static std::mutex& AudioFlushLock()
+   {
+     static std::mutex lock;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 372ffce..91aba64 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4159,6 +4159,7 @@ void CVideoPlayer::HandleMessages()
+     {
+       const auto msg = std::static_pointer_cast<CDVDMsgPlayerSetSpeed>(pMsg);
+       const int speed = msg->GetSpeed();
++      const bool unpause = m_playSpeed == DVD_PLAYSPEED_PAUSE && speed == DVD_PLAYSPEED_NORMAL;
+ 
+       // correct our current clock, as it would start going wrong otherwise
+       if (m_State.timestamp > 0)
+@@ -4227,7 +4228,18 @@ void CVideoPlayer::HandleMessages()
+ 
+       m_srcUnderrunHold = false;
+       m_caching = CACHESTATE_DONE;
++      // Leaving a pause, the output may play the end of what was heard again
++      // ahead of the picture: the clock then reaches where it stopped as that
++      // ends, running meanwhile over the sound played again (a frame before the
++      // stop was shown before it, so the picture holds). Asked with the clock
++      // still stopped. Only the player restarts the master clock, ahead of the
++      // stream players: no platform code can.
++      const double stoppedAt = m_clock.GetClock();
++      const std::optional<double> resumeIn =
++          unpause ? m_processInfo->GetTimedResume() : std::nullopt;
+       m_clock.SetSpeed(speed);
++      if (resumeIn)
++        m_clock.Discontinuity(stoppedAt, m_clock.GetAbsoluteClock() + *resumeIn);
+       m_VideoPlayerAudio->SetSpeed(speed);
+       m_VideoPlayerVideo->SetSpeed(speed);
+       m_streamPlayerSpeed = speed;
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index e783037..01dd60f 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "utils/log.h"
+ 
++#include <algorithm>
+ #include <cerrno>
+ #include <cmath>
+ #include <cstring>
+@@ -487,7 +488,8 @@ void CPageWriter::Write(F&& f)
+   f(next);
+   volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(m_page);
+   const uint32_t* src = reinterpret_cast<const uint32_t*>(&next);
+-  for (size_t i = offsetof(Page, flush_gen) / 4; i < sizeof(Page) / 4; ++i)
++  // up to the timed start's fields, which are not under the seqlock
++  for (size_t i = offsetof(Page, flush_gen) / 4; i < offsetof(Page, start_seq) / 4; ++i)
+     dst[i] = src[i];
+   __atomic_store_n(&m_page->seq, s + 2, __ATOMIC_RELEASE);
+ }
+@@ -569,4 +571,106 @@ std::optional<Page> CPageWriter::Read() const
+   return std::nullopt;
+ }
+ 
++uint32_t CPageWriter::RequestStart(StartKind kind, uint64_t frame)
++{
++  std::unique_lock lock(m_write);
++  if (!m_page)
++    return 0;
++  m_page->start_kind = kind;
++  m_page->start_frame = frame;
++  uint32_t seq = __atomic_load_n(&m_page->start_seq, __ATOMIC_RELAXED) + 1;
++  if (seq == 0)
++    seq = 1; // 0 is never asked
++  __atomic_store_n(&m_page->start_seq, seq, __ATOMIC_RELEASE);
++  return seq;
++}
++
++std::optional<StartAnswer> ReadStartAnswer(const std::string& path)
++{
++  const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0)
++    return std::nullopt;
++  StartAnswer a{};
++  const ssize_t n = pread(fd, &a, sizeof(a), 0);
++  close(fd);
++  if (n != static_cast<ssize_t>(sizeof(a)) || a.magic != START_MAGIC || a.proto != START_PROTO)
++    return std::nullopt;
++  return a;
++}
++
++namespace
++{
++int64_t RawNowNs()
++{
++  struct timespec ts{};
++  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
++  return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
++}
++
++std::atomic<bool> engineStreamOpen{false};
++} // namespace
++
++std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
++                                           const std::string& path)
++{
++  if (seq == 0)
++    return std::nullopt;
++  for (;;)
++  {
++    // written whole (tmp and rename): a read is one answer or the last one
++    if (const auto a = ReadStartAnswer(path); a && a->seq == seq)
++      return a;
++    const int64_t left = deadlineRawNs - RawNowNs();
++    if (left <= 0)
++      return std::nullopt;
++    // the core answers on its tick (1 ms): polled at half of it
++    struct timespec step{0, static_cast<long>(std::min<int64_t>(left, 500'000))};
++    nanosleep(&step, nullptr);
++  }
++}
++
++void SetEngineStreamOpen(bool open)
++{
++  engineStreamOpen.store(open);
++}
++
++bool EngineStreamOpen()
++{
++  return engineStreamOpen.load();
++}
++
++std::optional<int64_t> StartAnswerWaitNs(const std::string& path)
++{
++  const auto a = ReadStartAnswer(path);
++  if (!a)
++    return std::nullopt;
++  return static_cast<int64_t>(a->leadin_cfg_ms) * 1'000'000;
++}
++
++std::optional<double> TimedUnpause(const std::string& startPath)
++{
++  if (!EngineStreamOpen())
++    return std::nullopt;
++  const auto wait = StartAnswerWaitNs(startPath);
++  if (!wait)
++    return std::nullopt;
++  // the stop frame is the engine's own: it soft-held there
++  const uint32_t seq = CPageWriter::GetInstance().RequestStart(START_UNPAUSE, 0);
++  const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
++  if (!a)
++  {
++    if (seq)
++      CLog::Log(LOGWARNING, "AMLSyncEngine: no answer to un-pause {}: the clock starts at once", seq);
++    return std::nullopt;
++  }
++  const int64_t in = a->at_ns - RawNowNs();
++  CLog::Log(LOGDEBUG, "AMLSyncEngine: un-pause {}: {} ms replayed, the clock reaches the stop in {:.3f} ms",
++            seq, a->leadin_ms, in / 1e6);
++  // with nothing to replay (a cut left none) the answer still places the
++  // first held frame, and the clock starts on it
++  if (in <= 0)
++    return std::nullopt;
++  return in / 1e3;
++}
++
+ } // namespace AMLSyncEngine
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 2dca20a..bda7c9c 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -65,14 +65,26 @@ constexpr const char* ENGINE_CTL = "hw:CARD=YSE";
+ constexpr const char* CODEC_CONTROL = "Audio Codec";
+ 
+ 
+-//! \brief The player page (yse_shm.h struct yse_kpage, proto 1). Kodi writes it,
++//! \brief The player page (yse_shm.h struct yse_kpage, proto 2). Kodi writes it,
+ //! under a seqlock; the engine reads it for the landing and its ALSA plugin, in
+ //! this process, for the flush and generation marks. Created once, never
+ //! removed: a reader keeps its mapping across a Kodi restart.
+ constexpr const char* PAGE_DIR = "/run/yse";
+ constexpr const char* PAGE_PATH = "/run/yse/page";
+ constexpr uint32_t PAGE_MAGIC = 0x31475059; // "YPG1"
+-constexpr uint32_t PROTO = 1;
++constexpr uint32_t PROTO = 2;
++
++//! \brief What a timed start asks of the engine (yse_shm.h enum yse_start_kind).
++enum StartKind : uint32_t
++{
++  START_NONE = 0,
++  //! an un-pause: the engine replays the end of the sound already heard
++  //! before the stop, then goes on from it
++  START_UNPAUSE = 1,
++  //! a start from a saved spot: client frame 0 of the new stream, the
++  //! lead-in written ahead of the spot
++  START_SPOT = 2,
++};
+ 
+ enum SyncState : uint32_t
+ {
+@@ -101,6 +113,11 @@ struct Page
+   int64_t pair_raw_ns;
+   int64_t err_k_us;
+   uint64_t pub_count;
++  //! proto 2, the timed start, outside the seqlock: start_kind and
++  //! start_frame are written first, start_seq last with release ordering
++  uint32_t start_seq; //!< one more per request; 0 = never asked (atomic builtins only)
++  uint32_t start_kind;
++  uint64_t start_frame;
+ };
+ 
+ static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
+@@ -111,7 +128,8 @@ static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
+                   offsetof(Page, clock_raw_ns) == 64 && offsetof(Page, clock_speed) == 72 &&
+                   offsetof(Page, pair_mono_ns) == 80 && offsetof(Page, pair_raw_ns) == 88 &&
+                   offsetof(Page, err_k_us) == 96 && offsetof(Page, pub_count) == 104 &&
+-                  sizeof(Page) == 112,
++                  offsetof(Page, start_seq) == 112 && offsetof(Page, start_kind) == 116 &&
++                  offsetof(Page, start_frame) == 120 && sizeof(Page) == 128,
+               "struct yse_kpage, as yse_shm.h lays it out");
+ 
+ //! \brief The frame on screen and the master clock, as the page carries them:
+@@ -307,6 +325,10 @@ public:
+   //! \brief A consistent copy, for tests and logging.
+   std::optional<Page> Read() const;
+ 
++  //! \brief Asks the engine for a timed start, with the clock still stopped:
++  //! the request's number, which the answer carries (0: no page).
++  uint32_t RequestStart(StartKind kind, uint64_t frame);
++
+ private:
+   template<typename F>
+   void Write(F&& f);
+@@ -317,4 +339,54 @@ private:
+   std::atomic<int64_t> m_aimNs{0};
+ };
+ 
++//! \brief The engine's answer to a timed start (yse_shm.h struct
++//! yse_start_answer): /run/yse/start, written whole, one per request.
++constexpr const char* START_PATH = "/run/yse/start";
++constexpr uint32_t START_MAGIC = 0x31545359; // "YST1"
++constexpr uint32_t START_PROTO = 1;
++
++struct StartAnswer
++{
++  uint32_t magic;
++  uint32_t proto;
++  uint32_t seq; //!< the request answered
++  uint32_t leadin; //!< client frames replayed ahead of the start frame
++  int64_t at_ns; //!< CLOCK_MONOTONIC_RAW: when the start frame plays, as the delay tells it
++  uint32_t leadin_ms; //!< the lead-in as played
++  uint32_t leadin_cfg_ms; //!< the lead-in configured (YSE_LEADIN_MS), from the core's start
++};
++
++static_assert(offsetof(StartAnswer, seq) == 8 && offsetof(StartAnswer, leadin) == 12 &&
++                  offsetof(StartAnswer, at_ns) == 16 && offsetof(StartAnswer, leadin_ms) == 24 &&
++                  sizeof(StartAnswer) == 32,
++              "struct yse_start_answer, as yse_shm.h lays it out");
++
++//! \brief The answer in the file, if it is one (magic and proto checked).
++std::optional<StartAnswer> ReadStartAnswer(const std::string& path = START_PATH);
++
++//! \brief How long a timed start waits for the engine's answer: the lead-in
++//! configured (leadin_cfg_ms, in the answer file from the core's start). An answer
++//! later than that could not have its lead-in heard in full, and waiting
++//! longer would hold the resume back by more than the lead-in itself. With no
++//! answer the clock starts at once, and the start the page then gives wins
++//! over a late answer. None: no engine, or one without timed starts.
++std::optional<int64_t> StartAnswerWaitNs(const std::string& path = START_PATH);
++
++//! \brief Waits for the answer to request \p seq until \p deadlineRawNs
++//! (CLOCK_MONOTONIC_RAW): none if it does not come.
++std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
++                                           const std::string& path = START_PATH);
++
++//! \brief Whether a player stream is open on the engine's device now (the
++//! ALSA sink says so when it opens and closes one there).
++void SetEngineStreamOpen(bool open);
++bool EngineStreamOpen();
++
++//! \brief An un-pause on the engine's device, asked with the clock still
++//! stopped: the delay, in microseconds from now, until the clock should read
++//! what it stopped at (the engine's first held frame is told then), the
++//! engine replaying the sound already heard meanwhile. None where there is no
++//! engine stream or no answer: the clock then starts at once.
++std::optional<double> TimedUnpause(const std::string& startPath = START_PATH);
++
+ } // namespace AMLSyncEngine

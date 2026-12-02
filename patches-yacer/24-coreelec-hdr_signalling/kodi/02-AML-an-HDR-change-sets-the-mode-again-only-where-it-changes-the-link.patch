@@ -16,12 +16,9 @@ The force is now kept where the HDR type does decide the link: Dolby
 Vision on either side, or a conversion the user set (the VS10 modes and
 the forced SDR/HDR output).
 
-The same rule covers frame-sequential 3D in HFR VRR, where Kodi learns a
-film's HDR type from its first configured picture, a moment after the
-stereo mode has entered HFR VRR: an HDR10 film no longer sets 1080p165 a
-second time 0.3 s later, resetting the TV, the eARC link and the
-receiver once more. The 3D output patches carried that as a special
-case of their own.
+The rule holds for a 3D film too: Kodi learns its HDR type from its first
+configured picture, a moment after the frame-packed mode is set, and an
+HDR10 film does not force that mode a second time.
 
 The HDR type is recorded as soon as it is judged, so the next change is
 judged from it whether the window was kept or made again.
@@ -29,7 +26,7 @@ judged from it whether the window was kept or made again.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
-index 887ea3c..03d7b50 100644
+index fedfca4..d885809 100644
 --- a/xbmc/utils/AMLUtils.cpp
 +++ b/xbmc/utils/AMLUtils.cpp
 @@ -415,6 +415,20 @@ AMLVideoOutput aml_video_output(const CDVDStreamInfo& source)
@@ -66,19 +63,19 @@ index 08b206d..374d123 100644
  int aml_amdv_wait(StreamHdrType hdrType);
  void aml_set_3d_video_mode(unsigned int mode, bool framepacking_support, int view_mode);
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-index 4b65208..1c528d4 100644
+index 6596efb..c407621 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-@@ -125,7 +125,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+@@ -143,7 +143,7 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
    bool nativeGUI = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DISABLEGUISCALING);
  
    StreamHdrType hdrType = CServiceBroker::GetWinSystem()->GetGfxContext().GetHDRType();
 -  bool force_mode_switch_by_hdr = (m_hdrType != hdrType);
 +  bool force_mode_switch_by_hdr = aml_hdr_change_needs_mode_set(m_hdrType, hdrType);
-   // Without HDMI 3D, a stereo mode changes the output only by entering or
-   // leaving HFR VRR.
-   bool force_mode_switch_by_stereo_mode =
-@@ -148,6 +148,8 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+   // 3D on a VRR display: whether the drivers emulate now, read once here
+   const bool fs3d_emulating =
+       m_amlDisplay->aml_display_3d_emulated() && m_amlDisplay->aml_fs3d_emulating();
+@@ -206,6 +206,8 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
  
    const std::string new_hdrStr = CStreamDetails::HdrTypeToString(hdrType);
    const std::string old_hdrStr = CStreamDetails::HdrTypeToString(m_hdrType);
@@ -87,7 +84,7 @@ index 4b65208..1c528d4 100644
    CLog::Log(LOGDEBUG,
              "CWinSystemAmlogicGLESContext::{}: "
              "m_bWindowCreated: {}, "
-@@ -237,7 +239,6 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+@@ -269,7 +271,6 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
      CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: force mode switch", __FUNCTION__);
  
    // refresh backup data

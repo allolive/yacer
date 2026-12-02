@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, the GUI at its own size after a
+ stop
+
+Box test: after a 3D film's stop the menus showed as top and bottom. Kodi's
+stop sets the desktop resolution while the stereo mode is still hardware
+based, and GraphicContext sizes it as two stacked eyes (1080p60 as a
+1920x2160 surface). The window was made at that size; when the stereo mode
+went off, the mode was the same and 18_60 kept the window, so a 2160-tall
+GUI stayed squeezed into 1080.
+
+- With the drivers' emulation, hardware based on a mode that is not frame
+  packed is that 2D mode at its own size (the listed resolution of the same
+  screen size, rate and scan): the stop's window is made at 1080.
+- A window is kept only where its surface is the size asked for; the mode
+  being the same is not enough. Before 18_60, a second mode set at the
+  stereo change hid this.
+
+- The GUI plane spans the stacked height only on a frame-packed mode
+  (AMLFs3d::PlaneHeight). Hardware based on the stop's 2D desktop had
+  committed a 2160-line plane onto the 1080-line mode: the driver clipped it
+  (the menus looked right) until a TV power-on had it redo the plane, which
+  squeezed the 2160 lines into 1080.
+
+One mode set at the stop stays. All of it applies with the drivers'
+emulation only: a real 3D TV keeps Kodi's surface and plane.
+CreateNewWindow takes the surface from AMLFs3d::SurfaceSize, the mode set
+the plane from AMLFs3d::PlaneHeight, and SurfaceFits decides the window;
+the native tests call those. The listed 2D mode is found by the window
+system's FindListedMode (10_04's), which can now leave the GUI size out.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index f637273..8576dca 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -542,7 +542,7 @@ std::string CAMLDRMUtils::aml_get_drmDevice_modes(void)
+ // set mode of drmDevice
+ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::string mode,
+   const RenderStereoMode stereo_mode, std::string framebuffer_name, bool force_mode_switch,
+-  bool hotplug_mode_switch)
++  bool hotplug_mode_switch, bool fs3d_emulated)
+ {
+   std::unique_lock<CCriticalSection> lock(m_drmSection);
+   bool ret = false;
+@@ -552,7 +552,12 @@ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::strin
+   m_width = res.iWidth;
+   m_height = res.iHeight;
+   m_ScreenWidth = res.iScreenWidth;
+-  m_ScreenHeight = stereo_mode == RenderStereoMode::HARDWAREBASED ? res.iHeight : res.iScreenHeight;
++  // with the drivers' emulation the plane spans the frame-packed height only
++  // on a frame-packed mode; on a 2D mode it never reaches past the screen
++  m_ScreenHeight = AMLFs3d::PlaneHeight(fs3d_emulated,
++                                        stereo_mode == RenderStereoMode::HARDWAREBASED,
++                                        res.dwFlags & D3DPRESENTFLAG_MODE3DFP, res.iHeight,
++                                        res.iScreenHeight);
+ 
+   if (_force_mode_switch)
+   {
+@@ -1326,8 +1331,9 @@ bool CAMLDisplay::set_display_resolution(const RESOLUTION_INFO &res, std::string
+   else
+     CLog::Log(LOGDEBUG, "CAMLDisplay::{}: try to set mode: {}", __FUNCTION__, mode.c_str());
+ 
+-  return m_amlDRMUtils->aml_set_drmDevice_mode(
+-      res, mode, m_stereo_mode, framebuffer_name, force_mode_switch, hotplug_mode_switch);
++  return m_amlDRMUtils->aml_set_drmDevice_mode(res, mode, m_stereo_mode, framebuffer_name,
++                                               force_mode_switch, hotplug_mode_switch,
++                                               aml_display_3d_emulated());
+ }
+ 
+ std::string CAMLDisplay::aml_get_preferred_mode()
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index cb3d598..60f96c4 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -101,9 +101,10 @@ public:
+   void aml_drmDevice_vsync();
+   std::string aml_get_drmDevice_mode();
+   std::string aml_get_drmDevice_modes();
++  //! fs3d_emulated: the drivers emulate frame packing for this sink (AMLFs3d::PlaneHeight)
+   bool aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::string mode,
+     const RenderStereoMode stereo_mode, std::string framebuffer_name, bool force_mode_switch,
+-    bool hotplug_mode_switch);
++    bool hotplug_mode_switch, bool fs3d_emulated = false);
+   int aml_get_drmProperty(std::string name,
+                           unsigned int obj_type,
+                           void* data = nullptr,
+diff --git a/xbmc/windowing/amlogic/AMLFs3d.h b/xbmc/windowing/amlogic/AMLFs3d.h
+index a18911a..dde775c 100644
+--- a/xbmc/windowing/amlogic/AMLFs3d.h
++++ b/xbmc/windowing/amlogic/AMLFs3d.h
+@@ -141,6 +141,55 @@ inline StereoMigration ReadStereoMigration(std::string_view guisettings)
+   return m;
+ }
+ 
++//! Hardware based asked for on a mode that is not frame packed: Kodi sizes
++//! the GUI as two stacked eyes (twice the screen's height plus the blanking)
++//! that a 2D mode can only squeeze. Kodi's stop does that with the desktop
++//! mode, before its stereo mode goes off.
++inline bool StereoDoubledOn2D(bool hardwareBased, bool framePacked, int height, int screenHeight,
++                              int blanking)
++{
++  return hardwareBased && !framePacked && height == screenHeight * 2 + blanking;
++}
++
++//! A GUI surface's size
++struct Size
++{
++  int width = 0;
++  int height = 0;
++};
++
++//! The GUI surface CreateNewWindow makes for a resolution of the size Kodi
++//! asked for: with the drivers' emulation, hardware based on a mode that is
++//! not frame packed (StereoDoubledOn2D) is that 2D mode at its own size
++//! (plain, the listed mode's); anything else as asked.
++inline Size SurfaceSize(bool emulated, bool hardwareBased, bool framePacked, Size asked,
++                        int screenHeight, int blanking, Size plain)
++{
++  if (emulated &&
++      StereoDoubledOn2D(hardwareBased, framePacked, asked.height, screenHeight, blanking))
++    return plain;
++  return asked;
++}
++
++//! The GUI plane's height on the output. Kodi's own rule: the stacked
++//! frame's in hardware based, the screen's otherwise. With the drivers'
++//! emulation, the stacked frame's only on a frame-packed mode: a plane
++//! taller than a 2D mode is clipped while the driver keeps Kodi's commit,
++//! and squeezed into it once the driver redoes the plane (a TV power-on). A
++//! real 3D TV keeps Kodi's rule.
++inline int PlaneHeight(bool emulated, bool hardwareBased, bool framePacked, int height,
++                       int screenHeight)
++{
++  return hardwareBased && (framePacked || !emulated) ? height : screenHeight;
++}
++
++//! The window kept for a resolution only where its surface is that size: the
++//! mode alone being the same leaves a surface made for another size.
++inline bool SurfaceFits(int surfaceWidth, int surfaceHeight, int width, int height)
++{
++  return surfaceWidth == width && surfaceHeight == height;
++}
++
+ //! Between two films, the 3D the first was shown in is held for the next one
+ //! (the driver's fs3d_hold) while the player plays, its decoder closed (or
+ //! the next one was made) less than 5 s ago, and the next decoder has not
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 960f059..0b28659 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -245,9 +245,7 @@ bool CWinSystemAmlogic::MessagePump()
+   return false;
+ }
+ 
+-namespace
+-{
+-RESOLUTION FindListedMode(const RESOLUTION_INFO& info)
++RESOLUTION CWinSystemAmlogic::FindListedMode(const RESOLUTION_INFO& info, bool sameGuiSize)
+ {
+   if (info.iWidth <= 0 || info.iHeight <= 0 || StringUtils::EqualsNoCase(info.strId, "dummy_l"))
+     return RES_INVALID;
+@@ -255,7 +253,7 @@ RESOLUTION FindListedMode(const RESOLUTION_INFO& info)
+   for (size_t r = RES_CUSTOM; r < settings.ResolutionInfoSize(); r++)
+   {
+     const RESOLUTION_INFO& listed = settings.GetResolutionInfo(r);
+-    if (listed.iWidth == info.iWidth && listed.iHeight == info.iHeight &&
++    if ((!sameGuiSize || (listed.iWidth == info.iWidth && listed.iHeight == info.iHeight)) &&
+         listed.iScreenWidth == info.iScreenWidth && listed.iScreenHeight == info.iScreenHeight &&
+         (listed.dwFlags & D3DPRESENTFLAG_MODEMASK) == (info.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+         std::fabs(listed.fRefreshRate - info.fRefreshRate) < 0.01f)
+@@ -263,7 +261,6 @@ RESOLUTION FindListedMode(const RESOLUTION_INFO& info)
+   }
+   return RES_INVALID;
+ }
+-} // namespace
+ 
+ void CWinSystemAmlogic::HotplugEvent()
+ {
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index f8c1a61..84d02d7 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -111,6 +111,9 @@ public:
+   void MonitorStop();
+ 
+   CAMLDisplay* GetAmlDisplay() const { return m_amlDisplay.get(); }
++  //! the listed mode of the same screen size, scan and rate (and GUI size,
++  //! unless sameGuiSize is false), RES_INVALID if none
++  static RESOLUTION FindListedMode(const RESOLUTION_INFO& info, bool sameGuiSize = true);
+ protected:
+   std::string m_framebuffer_name;
+   bool IsHotplugPending() const { return m_hotplugPending.load(); }
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index c74ae54..49c6253 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -116,6 +116,22 @@ bool CWinSystemAmlogicGLESContext::DestroyWindowSystem()
+   return CWinSystemAmlogic::DestroyWindowSystem();
+ }
+ 
++namespace
++{
++//! The 2D GUI size a hardware-based resolution on a 2D mode was made from:
++//! the listed mode of the same screen size, rate and scan, else the screen's.
++AMLFs3d::Size PlainSize(const RESOLUTION_INFO& res)
++{
++  const RESOLUTION listed = CWinSystemAmlogic::FindListedMode(res, false);
++  if (listed != RES_INVALID)
++  {
++    const RESOLUTION_INFO& info = CDisplaySettings::GetInstance().GetResolutionInfo(listed);
++    return {info.iWidth, info.iHeight};
++  }
++  return {res.iScreenWidth, res.iScreenHeight};
++}
++} // unnamed namespace
++
+ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+                                                bool fullScreen,
+                                                RESOLUTION_INFO& res)
+@@ -149,6 +165,25 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+   bool force_mode_switch_by_fractional_rate = (cur_fractional_rate != fractional_rate);
+   bool force_mode_switch_by_hotplug = m_amlDisplay->GetHotPlug();
+ 
++  // With the drivers' emulation, hardware based on a 2D mode (the desktop
++  // set at a 3D film's stop, before the stereo mode goes off) is that 2D
++  // mode, at its own size: never a surface of two stacked eyes.
++  {
++    const bool hardwareBased = stereo_mode == RenderStereoMode::HARDWAREBASED;
++    const bool framePacked = res.dwFlags & D3DPRESENTFLAG_MODE3DFP;
++    const AMLFs3d::Size asked{res.iWidth, res.iHeight};
++    const AMLFs3d::Size surface = AMLFs3d::SurfaceSize(
++        m_amlDisplay->aml_display_3d_emulated(), hardwareBased, framePacked, asked,
++        res.iScreenHeight, res.iBlanking, hardwareBased && !framePacked ? PlainSize(res) : asked);
++    if (surface.width != asked.width || surface.height != asked.height)
++    {
++      CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: hardware based on a 2D mode: {}x{}",
++                __FUNCTION__, surface.width, surface.height);
++      res.iWidth = surface.width;
++      res.iHeight = surface.height;
++    }
++  }
++
+   // get current used resolution
+   if (!m_amlDisplay->aml_get_native_resolution(&current_resolution))
+   {
+@@ -201,7 +236,9 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+       current_resolution.fRefreshRate == res.fRefreshRate &&
+       (current_resolution.dwFlags & D3DPRESENTFLAG_MODEMASK) ==
+           (res.dwFlags & D3DPRESENTFLAG_MODEMASK) &&
+-      m_bWindowCreated && nativeGUI == m_nativeGUI && !force_mode_switch_by_hdr &&
++      m_bWindowCreated && nativeGUI == m_nativeGUI &&
++      AMLFs3d::SurfaceFits(m_nWidth, m_nHeight, res.iWidth, res.iHeight) &&
++      !force_mode_switch_by_hdr &&
+       !force_mode_switch_by_hotplug && !force_mode_switch_by_fractional_rate &&
+       !force_mode_switch_by_stereo_mode)
+   {

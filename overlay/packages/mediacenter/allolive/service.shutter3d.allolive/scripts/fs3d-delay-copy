@@ -1,0 +1,17 @@
+#!/bin/sh
+
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+# Ours: Kodi no longer has videoscreen.fs3ddelay (the 3D glasses delay moved
+# to service.shutter3d.allolive) and drops it from guisettings.xml when it
+# next saves the file, which can be before the add-on first runs. Before
+# Kodi starts, a file that still holds it is copied once, untouched, to
+# guisettings.xml.fs3d-bak, where the add-on reads it on its first start.
+
+U=${FS3D_USERDATA:-/storage/.kodi/userdata}
+GUI=${U}/guisettings.xml
+COPY=${GUI}.fs3d-bak
+
+[ -f "${COPY}" ] && exit 0
+grep -q 'id="videoscreen.fs3ddelay"' "${GUI}" 2>/dev/null || exit 0
+cp -p "${GUI}" "${COPY}.new" && mv "${COPY}.new" "${COPY}"

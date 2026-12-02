@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 21:00:00 -0500
+Subject: [PATCH] AML: the sync engine's page tells the clock stop and restart
+
+The engine stops the sound where the player's clock stops, and plays what
+it holds from there when the clock runs again. The page only said a new
+generation at a pause: the clock and its speed stayed as the last frame
+published them, and a stopped clock presents no frame, so the stop was
+seen a frame interval late if at all.
+
+CAMLCodec::SetSpeed, where the generation moves, now publishes with it the
+clock as it stands, its CLOCK_MONOTONIC_RAW stamp and its speed: 0 at a
+stop (a pause, the source running dry, the wait for sync after a start or
+a seek), the clock's speed at a restart. The player has stopped or started
+the clock just before the video player is told (measured within 0.6 ms of
+the stop on build 20). The frame fields and the publish count stay as the
+last frame set them. A lost display stops the clock without a speed change
+and publishes nothing: the engine keeps the output then, as the receiver
+needs it to lock again.
+
+The clock is the one the codec is made with: SetSpeed comes before
+OpenDecoder too (the player's wait for sync pauses a stream before its
+first packet, and the decoder opens on that packet), when the codec's
+hints, and the clock in them, are not yet set. CDVDStreamInfo left its
+pClock uninitialised (Clear and Assign do not touch it), so the codec read
+whatever the heap held: build 21 crashed in CAMLCodec::SetSpeed locking a
+clock that was not one, 3 s into a film after another had played. The
+pointer is now null until a stream player sets it.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 2c24bb8..5f07ccb 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -57,6 +57,7 @@
+ #include <sys/poll.h>
+ #include <sys/eventfd.h>
+ #include <chrono>
++#include <cmath>
+ #include <condition_variable>
+ #include <exception>
+ #include <limits>
+@@ -2324,7 +2325,7 @@ static inline int calc_chunk_size(int size)
+ }
+ 
+ /*************************************************************************/
+-CAMLCodec::CAMLCodec(CProcessInfo &processInfo)
++CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+   : m_opened(false)
+   , m_speed(DVD_PLAYSPEED_NORMAL)
+   , m_cur_pts(DVD_NOPTS_VALUE)
+@@ -2332,6 +2333,7 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo)
+   , m_bufferIndex(-1)
+   , m_state(0)
+   , m_processInfo(processInfo)
++  , m_clock(clock)
+ {
+   am_private = new am_private_t();
+   // 3D on a VRR display: a hold for the next film waits for this decoder's layout
+@@ -3830,8 +3832,26 @@ void CAMLCodec::SetSpeed(int speed)
+   // skipped the pause.
+   CAMLLatency::GetInstance().NoteClockDisturbed();
+   m_genlock.Restart();
+-  // a pause, a resume or trick play: the sync engine lands its hold again
+-  AMLSyncEngine::CPageWriter::GetInstance().NewGeneration();
++  // a pause, a resume or trick play: the sync engine lands its hold again. The
++  // player stopped or restarted the clock just before (a pause, the source
++  // running dry, the wait for sync): the page says so now, with the clock as it
++  // stands (speed 0 at a stop), and the engine stops the sound where it stopped.
++  // the clock given at construction: SetSpeed comes before OpenDecoder too (the player's wait
++  // for sync pauses the stream before its first packet), when the hints are not yet set
++  if (CDVDClock* clock = m_clock)
++  {
++    const double nsPerTick = 1e9 / static_cast<double>(CurrentHostFrequency());
++    const int64_t before = CurrentHostCounter();
++    const double clockUs = clock->GetClock();
++    const int64_t after = CurrentHostCounter();
++    AMLSyncEngine::CPageWriter::GetInstance().ClockChanged(
++        std::llround(clockUs),
++        std::llround((static_cast<double>(before) + static_cast<double>(after - before) / 2.0) *
++                     nsPerTick),
++        speed == DVD_PLAYSPEED_PAUSE ? 0.0 : clock->GetClockSpeed());
++  }
++  else
++    AMLSyncEngine::CPageWriter::GetInstance().NewGeneration();
+ 
+   CLog::Log(LOGDEBUG, "CAMLCodec::SetSpeed, speed({:d})", speed);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index c418720..9dab12d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -66,7 +66,9 @@ struct pq_ctrl_s {
+ class CAMLCodec
+ {
+ public:
+-  CAMLCodec(CProcessInfo &processInfo);
++  //! clock: the player's, which outlives the codec; what SetSpeed publishes before the decoder
++  //! opens (its hints, and their clock, come only with OpenDecoder)
++  CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock);
+   virtual ~CAMLCodec();
+ 
+   bool          OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType outputHdrType);
+@@ -213,6 +215,7 @@ private:
+   static int m_pollDevice;
+   static double m_ttd;
+   CProcessInfo &m_processInfo;
++  CDVDClock* const m_clock;
+   CAMLGenlock      m_genlock;
+   int m_decoder_timeout{0};
+   //! Steady: these bound the drain and a decoder that hangs, and the wall clock can step under
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index 6d6ef7b..2f9e02f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -415,7 +415,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+ 
+   m_aspect_ratio = m_hints.aspect;
+ 
+-  m_Codec = std::shared_ptr<CAMLCodec>(new CAMLCodec(m_processInfo));
++  m_Codec = std::shared_ptr<CAMLCodec>(new CAMLCodec(m_processInfo, m_hints.pClock));
+   if (!m_Codec)
+   {
+     CLog::Log(LOGERROR, "{}: Failed to create Amlogic Codec", __MODULE_NAME__);
+diff --git a/xbmc/cores/VideoPlayer/DVDStreamInfo.h b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+index 592e1d4..39f86bb 100644
+--- a/xbmc/cores/VideoPlayer/DVDStreamInfo.h
++++ b/xbmc/cores/VideoPlayer/DVDStreamInfo.h
+@@ -85,7 +85,7 @@ public:
+   std::shared_ptr<AVContentLightMetadata> contentLightMetadata;
+   std::string stereo_mode; // stereoscopic 3d mode
+   AVDOVIDecoderConfigurationRecord dovi{};
+-  CDVDClock *pClock;
++  CDVDClock *pClock{nullptr}; //!< not copied by Assign: the stream players set it
+ 
+   // Dolby Vision profile 8 compatibility IDs 1 and 4 identify HDR10 and HLG
+   // base layers respectively.
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 9da74c9..e8df51f 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -462,6 +462,16 @@ void CPageWriter::NewGeneration()
+   Write([](Page& p) { ++p.gen; });
+ }
+ 
++void CPageWriter::ClockChanged(int64_t clockUs, int64_t clockRawNs, double clockSpeed)
++{
++  Write([clockUs, clockRawNs, clockSpeed](Page& p) {
++    ++p.gen;
++    p.clock_us = clockUs;
++    p.clock_raw_ns = clockRawNs;
++    p.clock_speed = clockSpeed;
++  });
++}
++
+ void CPageWriter::SetSession(bool active)
+ {
+   Write([active](Page& p) { p.session_active = active ? 1 : 0; });
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 3bb05aa..32e2189 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -278,6 +278,12 @@ public:
+   void Flushed();
+   //! \brief A new generation without a flush: a speed change, pause or resume.
+   void NewGeneration();
++  //! \brief The clock stopped (speed 0) or runs again: a new generation with
++  //! the clock as it stands, its CLOCK_MONOTONIC_RAW stamp and its speed,
++  //! published at once. A stop presents no frame to publish it with, and the
++  //! engine stops the sound where the clock stopped. The frame fields and the
++  //! publish count are left as the last frame set them.
++  void ClockChanged(int64_t clockUs, int64_t clockRawNs, double clockSpeed);
+   void SetSession(bool active);
+   //! \brief A new display mode is a new generation too.
+   void SetDisplayMode(uint32_t mode);

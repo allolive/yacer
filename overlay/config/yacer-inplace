@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Rebuild a package in place when only its patches changed (ours, yacer).
+#
+# When a package's stamp changes, scripts/unpack throws its source and build
+# directories away and the build starts again from the tarball: for Kodi that
+# is every one of its ~1,900 build steps, however small the change was. For
+# the packages named in YACER_INPLACE_PKGS the old tree is kept instead:
+#
+#   unpack  extracts and patches a fresh tree exactly as before, then makes the
+#           kept tree identical to it - content, modes, symlinks, deletions -
+#           while leaving the mtime of every file whose content did not change.
+#           The kept build directory comes along, so ninja rebuilds only what
+#           depends on what changed. The changed files are listed for build.
+#   build   keeps that build directory only when nothing else could differ from
+#           a clean build: the package's own files other than patches, the
+#           configure line and flags, the toolchain, and the build stamp of
+#           every package it depends on are what they were when the directory
+#           was configured, and every changed file is one the build graph
+#           tracks (scripts/yacer-inplace.py). Otherwise the directory goes
+#           and the build is the clean one. Either way CMake configures from
+#           scratch, as `cmake --fresh` does, so no cached answer survives.
+#
+# CLEAN=1 / make distclean remove everything, so a clean build is unchanged.
+# YACER_INPLACE=off switches it off: the old tree is cleaned as upstream does.
+# The record of how a build directory was configured is written either way,
+# so the next build with it on can still reuse that directory.
+#
+# Sourced by scripts/unpack and scripts/build (tree-patches/0015).
+
+YACER_INPLACE_PKGS="${YACER_INPLACE_PKGS-kodi}"
+
+yacer_inplace_listed() {
+  [ -n "${YACER_INPLACE_PKGS}" ] && listcontains "${YACER_INPLACE_PKGS}" "${PKG_NAME}"
+}
+
+yacer_inplace_wanted() {
+  [ "${YACER_INPLACE:-on}" != "off" ] || return 1
+  yacer_inplace_listed || return 1
+  command -v rsync >/dev/null 2>&1 || return 1
+  return 0
+}
+
+# scripts/clean removes it with the package (it carries .libreelec-package),
+# and unpack does not take it for an unpacked tree (no .libreelec-unpack).
+yacer_inplace_keepdir() {
+  echo "${PKG_BUILD}.yacer-keep"
+}
+
+# unpack, in place of scripts/clean when the stamp changed: set the old tree
+# aside to be brought up to date once the fresh one is unpacked. Fails - and
+# the caller cleans as usual - when there is nothing worth keeping.
+yacer_inplace_keep() {
+  local dir="${1}" keep
+  yacer_inplace_wanted || return 1
+  [ "${dir}" = "${PKG_BUILD}" ] || return 1           # another version
+  [ -d "${dir}/.${TARGET_NAME}" ] || return 1         # never built for target
+  keep="$(yacer_inplace_keepdir)"
+  rm -rf "${keep}"
+  mv "${dir}" "${keep}" || return 1
+  mv "${keep}/.libreelec-unpack" "${keep}/.yacer-keep-unpack"
+  # a failed unpack puts the old tree back, stamp and all, so the next
+  # attempt finds it just as this one did
+  trap yacer_inplace_restore EXIT
+  build_msg "CLR_UNPACK" "IN PLACE" "${PKG_NAME}: keeping the previous tree and its build directory" "indent"
+  return 0
+}
+
+yacer_inplace_restore() {
+  local rc=$? keep
+  keep="$(yacer_inplace_keepdir)"
+  if [ -d "${keep}" ]; then
+    rm -rf "${PKG_BUILD}"
+    mv "${keep}/.yacer-keep-unpack" "${keep}/.libreelec-unpack"
+    mv "${keep}" "${PKG_BUILD}"
+  fi
+  exit ${rc}
+}
+
+# unpack, once the fresh tree is patched: bring the kept tree to exactly the
+# fresh tree's content and make it the package's tree again.
+yacer_inplace_merge() {
+  local keep bdir list out line kind path n
+  keep="$(yacer_inplace_keepdir)"
+  [ -d "${keep}" ] || return 0
+  bdir=".${TARGET_NAME}"
+  list="${keep}/${bdir}/.yacer-inplace-changed"
+  out="${keep}/${bdir}/.yacer-inplace-rsync"
+
+  # -c compares content, and without -t an unchanged file keeps its mtime
+  # while a changed one gets the time it is written: newer than anything
+  # built from it. --delete removes what the fresh tree no longer has, apart
+  # from the build directory being kept.
+  rsync -rlpc --delete --exclude="/${bdir}/" --out-format='%i %n' \
+    "${PKG_BUILD}/" "${keep}/" >"${out}"
+
+  # %i is 11 characters: ">f+++++++++" new file, ">f..." new content,
+  # ".f...p....." mode only, "cL..." symlink, "*deleting  " removed
+  while IFS= read -r line; do
+    path="${line:12}"
+    case "${line:0:11}" in
+      ">f+++++++++") kind=A ;;
+      ">f"*) kind=M ;;
+      ".f"*) kind=P ;;
+      "cL"* | ">L"* | ".L"*) kind=S ;;
+      "*deleting"*) [ "${path%/}" != "${path}" ] && continue; kind=D ;;
+      *) continue ;;                                   # directories
+    esac
+    case "${path}" in
+      .libreelec-package | .libreelec-unpack | .yacer-keep-unpack) continue ;;
+      # the other build directories (host, init, ...) go, but they are not
+      # sources: their builds start from scratch
+      ".${HOST_NAME}"/* | ".${HOST_NAME}-"*/* | ".${TARGET_NAME}-"*/*) continue ;;
+    esac
+    echo "${kind} ${path}" >>"${list}"
+  done <"${out}"
+  rm -f "${out}"
+  touch "${list}"
+  n=$(wc -l <"${list}")
+
+  rm -rf "${PKG_BUILD}"
+  mv "${keep}" "${PKG_BUILD}"
+  trap - EXIT
+  build_msg "CLR_UNPACK" "IN PLACE" "${PKG_NAME}: ${n} file(s) differ from the last build" "indent"
+}
+
+# Everything calculate_stamp covers except the patches themselves: a change
+# to any of it (package.mk, its scripts, PKG_NEED_UNPACK, ...) is a change
+# the build directory was not configured for. Keep the list in step with
+# calculate_stamp in config/functions.
+yacer_inplace_base_hash() {
+  local stamp
+  stamp="$PKG_DIR $PROJECT_DIR/$PROJECT/patches/$PKG_NAME $PROJECT_DIR/$PROJECT/packages/$PKG_NAME"
+  stamp+=" $PROJECT_DIR/$PROJECT/patches-yacer/$PKG_NAME"
+  [ -n "$DEVICE" ] && stamp+=" $PROJECT_DIR/$PROJECT/devices/$DEVICE/patches/$PKG_NAME"
+  [ -n "$PKG_NEED_UNPACK" ] && stamp+=" $PKG_NEED_UNPACK"
+  {
+    find -L ${stamp} -type f -not -name '.*' 2>/dev/null | sed "s|^${ROOT}/||" | LC_ALL=C sort -u |
+      { grep -Ev '/patches(-yacer)?/(.*/)?[^/]*\.patch(\.[^/]*)?$' || true; } |
+      (cd "${ROOT}" && xargs -r -d '\n' sha256sum)
+    echo "PKG_STAMP ${PKG_STAMP}"
+    echo "PKG_STAMP_VAR ${PKG_STAMP_VAR}"
+  } | sha256sum | cut -d" " -f1
+}
+
+# What the build directory was configured from, one fact per line so a
+# mismatch can say which one moved.
+yacer_inplace_key() {
+  local v p
+  echo "base $(yacer_inplace_base_hash)"
+  echo "version ${PKG_VERSION}"
+  echo "build_with_debug ${BUILD_WITH_DEBUG}"
+  echo "cmake ${TARGET_CMAKE_OPTS} ${PKG_CMAKE_OPTS_TARGET}" | tr -s ' \t\n' ' '
+  echo
+  for v in CC CXX CPP LD AS AR NM RANLIB OBJCOPY OBJDUMP STRIP \
+    CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS \
+    PKG_CONFIG PKG_CONFIG_PATH PKG_CONFIG_LIBDIR PKG_CONFIG_SYSROOT_DIR \
+    CMAKE_CONF CCACHE_COMPILERCHECK; do
+    echo "env ${v}=${!v}" | tr -s ' \t\n' ' '
+    echo
+  done
+  echo "cmake_conf $(sha256sum <"${CMAKE_CONF}" | cut -d' ' -f1)"
+  echo "toolchain $(get_toolchain_key)"
+  for p in ${PKG_DEPENDS_UNPACK}; do
+    echo "unpack ${p} $(sed -n 's/^STAMP_PKG_DEEPHASH=//p' "$(get_build_dir "${p}")/.libreelec-unpack" 2>/dev/null)"
+  done
+  # the dependencies, from the plan of the build that is running; a build
+  # without one cannot say what they are, so it never matches
+  if [ "${MTWITHLOCKS}" = "yes" ] && [ -f "${THREAD_CONTROL}/plan.json" ]; then
+    python3 "${ROOT}/${SCRIPTS}/yacer-inplace.py" deps "${THREAD_CONTROL}/plan.json" "${STAMPS}" "${PKG_NAME}:${TARGET}" ||
+      echo "deps unreadable $$.$(date +%s%N)"
+  else
+    echo "deps unknown $$.$(date +%s%N)"
+  fi
+}
+
+# build, after pre_configure and before configure (cwd = ${PKG_REAL_BUILD}).
+yacer_inplace_prepare() {
+  local dir="${PKG_REAL_BUILD}" key reason="" why
+  [ "${TARGET}" = "target" ] && [ "${PKG_TOOLCHAIN}" = "cmake" ] || return 0
+  yacer_inplace_listed || return 0
+
+  # GCC's incremental LTO keeps each link partition's output, keyed by its
+  # input, and reuses it when the partition comes back unchanged: a small
+  # change no longer recompiles every partition at the final link. It links
+  # the same binary as without it, byte for byte (checked on kodi.bin). The
+  # cache lives in the build directory and goes with it.
+  if yacer_inplace_wanted && [ "${LTO_SUPPORT}" = "yes" ] && ! build_with_debug; then
+    LDFLAGS+=" -flto-incremental=${dir}/.yacer-lto-cache"
+  fi
+
+  key="$(yacer_inplace_key)"
+
+  # Switched off, upstream decides what to do with the directory; the record
+  # is only written for one it configures from empty.
+  if ! yacer_inplace_wanted; then
+    if [ -n "$(ls -A "${dir}")" ]; then
+      rm -f "${dir}/.yacer-inplace-key"
+    else
+      printf '%s\n' "${key}" >"${dir}/.yacer-inplace-key"
+    fi
+    return 0
+  fi
+
+  # A directory that is not empty is either one unpack brought up to date in
+  # place (it lists what changed) or the remains of a build that did not
+  # finish. Either is kept only on the terms above; CMake's own cache is
+  # never kept, so nothing configured under other terms survives.
+  if [ -n "$(ls -A "${dir}")" ]; then
+    why=""
+    if [ ! -f "${dir}/.yacer-inplace-key" ]; then
+      reason="nothing records how its build directory was configured"
+    elif ! why="$(diff <(printf '%s\n' "${key}") "${dir}/.yacer-inplace-key")"; then
+      reason="$(echo "${why}" | sed -n 's/^< //p' | head -1 | cut -c1-160) changed"
+    elif [ -f "${dir}/.yacer-inplace-changed" ] &&
+      ! why="$(YACER_NINJA="$(command -v ninja)" python3 "${ROOT}/${SCRIPTS}/yacer-inplace.py" check \
+        "${dir}" "${PKG_BUILD}" "${dir}/.yacer-inplace-changed")"; then
+      reason="${why}"
+    fi
+
+    [ -n "${why}" ] || why="resuming a build that did not finish"
+    if [ -n "${reason}" ]; then
+      build_msg "CLR_BUILD" "IN PLACE" "${PKG_NAME}: clean build - ${reason}" "indent"
+      cd "${PKG_BUILD}"
+      rm -rf "${dir}"
+      mkdir -p "${dir}"
+      cd "${dir}"
+    else
+      build_msg "CLR_BUILD" "IN PLACE" "${PKG_NAME}: reusing its build directory - ${why}" "indent"
+      # what cmake --fresh removes: the cache and the compiler checks
+      rm -rf CMakeCache.txt CMakeFiles/[0-9]*.[0-9]*
+    fi
+  fi
+  printf '%s\n' "${key}" >"${dir}/.yacer-inplace-key"
+  mkdir -p "${dir}/.yacer-lto-cache"   # lto-wrapper requires it to exist
+}
+
+# build, once the package built: the changes are in.
+yacer_inplace_built() {
+  [ -n "${PKG_REAL_BUILD}" ] && rm -f "${PKG_REAL_BUILD}/.yacer-inplace-changed"
+  return 0
+}

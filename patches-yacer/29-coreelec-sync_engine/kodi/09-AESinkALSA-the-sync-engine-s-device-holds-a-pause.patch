@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 18:00:00 -0500
+Subject: [PATCH] AESinkALSA: the sync engine's device holds a pause
+
+The engine keeps the output alive across a pause itself (its own pause
+bursts on the HDMI carrier for a bitstream, silence for PCM), so on its
+device a pause holds (08) with snd_pcm_pause: the engine stops taking
+frames at once, keeps what was written, tells the delay of what it holds
+and goes on from the first frame not heard. A flush while held drops it
+(snd_pcm_drop, the engine's cut) and prepares the PCM. Only where the PCM
+can pause, and only on the engine's device: the card's own devices would
+stop their DMA and the HDMI carrier with it, and keep Kodi's own pause.
+
+A PCM that is prepared and not started (a flush dropped and prepared it: a
+seek while paused, then the player's wait for sync) holds too: nothing
+plays, so nothing needs pausing, and the sink writing nothing until the
+release is the hold. Refused there, the pause went the old way and wrote
+silence for as long as the clock stood, which the engine holds while the
+clock is stopped.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index 2ec65aa..9559b37 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -33,6 +33,7 @@
+ #include <sstream>
+ #include <stdint.h>
+ #include <string>
++#include <utility>
+ 
+ #include <sys/utsname.h>
+ 
+@@ -896,6 +897,14 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+     free(selectedChmap);
+   }
+ 
++  // The engine's device keeps the output alive itself across a pause (the
++  // HDMI carrier, for a bitstream), so a pause there holds what was written
++  // rather than flushing it. The card's own devices would lose the carrier.
++  snd_pcm_hw_params_t* current;
++  snd_pcm_hw_params_alloca(&current);
++  m_canHold = engine && snd_pcm_hw_params_current(m_pcm, current) == 0 &&
++              snd_pcm_hw_params_can_pause(current) == 1;
++
+   // we want it blocking
+   snd_pcm_nonblock(m_pcm, 0);
+   snd_pcm_prepare (m_pcm);
+@@ -1182,6 +1191,7 @@ bool CAESinkALSA::InitializeSW(const ALSAConfig &inconfig)
+ 
+ void CAESinkALSA::Deinitialize()
+ {
++  m_heldPrepared = false;
+   if (m_pcm)
+   {
+     Stop();
+@@ -1190,6 +1200,53 @@ void CAESinkALSA::Deinitialize()
+   }
+ }
+ 
++bool CAESinkALSA::Hold()
++{
++  if (!m_pcm || !m_canHold)
++    return false;
++  // Prepared and not started (a flush dropped and prepared it, a seek while
++  // paused): nothing plays, so there is nothing to pause, and the sink writing
++  // nothing until the release is the hold. Without it the pause would go the
++  // old way and fill the engine with silence while the clock stands.
++  const snd_pcm_state_t state = snd_pcm_state(m_pcm);
++  if (state == SND_PCM_STATE_PREPARED)
++  {
++    m_heldPrepared = true;
++    return true;
++  }
++  if (state != SND_PCM_STATE_RUNNING)
++    return false;
++  const int err = snd_pcm_pause(m_pcm, 1);
++  if (err < 0)
++  {
++    CLog::Log(LOGWARNING, "CAESinkALSA::Hold - snd_pcm_pause: {}", snd_strerror(err));
++    return false;
++  }
++  return true;
++}
++
++void CAESinkALSA::Release(bool discard)
++{
++  if (!m_pcm)
++    return;
++  if (std::exchange(m_heldPrepared, false))
++  {
++    // nothing was written while held: prepared it stays
++    if (discard)
++    {
++      snd_pcm_drop(m_pcm);
++      snd_pcm_prepare(m_pcm);
++    }
++    return;
++  }
++  const int err = discard ? snd_pcm_drop(m_pcm) : snd_pcm_pause(m_pcm, 0);
++  if (err < 0)
++    CLog::Log(LOGWARNING, "CAESinkALSA::Release - {}: {}", discard ? "snd_pcm_drop" : "snd_pcm_pause",
++              snd_strerror(err));
++  if (discard || err < 0)
++    snd_pcm_prepare(m_pcm);
++}
++
+ void CAESinkALSA::Stop()
+ {
+   if (!m_pcm)
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h
+index 0e0c214..becece5 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h
+@@ -52,6 +52,8 @@ public:
+   double GetCacheTotal() override;
+   unsigned int AddPackets(uint8_t **data, unsigned int frames, unsigned int offset) override;
+   void Drain() override;
++  bool Hold() override;
++  void Release(bool discard) override;
+ 
+ private:
+   CAEChannelInfo GetChannelLayoutRaw(const AEAudioFormat& format);
+@@ -78,6 +80,8 @@ private:
+   unsigned int m_bufferSize = 0;
+   double m_formatSampleRateMul = 0.0;
+   bool m_passthrough = false;
++  bool m_canHold = false; //!< the device keeps its output alive across a pause itself
++  bool m_heldPrepared = false; //!< held before anything was written since the prepare
+   std::string m_device;
+   snd_pcm_t *m_pcm;
+   int m_timeout = 0;

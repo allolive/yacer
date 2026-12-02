@@ -2,99 +2,46 @@
 
 The display and the receiver each run their own clock, so picture and sound
 drift apart and the player can only correct in steps big enough to notice.
-Measure where each of them really is, and hold them together continuously.
+The picture side stays here: where each frame really lands on the display,
+and the clock held in step with the refresh. The sound side is the sync
+engine's (group 29): it measures the delay from the drivers' own timeline,
+lands the start, and trims the audio rate (common_drivers 01's control)
+against the picture residual this group publishes.
 
-Passthrough window diagnostics and native tests preserve the current policy
-while making its measurements and corrections reviewable. See the
-[test runner and coverage](../../tests/README.md). These additions integrate
-with this downstream series. The two development tracks are a generic Kodi
-series and a CoreELEC patch connecting the Amlogic timing adapter by default.
+The picture's timing: shared display helpers (01), the measured display
+latency (02), the genlock that ticks the clock in step with the display (03,
+20), and its placement of the picture through the frame latency instead of a
+clock step (29). AMLLatency measures the pipeline and keeps the figure across
+playbacks (06), schedules a start with the pipeline measured before rather
+than the buffer-count guess (36), and, where a frame spans several refreshes,
+aims past the early threshold and takes a steady whole-refresh offset out
+(48). Patch 05 carries the audio sync error from Kodi's audio engine to the player and
+the platform (ProcessInfo), which the page the sync engine reads publishes;
+its old lip-sync log line went with the audio measurement. 04, 15 and 23 are
+safety fixes in the same code: the crtc id instead of a pointer a TV
+reconnect may free, the clock read under its lock, and the resolution read
+on the main thread only.
 
-Patch 18 is the first platform opt-in to the generic passthrough pause policy
-in `06-kodi-passthrough_pause`: opened Auge HDMI TrueHD/DTS-HD sinks retain IEC
-pause packets during the existing keepalive budget. It is a carrier-policy
-candidate, not a receiver-readiness guarantee or the complete restart fix.
+Starts after a mode change: playback starts only once a queued refresh rate
+change has been made, and stays paused for "Wait after a display change"
+(1.5 s by default) while the TV and a receiver behind it find the sound
+again (25); audio and video are put on the clock after the change, against
+the output the film plays on (26). Patch 32 lets the platform say where in the
+refresh a frame would land; 41 takes that phase out of the clock at a start
+or seek, so the first frame lands centred.
 
-Patch 19 connects Kodi's generic resume preparation to the built-in AML
-renderer. It preserves the displayed picture across decoder reset, rejects
-old buffer generations, and acknowledges successful submission of the first
-scheduled target frame. It also resets the extra CoreELEC audio-acquisition
-observations at preparation boundaries. No separate addon is required.
-Speaker and panel alignment still need matched hardware tests.
+ActiveAE's correction, as stock Kodi does it, with single-bug fixes the
+platforms without a trim rely on: a stepped clock by the error measured, not
+less (08); one correction after every resynchronisation (09); no sync
+reading across a sink reopen (11); the error credited in the domain it is
+measured in (12); a resync across a display reset (13); the band judged in
+real time too (14); the first correction after a resync aimed at zero (39);
+late audio corrected here rather than handed to the player's clock, which
+with 05, 08 and 39 would correct the same error twice (47).
 
 Frames reach the decoder from CoreELEC's vsync presenter, which keeps turning
-whatever the GUI does, so the picture hold needs nothing from the render loop.
-The timing patches observe each refresh in the presenter's vsync wait and act
-where it hands a frame over; the render loop does both only when the presenter
-is not running.
+whatever the GUI does. The timing patches observe each refresh in the
+presenter's vsync wait and act where it hands a frame over; the render loop
+does both only when the presenter is not running.
 
-Patch 22 keeps the Dolby Vision FEL exclusion in the CoreELEC adapter series.
-The condition is unchanged: decoder reset cannot retain FEL composition while
-preparation withholds new frames, so those streams use ordinary resume. The
-Kodi-only series no longer refers to CoreELEC's `GetDoviIsFEL()` API.
-
-Patch 25 starts playback only once a queued refresh rate change, or one the
-platform says is coming, has been made, and after every display mode change
-keeps the player paused for "Wait after a display change" (1.5 s by
-default) while the TV and a receiver behind it find the sound again.
-Patch 26 holds the start sync too, so audio and video are put on the clock
-after the mode change, against the sound output the film plays on, not the
-one the change closes (that left the sound ~100 ms off and cost a gap).
-Patch 27 starts a film (TrueHD, DTS, AC-3 passthrough or decoded PCM) through the prepared resume
-once the display has settled: its audio held from the open and taken from the
-first packet (no seek, no flush, so MVC too), the first picture held until the
-audio runs in sync, then both released, so no correction follows.
-
-Patch 28 logs the lead (audio against picture at the box output) every 2 s for
-30 s after a start or resume, which the minute report averages away.
-
-Patch 29 has the genlock place the picture through the windowing system's frame
-latency adjustment instead of stepping the clock. Patch 30 keeps the player from
-stepping the clock while the audio rate trim holds audio to the picture: after
-the start, sync is held by the audio rate alone.
-
-Patch 31 hands the trim no lead until the pipeline has settled, so a picture
-timestamp the kernel and the player disagree on cannot steer the audio.
-
-Patch 32 takes the display's phase out of the clock before a prepared start or
-resume puts the audio on it, so the first frame lands centred and no placement
-is owed afterwards.
-
-Patch 33 outputs the picture a prepared start or resume retained before the
-decoder is asked for the next, so that picture is the first shown and no frame
-repeats behind it.
-
-Patch 34 presents that prepared picture only once it is due, never a refresh
-early, so it is not shown twice.
-
-Patch 35 lets a pause that has no prepared resume play out the audio already
-queued in the engine, which pausing the stream would flush unheard, and stops
-the clock and the picture where it ends, so the resume has nothing to fill with
-silence.
-
-Patch 36 schedules a start with the pipeline count measured before, rather
-than CGraphicContext's buffer-count guess, so the measurement landing does not
-repeat two frames.
-
-Patch 37 logs where the audio is against the clock, by the player and by the
-engine, when the prepared picture is handed over.
-
-Patch 39 aims the engine's first correction after a resync at zero, from a
-sample taken with its queue full, so a start or resume hands over its first
-picture in sync rather than anywhere inside the 30 ms band.
-
-Patch 40 sets aside the first audio window after a re-arm, which spans that
-correction while it is still queued, so the audio trim does not chase it.
-
-Patch 41 does the display alignment of patch 32 for a seek and an ordinary
-start too.
-
-Patch 44 lets a preparation keep taking pictures from a decoder whose input is
-full, which otherwise stops handing them out while the player is paused.
-
-Patch 45 moves the audio clock slowly: the receiver dropped the sound when the
-trim swung it hundreds of ppm within seconds.
-
-Patch 47 keeps a late start corrected here: upstream hands audio up to 500 ms
-late to the player's clock (for an Android sink that misreports its delay),
-which with patches 05, 08 and 39 would correct the same error twice.
+`kodi_tests/TestAMLGenlock.cpp` runs the genlock against a test clock.

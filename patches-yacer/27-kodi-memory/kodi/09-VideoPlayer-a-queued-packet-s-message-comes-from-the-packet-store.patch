@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 08:10:00 -0500
+Subject: [PATCH] VideoPlayer: a queued packet's message comes from the packet
+ store
+
+The packet store took the packets, their data and their side data out of
+malloc, but each queued packet still brings two allocations of its own:
+the message that carries it to its stream player and the message queue's
+list node. A film queues tens of thousands of them (more than a thousand
+TrueHD packets a second, seconds ahead), measured at 1.9 MB live in the
+player's arena while a film plays, made and freed all the time among the
+other allocations there.
+
+Both now come from the packet store, through an allocator for
+std::allocate_shared and the queue's list, and go back to it; when the
+store has no room they come from operator new as before.
+
+The messages are made by the player for every stream and queued by the
+shared message queue: there is no codec-side place for them.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h
+@@ -10,6 +10,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <new>
+ 
+ /*!
+  * \brief Where demux packets live: each packet, its data and its side data.
+@@ -31,3 +32,43 @@
+   //! Frees \p data if it came from Allocate(); false, untouched, otherwise.
+   static bool Free(uint8_t* data);
+ };
++
++/*!
++ * \brief What a queued packet brings with it: its message and its place in the queue.
++ *
++ * For std::allocate_shared and the std containers. A block comes from the packet store, from
++ * operator new when the store has no room; either way it goes back where it came from.
++ */
++template<typename T>
++struct CDemuxPacketStoreAllocator
++{
++  using value_type = T;
++
++  CDemuxPacketStoreAllocator() noexcept = default;
++  template<typename U>
++  CDemuxPacketStoreAllocator(const CDemuxPacketStoreAllocator<U>&) noexcept
++  {
++  }
++
++  T* allocate(size_t n)
++  {
++    static_assert(alignof(T) <= 16, "the store aligns its blocks to 16 bytes");
++    if (n > SIZE_MAX / sizeof(T))
++      throw std::bad_array_new_length();
++    if (uint8_t* data = CDemuxPacketStore::Allocate(n * sizeof(T)))
++      return reinterpret_cast<T*>(data);
++    return static_cast<T*>(::operator new(n * sizeof(T)));
++  }
++
++  void deallocate(T* p, size_t) noexcept
++  {
++    if (!CDemuxPacketStore::Free(reinterpret_cast<uint8_t*>(p)))
++      ::operator delete(p);
++  }
++
++  template<typename U>
++  bool operator==(const CDemuxPacketStoreAllocator<U>&) const noexcept
++  {
++    return true;
++  }
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+@@ -177,7 +177,7 @@
+ 
+   while (!m_bAbortRequest)
+   {
+-    std::list<DVDMessageListItem> &msgs = (priority > 0 || !m_prioMessages.empty()) ? m_prioMessages : m_messages;
++    DVDMessageList& msgs = (priority > 0 || !m_prioMessages.empty()) ? m_prioMessages : m_messages;
+ 
+     if (!msgs.empty() && (msgs.back().priority >= priority || m_drain))
+     {
+diff --git a/xbmc/cores/VideoPlayer/DVDMessageQueue.h b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+--- a/xbmc/cores/VideoPlayer/DVDMessageQueue.h
++++ b/xbmc/cores/VideoPlayer/DVDMessageQueue.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "DVDMessage.h"
++#include "cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h"
+ #include "threads/CriticalSection.h"
+ #include "threads/Event.h"
+ 
+@@ -33,6 +34,9 @@
+   int priority;
+ };
+ 
++// a queue holds thousands of messages while a film plays: their places come from the packet store
++using DVDMessageList = std::list<DVDMessageListItem, CDemuxPacketStoreAllocator<DVDMessageListItem>>;
++
+ enum MsgQueueReturnCode
+ {
+   MSGQ_OK = 1,
+@@ -119,7 +123,7 @@
+   uint64_t m_iMaxDataSize;
+   std::string m_owner;
+ 
+-  std::list<DVDMessageListItem> m_messages;
+-  std::list<DVDMessageListItem> m_prioMessages;
++  DVDMessageList m_messages;
++  DVDMessageList m_prioMessages;
+ };
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -14,6 +14,7 @@
+ #include "DVDDemuxers/DVDDemuxCC.h"
+ #include "DVDDemuxers/DVDDemuxFFmpeg.h"
+ #include "DVDDemuxers/DVDDemuxUtils.h"
++#include "DVDDemuxers/DemuxPacketStore.h"
+ #include "DVDDemuxers/DVDDemuxVobsub.h"
+ #include "DVDDemuxers/DVDFactoryDemuxer.h"
+ #include "DVDInputStreams/DVDFactoryInputStream.h"
+@@ -2227,7 +2228,8 @@
+   CLog::Log(LOGDEBUG, LOGAUDIO, "CVideoPlayer::ProcessAudioData size:{:d} dts:{:.3f} pts:{:.3f} dur:{:.3f}ms, clock:{:.3f} drop:{:d} level:{:d}",
+     pPacket->iSize, pPacket->dts/DVD_TIME_BASE, pPacket->pts/DVD_TIME_BASE, pPacket->duration/1000.0, m_clock.GetClock() / DVD_TIME_BASE, drop, m_VideoPlayerAudio->GetLevel());
+ 
+-  m_VideoPlayerAudio->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerAudio->SendMessage(std::allocate_shared<CDVDMsgDemuxerPacket>(
++      CDemuxPacketStoreAllocator<CDVDMsgDemuxerPacket>(), pPacket, drop));
+ 
+   if (!drop)
+     m_CurrentAudio.packets++;
+@@ -2256,7 +2258,8 @@
+   CLog::Log(LOGDEBUG, LOGVIDEO, "CVideoPlayer::ProcessVideoData size:{:d} dts:{:.3f} pts:{:.3f} dur:{:.3f}ms, clock:{:.3f} level:{:d}",
+     pPacket->iSize, pPacket->dts/1000000, pPacket->pts/1000000, pPacket->duration/1000.0,
+     m_clock.GetClock()/1000000.0,m_processInfo->GetLevelVQ());
+-  m_VideoPlayerVideo->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerVideo->SendMessage(std::allocate_shared<CDVDMsgDemuxerPacket>(
++      CDemuxPacketStoreAllocator<CDVDMsgDemuxerPacket>(), pPacket, drop));
+ 
+   if (!drop)
+     m_CurrentVideo.packets++;
+@@ -2277,7 +2280,8 @@
+   if (CheckSceneSkip(m_CurrentSubtitle))
+     drop = true;
+ 
+-  m_VideoPlayerSubtitle->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerSubtitle->SendMessage(std::allocate_shared<CDVDMsgDemuxerPacket>(
++      CDemuxPacketStoreAllocator<CDVDMsgDemuxerPacket>(), pPacket, drop));
+ 
+   if(m_pInputStream && m_pInputStream->IsStreamType(DVDSTREAM_TYPE_DVD))
+     m_VideoPlayerSubtitle->UpdateOverlayInfo(std::static_pointer_cast<CDVDInputStreamNavigator>(m_pInputStream), LIBDVDNAV_BUTTON_NORMAL);
+@@ -2296,7 +2300,8 @@
+   if (CheckSceneSkip(m_CurrentTeletext))
+     drop = true;
+ 
+-  m_VideoPlayerTeletext->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerTeletext->SendMessage(std::allocate_shared<CDVDMsgDemuxerPacket>(
++      CDemuxPacketStoreAllocator<CDVDMsgDemuxerPacket>(), pPacket, drop));
+ }
+ 
+ void CVideoPlayer::ProcessRadioRDSData(CDemuxStream* pStream, DemuxPacket* pPacket)
+@@ -2312,7 +2317,8 @@
+   if (CheckSceneSkip(m_CurrentRadioRDS))
+     drop = true;
+ 
+-  m_VideoPlayerRadioRDS->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerRadioRDS->SendMessage(std::allocate_shared<CDVDMsgDemuxerPacket>(
++      CDemuxPacketStoreAllocator<CDVDMsgDemuxerPacket>(), pPacket, drop));
+ }
+ 
+ void CVideoPlayer::ProcessAudioID3Data(CDemuxStream* pStream, DemuxPacket* pPacket)
+@@ -2328,7 +2334,8 @@
+   if (CheckSceneSkip(m_CurrentAudioID3))
+     drop = true;
+ 
+-  m_VideoPlayerAudioID3->SendMessage(std::make_shared<CDVDMsgDemuxerPacket>(pPacket, drop));
++  m_VideoPlayerAudioID3->SendMessage(std::allocate_shared<CDVDMsgDemuxerPacket>(
++      CDemuxPacketStoreAllocator<CDVDMsgDemuxerPacket>(), pPacket, drop));
+ }
+ 
+ namespace

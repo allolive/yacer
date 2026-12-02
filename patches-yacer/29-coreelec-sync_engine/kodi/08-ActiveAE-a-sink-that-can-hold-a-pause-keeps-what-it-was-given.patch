@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 18:00:00 -0500
+Subject: [PATCH] ActiveAE: a sink that can hold a pause keeps what it was given
+
+Pausing the only stream flushed the engine: the audio handed to the sink
+and not yet written was thrown away (the whole sink queue for TrueHD,
+which is fed past the water level), the device played on what it held
+after the picture had stopped, and the resume restarted the stream's sync
+with its first window muted. On the sync engine's device, build 17, each
+pause and resume lost five E-AC-3 frames (160 ms: about four of them the
+muted window, the rest the flush) and about 770 ms of TrueHD, and four to
+six frames played into the frozen picture.
+
+A sink driver can now hold its output (IAESink::Hold, Release): what it
+was written stays queued, unheard, and nothing need be written while
+held. At a pause ActiveAE asks the sink thread to hold first; it does only
+while playing and only where the driver can, and then reads none of its
+queue and writes nothing, not even silence. Nothing is flushed, so the
+sound stops with the picture and the resume releases the hold and goes on
+from the first sample not heard, the stream still in step: no resync, no
+muted window. A flush, a closed device or the stream going away ends the
+hold and discards what it kept; a resume after that resynchronises as
+before, in a playing engine and in an idle one alike. A sink that cannot
+hold is paused as before.
+
+Every pause of the only stream holds, the player's wait for sync after a
+seek included: a pause that went the old way would write silence or pause
+bursts for as long as the clock stands, and the engine holds what is
+written while the clock is stopped, to play it first at the resume. A flush
+after a hold is a device drop and prepare, which the engine acknowledges
+(yse 86432acf03; on build 19, before it, such a prepare blocked the sink
+thread 5 s and the sound did not come back).
+
+Shared code: the pause and its flush are ActiveAE's and the queue its sink
+thread's; no driver holds yet (29_09: the engine's device).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index dd21a2b..364c444 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -30,6 +30,7 @@
+ #include <chrono>
+ #include <memory>
+ #include <mutex>
++#include <utility>
+ 
+ using namespace AE;
+ using namespace ActiveAE;
+@@ -763,7 +764,15 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::PAUSESTREAM:
+           CActiveAEStream *stream;
+           stream = *(CActiveAEStream**)msg->data;
+-          if (!stream->m_paused && m_streams.size() == 1)
++          if (!stream->m_paused && m_streams.size() == 1 && HoldSink(true))
++          {
++            // The sink holds its queue and the output what it was given: the
++            // sound stops where the picture does, and nothing is thrown away.
++            stream->m_held = true;
++            streaming = false;
++            m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::STREAMING, &streaming, sizeof(bool));
++          }
++          else if (!stream->m_paused && m_streams.size() == 1)
+           {
+             // A RAW AudioTrack would otherwise play its queued audio on resume, ahead of the sync
+             // correction. Discarding it makes resume start on an empty sink, as after a seek. As
+@@ -782,7 +791,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           return;
+         case CActiveAEControlProtocol::RESUMESTREAM:
+           stream = *(CActiveAEStream**)msg->data;
+-          if (stream->m_paused)
++          // A resume after a hold goes on in step from the first sample not heard;
++          // one after a flush, or after anything ended the hold, resynchronises.
++          if (stream->m_paused && !(std::exchange(stream->m_held, false) && HoldSink(false)))
+             stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+           stream->m_paused = false;
+           streaming = true;
+@@ -1056,8 +1067,10 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::RESUMESTREAM:
+           CActiveAEStream *stream;
+           stream = *(CActiveAEStream**)msg->data;
++          // as in a playing engine: a held sink is released, and goes on in step
++          if (!(std::exchange(stream->m_held, false) && HoldSink(false)))
++            stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+           stream->m_paused = false;
+-          stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+           m_state = AE_TOP_CONFIGURED_PLAY;
+           m_extTimeout = 0ms;
+           return;
+@@ -1664,6 +1677,9 @@ void CActiveAE::DiscardStream(CActiveAEStream *stream)
+   {
+     if (stream == (*it))
+     {
++      // what the sink held for it goes with it
++      if ((*it)->m_held)
++        FlushEngine(true);
+       while (!(*it)->m_processingSamples.empty())
+       {
+         (*it)->m_processingSamples.front()->Return();
+@@ -1700,6 +1716,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+   stream->m_streamPort->Purge();
+   stream->m_bufferedTime = 0.0;
+   stream->m_paused = false;
++  stream->m_held = false;
+   stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+   stream->m_syncError.Flush();
+   stream->m_syncErrorRaw.Flush();
+@@ -1727,6 +1744,19 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+   m_stats.UpdateStream(stream);
+ }
+ 
++bool CActiveAE::HoldSink(bool hold)
++{
++  Message* reply;
++  bool done = false;
++  if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::HOLD, &reply, 2s, &hold,
++                                              sizeof(hold)))
++  {
++    done = reply->signal == CSinkControlProtocol::ACC;
++    reply->Release();
++  }
++  return done;
++}
++
+ void CActiveAE::FlushEngine(bool discardOutput)
+ {
+   if (m_sinkBuffers)
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 4d6b2ef..25cf191 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -334,6 +334,7 @@ protected:
+   void DiscardStream(CActiveAEStream *stream);
+   void SFlushStream(CActiveAEStream *stream);
+   void FlushEngine(bool discardOutput = false);
++  bool HoldSink(bool hold);
+   void ClearDiscardedBuffers();
+   void SStopSound(CActiveAESound *sound);
+   void DiscardSound(CActiveAESound *sound);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 71d739d..e8b586a 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -21,6 +21,7 @@
+ #include <algorithm>
+ #include <new> // for std::bad_alloc
+ #include <sstream>
++#include <utility>
+ 
+ using namespace AE;
+ using namespace ActiveAE;
+@@ -302,6 +303,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           return;
+ 
+         case CSinkControlProtocol::FLUSH:
++          // what a held output keeps goes with the rest
++          if (std::exchange(m_extHeld, false) && m_sink)
++            m_sink->Release(true);
+           ReturnBuffers();
+           // Only discards device audio when asked to, as on a stream flush or pause.
+           if (m_sink && *reinterpret_cast<const bool*>(msg->data))
+@@ -345,6 +349,34 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           m_streamNoise = *(bool*)msg->data;
+           return;
+ 
++        case CSinkControlProtocol::HOLD:
++        {
++          // A pause on an output that can hold it: the queue stays unread and
++          // the device keeps what it was given, so nothing is lost and the
++          // resume goes on from the first sample not heard. ACC: held, or on
++          // release, what was held goes on.
++          bool done = false;
++          if (*reinterpret_cast<const bool*>(msg->data))
++          {
++            done = !m_extHeld && m_sink &&
++                   (m_state == S_TOP_CONFIGURED_PLAY || m_state == S_TOP_CONFIGURED_SILENCE) &&
++                   m_sink->Hold();
++            m_extHeld = m_extHeld || done;
++          }
++          else if (std::exchange(m_extHeld, false) && m_sink)
++          {
++            m_sink->Release(false);
++            // the last reading was taken before the hold and has run down since
++            AEDelayStatus status;
++            m_sink->GetDelay(status);
++            m_stats->UpdateSinkDelay(status, 0);
++            m_extTimeout = 0ms;
++            done = true;
++          }
++          msg->Reply(done ? CSinkControlProtocol::ACC : CSinkControlProtocol::ERR);
++          return;
++        }
++
+         default:
+           break;
+         }
+@@ -654,8 +686,8 @@ void CActiveAESink::Process()
+       gotMsg = true;
+       port = &m_controlPort;
+     }
+-    // check data port
+-    else if (m_dataPort.ReceiveOutMessage(&msg))
++    // check data port; a held output reads nothing
++    else if (!(m_extHeld && m_sink) && m_dataPort.ReceiveOutMessage(&msg))
+     {
+       gotMsg = true;
+       port = &m_dataPort;
+@@ -678,6 +710,12 @@ void CActiveAESink::Process()
+       m_extTimeout = timer.GetTimeLeft();
+       continue;
+     }
++    // a held output is not fed silence either
++    else if (m_extHeld && m_sink)
++    {
++      m_extTimeout = 1000ms;
++      continue;
++    }
+     // time out
+     else
+     {
+@@ -1064,6 +1102,7 @@ void CActiveAESink::OpenSink()
+ 
+ void CActiveAESink::CloseSink(const bool drain)
+ {
++  m_extHeld = false;
+   if (!m_sink)
+     return;
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 69d5a4b..dce40f8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -65,6 +65,7 @@ public:
+     TIMEOUT,
+     SETSILENCETIMEOUT,
+     SETNOISETYPE,
++    HOLD,
+   };
+   enum InSignal
+   {
+@@ -141,6 +142,7 @@ protected:
+   bool m_extAppFocused;
+   bool m_extStreaming;
+   bool m_extReserved{false};
++  bool m_extHeld{false}; //!< the output holds a pause: nothing is read or written
+   std::chrono::duration<double> m_reservedCacheTotal{};
+   std::chrono::duration<double> m_reservedLatency{};
+   XbmcThreads::EndTime<> m_extSilenceTimer;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index 2611548..5199e09 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -258,6 +258,7 @@ protected:
+   CEvent m_inMsgEvent;
+   bool m_drain;
+   bool m_paused;
++  bool m_held = false; //!< paused by holding the sink: nothing of it was thrown away
+   bool m_started;
+   CAELimiter m_limiter;
+   float m_volume;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AESink.h b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+index d3a688f..dc9b3f9 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AESink.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+@@ -79,6 +79,19 @@ public:
+    */
+   virtual void Flush() {}
+ 
++  /*
++    Hold the output at a pause: what was written stays queued, unheard, and
++    nothing needs writing meanwhile. False where the device cannot, and the
++    pause then flushes as before. Called by the sink thread.
++   */
++  virtual bool Hold() { return false; }
++
++  /*
++    End a hold: go on from the first sample not heard, or discard what was
++    held. Called by the sink thread.
++   */
++  virtual void Release(bool discard) {}
++
+   /*
+     Indicates if sink can handle volume control.
+   */

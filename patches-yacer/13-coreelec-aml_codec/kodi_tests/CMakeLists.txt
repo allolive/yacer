@@ -35,3 +35,17 @@ yacer_add_test(
   INCLUDES ${YACER_SHIMS}
   DEFINES HAVE_LIBDOVI
 )
+
+# An HEVC seek: why the converter sends no parameter sets with a later IDR of
+# a stream that carried them in band at its start (BitstreamConverter.cpp,
+# compiled whole), and where CAMLCodec puts them back (read from the patched
+# tree).
+yacer_add_test(
+  NAME HevcSeekHeader
+  STANDARD 20
+  SOURCES TestHevcSeekHeader.cpp BitstreamDependencies.cpp
+  KODI_SOURCES xbmc/utils/BitstreamConverter.cpp xbmc/utils/HevcSei.cpp
+               xbmc/utils/BitstreamReader.cpp
+  INCLUDES ${YACER_SHIMS}
+  DEFINES HAVE_LIBDOVI KODI_SOURCE_DIR="${KODI_SOURCE}"
+)

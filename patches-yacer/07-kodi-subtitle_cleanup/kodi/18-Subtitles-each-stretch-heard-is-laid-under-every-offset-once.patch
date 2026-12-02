@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:00:00 -0500
+Subject: [PATCH] Subtitles: each stretch heard is laid under every offset once
+
+A subtitle for another cut is fitted again every two stretches heard
+until the film is heard whole, and each fit laid every line under every
+offset and frame-rate ratio against all the speech heard so far: the
+coarse search, three quarters of a fit. Over a hundred minutes that was
+22 fits and 11-12 s of CPU on a laptop (Core Ultra 5 238V, -O2), several
+times that on the box's cores, during playback.
+
+What every offset agrees is a sum over the stretches heard, and the mean
+speech it is measured against enters it only as a factor: the speech
+under the lines less the mean times how much of them was heard. A
+CSpeechSearch keeps both sums per ratio and offset and adds each stretch
+once, when it is first heard; the subtitle stage keeps one for the
+stretches it hears. It starts again when the lines change or the
+stretches heard before do, and a stretch it was stopped in is laid again
+whole. FitToSpeech is the same search, made for one fit.
+
+The same fits: on every case of the suite the scale, offset and parts are
+bit for bit those before, the ratio and z within 2.3e-14 relative (the
+sums are added in another order), the coarse agreements within 1e-9 of
+the search laid afresh. The playback schedule above: 3.6-4.1 s of CPU
+instead of 11-12 s.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleCueStage.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleCueStage.cpp
+index 4032578..a93e194 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleCueStage.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleCueStage.cpp
+@@ -835,9 +835,11 @@ void CCueStage::Listen()
+   std::optional<TIMING::Fit> found;
+   std::optional<TIMING::Fit> shown;
+   size_t unsure = 0;
++  // each stretch is laid under every offset once, as it is heard, not at every fit
++  TIMING::CSpeechSearch search;
+   const auto judge = [&]
+   {
+-    const auto fit = TIMING::FitToSpeech(m_starts, heard, &m_abort);
++    const auto fit = search.Fit(m_starts, heard, &m_abort);
+     if (m_abort)
+       return;
+     // a change shown is taken back only when the speech twice running no longer tells
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.cpp b/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.cpp
+index b4e68b2..c5d118c 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.cpp
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.cpp
+@@ -673,29 +673,130 @@ std::optional<Parts> LayInParts(const CLayout& layout,
+ }
+ } // namespace
+ 
+-std::optional<SpeechFit> FitToSpeech(const std::vector<Cue>& unsorted,
++std::optional<SpeechFit> FitToSpeech(const std::vector<Cue>& cues,
+                                      const std::vector<Heard>& heard,
+                                      const std::atomic<bool>* stop)
+ {
+-  const auto stopped = [stop] { return stop && *stop; };
+-  std::vector<Cue> cues;
+-  double longest = 0;
+-  for (const Cue& cue : unsorted)
++  return CSpeechSearch().Fit(cues, heard, stop);
++}
++
++void CSpeechSearch::Reset(const std::vector<Cue>& lines)
++{
++  m_lines = lines;
++  m_cues.clear();
++  m_longest = 0;
++  for (const Cue& cue : lines)
+     if (cue.stop > cue.start)
+     {
+-      cues.push_back(cue);
+-      longest = std::max(longest, cue.stop - cue.start);
++      m_cues.push_back(cue);
++      m_longest = std::max(m_longest, cue.stop - cue.start);
+     }
+-  std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.start < b.start; });
+-  double sum = 0;
+-  size_t frames = 0;
+-  for (const Heard& h : heard)
++  std::sort(m_cues.begin(), m_cues.end(),
++            [](const Cue& a, const Cue& b) { return a.start < b.start; });
++  m_taken.clear();
++  m_sum = 0;
++  m_frames = 0;
++  m_speech.assign(Scales().size(), std::vector<double>(2 * STEPS + 1, 0));
++  m_cover.assign(Scales().size(), std::vector<double>(2 * STEPS + 1, 0));
++}
++
++bool CSpeechSearch::Add(const Heard& h, const std::atomic<bool>* stop)
++{
++  // the speech as running totals, and where a time falls in it in frames: a line agrees
++  // speech(stop) - speech(start) less the mean times frames(stop) - frames(start), what
++  // Agreement() measures against the speech less its mean
++  const size_t n = h.speech.size();
++  std::vector<double> total(n + 1, 0);
++  for (size_t i = 0; i < n; ++i)
++    total[i + 1] = total[i] + static_cast<double>(h.speech[i]);
++  const double hStart = h.start;
++  const double hStop = h.start + n * SPEECH_FRAME;
++  const auto at = [&](double time, double& frames)
+   {
++    const double f = std::clamp((time - hStart) / SPEECH_FRAME, 0.0, static_cast<double>(n));
++    const size_t i = std::min(static_cast<size_t>(f), n - 1);
++    frames = f;
++    return total[i] + (f - i) * static_cast<double>(h.speech[i]);
++  };
++  for (size_t s = 0; s < Scales().size(); ++s)
++  {
++    if (stop && *stop)
++      return false;
++    const double scale = Scales()[s];
++    for (int k = -STEPS; k <= STEPS; ++k)
++    {
++      const double offset = k * COARSE;
++      // the lines whose moved times reach into the stretch, as Agreement() takes them
++      const double from = (hStart - offset) / scale - m_longest;
++      const double to = (hStop - offset) / scale;
++      auto it = std::lower_bound(m_cues.begin(), m_cues.end(), from,
++                                 [](const Cue& c, double t) { return c.start < t; });
++      double speech = 0;
++      double cover = 0;
++      for (; it != m_cues.end() && it->start < to; ++it)
++      {
++        double fStart = 0;
++        double fStop = 0;
++        const double a = at(scale * it->start + offset, fStart);
++        const double b = at(scale * it->stop + offset, fStop);
++        speech += b - a;
++        cover += fStop - fStart;
++      }
++      m_speech[s][k + STEPS] += speech;
++      m_cover[s][k + STEPS] += cover;
++    }
++  }
++  return true;
++}
++
++std::vector<std::vector<double>> CSpeechSearch::Agreements() const
++{
++  const double mean = m_frames ? m_sum / m_frames : 0;
++  std::vector<std::vector<double>> agreements(m_speech.size());
++  for (size_t s = 0; s < m_speech.size(); ++s)
++  {
++    agreements[s].resize(m_speech[s].size());
++    for (size_t k = 0; k < m_speech[s].size(); ++k)
++      agreements[s][k] = m_speech[s][k] - mean * m_cover[s][k];
++  }
++  return agreements;
++}
++
++std::optional<SpeechFit> CSpeechSearch::Fit(const std::vector<Cue>& lines,
++                                            const std::vector<Heard>& heard,
++                                            const std::atomic<bool>* stop)
++{
++  const auto stopped = [stop] { return stop && *stop; };
++  // what was laid before still holds only for the same lines and the same stretches before
++  bool same = m_speech.size() == Scales().size() && lines.size() == m_lines.size() &&
++              std::equal(lines.begin(), lines.end(), m_lines.begin(), [](const Cue& a, const Cue& b)
++                         { return a.start == b.start && a.stop == b.stop; }) &&
++              heard.size() >= m_taken.size();
++  for (size_t i = 0; same && i < m_taken.size(); ++i)
++    same = heard[i].start == m_taken[i].first && heard[i].speech.size() == m_taken[i].second;
++  if (!same)
++    Reset(lines);
++  const std::vector<Cue>& cues = m_cues;
++  const double longest = m_longest;
++  if (cues.size() < MIN_LINES)
++    return {};
++  for (size_t i = m_taken.size(); i < heard.size(); ++i)
++  {
++    const Heard& h = heard[i];
++    if (!h.speech.empty() && !Add(h, stop))
++    {
++      // half laid: begins again next time
++      m_speech.clear();
++      return {};
++    }
+     for (const float p : h.speech)
+-      sum += static_cast<double>(p);
+-    frames += h.speech.size();
++      m_sum += static_cast<double>(p);
++    m_frames += h.speech.size();
++    m_taken.emplace_back(h.start, h.speech.size());
+   }
+-  if (cues.size() < MIN_LINES || frames == 0)
++  const double sum = m_sum;
++  const size_t frames = m_frames;
++  if (frames == 0)
+     return {};
+   std::vector<CRunning> running;
+   for (const Heard& h : heard)
+@@ -709,16 +810,13 @@ std::optional<SpeechFit> FitToSpeech(const std::vector<Cue>& unsorted,
+     std::vector<double> agreement;
+   };
+   std::vector<Curve> curves;
+-  for (const double scale : Scales())
+   {
+-    if (stopped())
+-      return {};
+-    Curve curve{scale, {}};
+-    curve.agreement.reserve(2 * STEPS + 1);
+-    for (int i = -STEPS; i <= STEPS; ++i)
+-      curve.agreement.push_back(Agreement(cues, longest, running, scale, i * COARSE));
+-    curves.push_back(std::move(curve));
++    std::vector<std::vector<double>> agreements = Agreements();
++    for (size_t s = 0; s < Scales().size(); ++s)
++      curves.push_back({Scales()[s], std::move(agreements[s])});
+   }
++  if (stopped())
++    return {};
+   const Curve* best = nullptr;
+   size_t at = 0;
+   for (const Curve& curve : curves)
+diff --git a/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.h b/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.h
+index b459143..123154d 100644
+--- a/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.h
++++ b/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.h
+@@ -63,6 +63,41 @@ std::optional<SpeechFit> FitToSpeech(const std::vector<Cue>& cues,
+                                      const std::vector<Heard>& heard,
+                                      const std::atomic<bool>* stop = nullptr);
+ 
++/*!
++ * \brief FitToSpeech for speech heard a stretch at a time: what every offset under every
++ * frame-rate ratio agrees is a sum over the stretches heard, and the mean speech it is measured
++ * against enters it only as a factor, so each stretch is laid under every offset once, when it is
++ * first heard, and not again at every fit. Fit gives what FitToSpeech gives for the same lines
++ * and speech; it starts again when the lines change or the stretches heard before do.
++ */
++class CSpeechSearch
++{
++public:
++  std::optional<SpeechFit> Fit(const std::vector<Cue>& cues,
++                               const std::vector<Heard>& heard,
++                               const std::atomic<bool>* stop = nullptr);
++
++  //! The coarse agreement of every offset under every ratio (Scales() order) for the speech the
++  //! last Fit was given, as it laid it.
++  std::vector<std::vector<double>> Agreements() const;
++
++private:
++  void Reset(const std::vector<Cue>& cues);
++  //! Every line under every offset and ratio against one stretch; false when stopped.
++  bool Add(const Heard& heard, const std::atomic<bool>* stop);
++
++  std::vector<Cue> m_lines; //!< as given
++  std::vector<Cue> m_cues; //!< sorted, without empty lines
++  double m_longest{0};
++  //! per stretch taken: where it starts and how long it is, so a change is seen
++  std::vector<std::pair<double, size_t>> m_taken;
++  double m_sum{0};
++  size_t m_frames{0};
++  //! per ratio and offset: the speech under the lines, and how many frames of them were heard
++  std::vector<std::vector<double>> m_speech;
++  std::vector<std::vector<double>> m_cover;
++};
++
+ /*!
+  * \brief Silero VAD v5 at 16 kHz, without a runtime: a short-time spectrum, four convolutions and
+  * a recurrent cell. Fed SPEECH_CHUNK samples at a time, in order.

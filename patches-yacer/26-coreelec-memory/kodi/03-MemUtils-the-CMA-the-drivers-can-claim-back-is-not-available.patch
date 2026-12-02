@@ -1,0 +1,62 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] MemUtils: the CMA the drivers can claim back is not available
+
+MemAvailable counts free CMA pages and the page cache in CMA. The drivers
+owning the CMA areas (the video decoder, the GPU heaps) take those pages
+back when they allocate: the cache is dropped, anything else is migrated
+out into regular memory. So what Kodi sizes or shows against MemAvailable
+includes memory the next film start can take away again.
+
+CoreELEC's Amlogic kernel reports that part as CmaClaimable in
+/proc/meminfo. Where it does, availPhys leaves it out, and availCma is 0
+because no free CMA remains in availPhys. Every consumer then uses the
+memory that stays available whatever the drivers claim: the decode job
+admission in DVDFileInfo (availPhys - availCma, unchanged), the system
+info labels, xbmc.getFreeMem() and the add-on get_free_mem(). On kernels
+without the line nothing changes.
+
+The change is in the Linux MemUtils because that is where Kodi reads
+/proc/meminfo for all of them; it only acts on a line CoreELEC's kernel
+adds.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/xbmc/platform/linux/MemUtils.cpp
++++ b/xbmc/platform/linux/MemUtils.cpp
+@@ -56,6 +56,8 @@
+   uint64_t reclaimable;
+   uint64_t available = 0;
+   uint64_t cmaFree = 0;
++  uint64_t cmaClaimable = 0;
++  bool hasCmaClaimable = false;
+ 
+   std::string token;
+ 
+@@ -75,12 +77,27 @@
+       file >> available;
+     if (token == "CmaFree:")
+       file >> cmaFree;
++    if (token == "CmaClaimable:")
++    {
++      file >> cmaClaimable;
++      hasCmaClaimable = true;
++    }
+   }
+ 
+   buffer->totalPhys = total * 1024;
+   buffer->availPhys =
+       available > 0 ? available * 1024 : (free + cached + reclaimable + buffers) * 1024;
+   buffer->availCma = cmaFree * 1024;
++
++  // CoreELEC's Amlogic kernels report the CMA no driver holds: its free pages and its cache
++  // count in MemAvailable, but the video decoder and the GPU heaps can take all of it back,
++  // so it is left out of availPhys, free CMA included (availCma is then 0)
++  if (hasCmaClaimable)
++  {
++    const uint64_t claimable = cmaClaimable * 1024;
++    buffer->availPhys = buffer->availPhys > claimable ? buffer->availPhys - claimable : 0;
++    buffer->availCma = 0;
++  }
+ }
+ 
+ }

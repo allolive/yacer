@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 18:35:54 -0500
+Subject: [PATCH] Python bindings: a subclass's class attribute can be set
+
+A Python subclass of a builtin binding type gets the builtin metatype, and
+that metatype's tp_setattro only sets a data descriptor (a static member
+variable). It refuses everything else. An add-on therefore cannot rebind a
+plain class attribute of its own subclass, which every Python type allows and
+the Groovy bindings allowed. service.upnext does exactly that in
+onPlayBackStopped:
+
+    UpNextPlayer.stop_count += 1
+
+It raises "cannot modify read-only attribute 'player.UpNextPlayer.stop_count'"
+at every stop, and the rest of the callback (the queue reset and the state
+reset) never runs.
+
+Add a fourth rewrite to fix-swig-3535.cmake. A type that is not frozen (an
+add-on's subclass; KodiSwig_freeze marks every builtin type immutable) falls
+back to the generic type setter when the attribute is not a data descriptor,
+or is not there at all. The builtin types keep the errors they raise now, and
+a static member variable is still set through its descriptor.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/xbmc/interfaces/swig/fix-swig-3535.cmake b/xbmc/interfaces/swig/fix-swig-3535.cmake
+index 962a586..f849c4e 100644
+--- a/xbmc/interfaces/swig/fix-swig-3535.cmake
++++ b/xbmc/interfaces/swig/fix-swig-3535.cmake
+@@ -153,4 +153,55 @@ foreach(_d this thisown)
+   string(REPLACE "${_orig_descr}" "${_fixed_descr}" _content "${_content}")
+ endforeach()
+ 
++# rewrite #4: a class attribute of an add-on's subclass can be set again
++#
++# A Python subclass of a builtin type gets the builtin metatype, whose
++# tp_setattro only lets a data descriptor (a static member variable) be set and
++# refuses everything else. So an add-on can no longer rebind a plain class
++# attribute of its own subclass, which every type allows and the Groovy
++# bindings did: service.upnext's "UpNextPlayer.stop_count += 1" raises
++# "cannot modify read-only attribute" at every stop, and the rest of its
++# onPlayBackStopped never runs. The builtin types themselves are frozen
++# (KodiSwig_freeze), so the generic setter still refuses them; a subclass,
++# which is not, is set like any class.
++#
++# BEFORE:
++#     if (local_set == NULL) {
++#   ...
++#   } else {
++#     PyObject *tpname = SWIG_PyType_GetFullyQualifiedName(type);
++#     PyErr_Format(PyExc_AttributeError, "type '%S' has no attribute '%S'", tpname, name);
++#
++# AFTER:
++#     if (local_set == NULL && !(type->tp_flags & Py_TPFLAGS_IMMUTABLETYPE)) {
++#       return PyType_Type.tp_setattro(typeobject, name, value);
++#     } else if (local_set == NULL) {
++#   ...
++#   } else if (!(type->tp_flags & Py_TPFLAGS_IMMUTABLETYPE)) {
++#     return PyType_Type.tp_setattro(typeobject, name, value);
++#   } else {
++#     PyObject *tpname = SWIG_PyType_GetFullyQualifiedName(type);
++#     PyErr_Format(PyExc_AttributeError, "type '%S' has no attribute '%S'", tpname, name);
++set(_orig_set "    descrsetfunc local_set = Py_TYPE(attribute)->tp_descr_set;
++    if (local_set == NULL) {")
++set(_fixed_set "    descrsetfunc local_set = Py_TYPE(attribute)->tp_descr_set;
++    if (local_set == NULL && !(type->tp_flags & Py_TPFLAGS_IMMUTABLETYPE)) {
++      return PyType_Type.tp_setattro(typeobject, name, value);
++    } else if (local_set == NULL) {")
++set(_orig_none "  } else {
++    PyObject *tpname = SWIG_PyType_GetFullyQualifiedName(type);
++    PyErr_Format(PyExc_AttributeError, \"type '%S' has no attribute '%S'\", tpname, name);")
++set(_fixed_none "  } else if (!(type->tp_flags & Py_TPFLAGS_IMMUTABLETYPE)) {
++    return PyType_Type.tp_setattro(typeobject, name, value);
++  } else {
++    PyObject *tpname = SWIG_PyType_GetFullyQualifiedName(type);
++    PyErr_Format(PyExc_AttributeError, \"type '%S' has no attribute '%S'\", tpname, name);")
++foreach(_p set none)
++  string(FIND "${_content}" "${_orig_${_p}}" _pos)
++  if(_pos EQUAL -1)
++    message(FATAL_ERROR "fix-swig-3535.cmake: metatype setattro pattern (${_p}) not found in ${FILE}")
++  endif()
++  string(REPLACE "${_orig_${_p}}" "${_fixed_${_p}}" _content "${_content}")
++endforeach()
++
+ file(WRITE "${FILE}" "${_content}")

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 20:19:56 -0500
+Subject: [PATCH] MysqlDataset: read the rows as they arrive
+
+MysqlDataset::query asked the client library to store the whole result
+(mysql_store_result) and then copied every row out of that stored copy into
+its own records. The library's copy is freed only after the last row, so a
+large query holds the result twice at its peak. The 9068-row movie list holds
+47 MB of library buffers next to the 67 MB of records made from them. Those
+48 MB of blocks are spread through the heap the list is read into, and glibc
+keeps that memory once the list is gone.
+
+Read the rows as they arrive instead (mysql_use_result). Each row is copied
+into the records just as before, and nothing else uses the connection until
+the last row is read. A read error that ends the rows early raises, as a
+failed query does, rather than passing for the end of the result.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/xbmc/dbwrappers/mysqldataset.cpp b/xbmc/dbwrappers/mysqldataset.cpp
+index f4eb36a..715e47f 100644
+--- a/xbmc/dbwrappers/mysqldataset.cpp
++++ b/xbmc/dbwrappers/mysqldataset.cpp
+@@ -2013,7 +2013,9 @@ bool MysqlDataset::query(const std::string& query)
+     throw DbErrors("%s", db->getErrorMsg());
+ 
+   MYSQL* conn = handle();
+-  stmt = mysql_store_result(conn);
++  // Stream the rows: each one is copied into the result below as it arrives, so a stored copy of
++  // the whole result set in the client library would only double what the query holds at its peak.
++  stmt = mysql_use_result(conn);
+   if (!stmt)
+     throw DbErrors("Missing result set!");
+ 
+@@ -2094,6 +2096,14 @@ bool MysqlDataset::query(const std::string& query)
+     }
+     result.records.push_back(res);
+   }
++  // mysql_fetch_row returns NULL at the end of the rows and on a read error alike
++  if (mysql_errno(conn) != 0)
++  {
++    const std::string error = mysql_error(conn);
++    mysql_free_result(stmt);
++    result.clear();
++    throw DbErrors("Error reading the result set: %s", error.c_str());
++  }
+   mysql_free_result(stmt);
+   active = true;
+   ds_state = dsSelect;

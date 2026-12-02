@@ -82,3 +82,16 @@ yacer_add_test(
   KODI_SOURCES xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.cpp
                xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleTiming.cpp
 )
+# The fit lays every line under every offset and frame-rate ratio over all the
+# speech heard: with a film heard whole that is about 1.9e8 prefix-sum lookups
+# (gprof, TellsAFewSecondsTrimmedFromADrift), work the search really does. The
+# suite compiles without optimisation, and there each lookup is several calls
+# (std::clamp, std::min, vector::size and operator[] not inlined): the
+# whole-film cases took 9-25 s each on a laptop and passed the 30 s ctest
+# timeout under load. Built as it ships, -O2, the same cases take 0.6-0.9 s
+# (the same inputs and assertions). The test code itself stays unoptimised;
+# a coverage build keeps -O0 for its line counts.
+if(NOT YACER_COVERAGE)
+  set_property(SOURCE "${KODI_SOURCE}/xbmc/cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.cpp"
+               APPEND PROPERTY COMPILE_OPTIONS -O2)
+endif()

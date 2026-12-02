@@ -28,10 +28,10 @@ and must not outlive the logging, and the policy is put back.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index a0e274d587..e800a5d4bf 100644
+index ad5ea74a89..74774b73d9 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -23,6 +23,7 @@
+@@ -22,6 +22,7 @@
  #include "settings/MediaSettings.h"
  #include "settings/Settings.h"
  #include "settings/SettingsComponent.h"
@@ -39,7 +39,7 @@ index a0e274d587..e800a5d4bf 100644
  #include "utils/AMLUtils.h"
  #include "utils/log.h"
  #include "utils/StreamDetails.h"
-@@ -57,6 +58,20 @@
+@@ -56,6 +57,20 @@
  
  namespace
  {
@@ -57,10 +57,10 @@ index a0e274d587..e800a5d4bf 100644
 +  dvdKeepPolicy = -1;
 +}
 +
- //! The largest audio offset worth honouring, in seconds. Well past anything a
- //! viewer sets by hand, and short of the range where a mistaken sign would be
- //! driving the clock somewhere absurd.
-@@ -2321,7 +2336,15 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL)
+ 
+ std::mutex pollSyncMutex;
+ 
+@@ -2332,7 +2347,15 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
      return false;
    }
  
@@ -77,7 +77,7 @@ index a0e274d587..e800a5d4bf 100644
  
    am_packet_init(&am_private->am_pkt);
    // default stream type
-@@ -2834,6 +2857,18 @@ void CAMLCodec::CloseDecoder()
+@@ -2842,6 +2865,18 @@ void CAMLCodec::CloseDecoder()
    if (dv_enabled && dolby_vision_policy == AMDV_FORCE_OUTPUT_MODE)
      AmlDisplay->aml_set_drmProperty("dv_mode", DRM_MODE_OBJECT_CRTC, AMDV_OUTPUT_MODE_BYPASS);
  
@@ -93,10 +93,10 @@ index a0e274d587..e800a5d4bf 100644
 +    policy.Set(0);
 +  }
 +
-   {
-     std::lock_guard<std::mutex> lock(m_frameMutex);
-     ++m_frameGeneration;
-@@ -2896,7 +2931,10 @@ void CAMLCodec::CloseDecoder()
+   m_dll->codec_close(&am_private->vcodec);
+   dumpfile_close(am_private);
+ 
+@@ -2899,7 +2934,10 @@ void CAMLCodec::CloseDecoder()
    AmlDisplay->aml_set_drmProperty("dv_debug", DRM_MODE_OBJECT_CRTC, "enable_mel 0");
    AmlDisplay->aml_set_drmProperty("dv_debug", DRM_MODE_OBJECT_CRTC, "force_unmap");
  
@@ -108,7 +108,7 @@ index a0e274d587..e800a5d4bf 100644
  
    CloseAmlVideo();
  }
-@@ -3741,9 +3779,32 @@ void CAMLCodec::SetSpeed(int speed)
+@@ -3628,9 +3666,32 @@ void CAMLCodec::SetSpeed(int speed)
    }
  }
  
@@ -142,7 +142,7 @@ index a0e274d587..e800a5d4bf 100644
    int disable_video = show ? 0:1;
    if (saved_disable_video == disable_video)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-index 9338b862cb..38fb562be8 100644
+index 095b4096d3..9d8dc1a6f8 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 @@ -29,6 +29,7 @@ class PosixFile;
@@ -153,7 +153,7 @@ index 9338b862cb..38fb562be8 100644
  
  struct vpp_pq_ctrl_s {
  	unsigned int length;
-@@ -121,6 +122,7 @@ public:
+@@ -120,6 +121,7 @@ public:
    static void   StopVsyncWait();
    //! Signals the end of a vsync thread step; `vsync` if it followed a real vsync
    static void   PublishPresentStep(bool vsync);
@@ -161,7 +161,7 @@ index 9338b862cb..38fb562be8 100644
    //! Marks that the vsync thread queued a shown frame; PollVsync refuses a STEP until the
    //! next vsync (or timeout) so one vsync never gets two frames
    static void   NotePresented();
-@@ -131,7 +133,9 @@ public:
+@@ -130,7 +132,9 @@ public:
    static bool   WaitPresentStep(uint64_t& seen, int fenceFd);
  
  private:
@@ -173,7 +173,7 @@ index 9338b862cb..38fb562be8 100644
    void          SetVideoContrast(const int contrast);
    void          SetVideoBrightness(const int brightness);
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-index a90cc31c8c..ea2c6106d6 100644
+index b86b649c80..9da1052db0 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 @@ -20,6 +20,7 @@

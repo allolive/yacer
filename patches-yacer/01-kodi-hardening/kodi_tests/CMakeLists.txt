@@ -20,6 +20,7 @@ yacer_add_test(
   SOURCES TestMessageQueueDrain.cpp
   KODI_SOURCES xbmc/cores/VideoPlayer/DVDMessage.cpp
                xbmc/cores/VideoPlayer/DVDMessageQueue.cpp
+               xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.cpp
                xbmc/threads/Event.cpp
                xbmc/platform/posix/threads/RecursiveMutex.cpp
   INCLUDES ${YACER_SHIMS} ${KODI_SOURCE}/xbmc/platform/posix
@@ -36,4 +37,31 @@ yacer_add_test(
 yacer_add_test(
   NAME DisplayTimeAnchors
   SOURCES TestDisplayTimeAnchors.cpp
+)
+
+# A video DTS that is only the PTS copied by a PES without a DTS, in a stream
+# whose DTS lag its PTS: header-only.
+yacer_add_test(
+  NAME DemuxDtsFromPts
+  STANDARD 17
+  SOURCES TestDemuxDtsFromPts.cpp
+)
+
+# The broadcast's own DTS/PTS through the demuxer's guard and on through
+# VideoPlayer's UpdateTimestamps and CheckContinuity, extracted unchanged from
+# the patched tree at configure time.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${KODI_SOURCE}/xbmc/cores/VideoPlayer/VideoPlayer.cpp"
+  "${KODI_SOURCE}/xbmc/cores/VideoPlayer/VideoPlayer.h"
+  "${KODI_SOURCE}/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemux.h"
+  "${CMAKE_SOURCE_DIR}/videoplayer_continuity_sections.py")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/videoplayer_continuity_sections.py"
+  "${KODI_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/continuity"
+  COMMAND_ERROR_IS_FATAL ANY)
+yacer_add_test(
+  NAME DemuxDtsContinuity
+  STANDARD 20
+  SOURCES TestDemuxDtsContinuity.cpp
+  INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}/continuity
 )

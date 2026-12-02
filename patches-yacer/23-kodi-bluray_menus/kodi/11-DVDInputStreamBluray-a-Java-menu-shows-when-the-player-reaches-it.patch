@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 00:40:00 -0500
+Subject: [PATCH] DVDInputStreamBluray: a Java menu shows when the player
+ reaches it
+
+A Java menu is drawn as soon as libbluray reaches its title, which is
+the player's read position: seconds ahead of what is on screen. The
+buttons showed over the previous clip, and did nothing until it was
+over.
+
+Hold a Java menu drawn while the player plays out the clip before it,
+and show it when the next stream is read, or at its still. A menu
+drawn at any other time, and any clear, still shows at once.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -52,6 +52,7 @@
+ #define HDMV_PID_IG_FIRST         0x1400
+ #define HDMV_PID_IG_LAST          0x141f
+ 
++class CDVDOverlayGroup;
+ class CDVDOverlayImage;
+ struct AVStream;
+ class IVideoPlayer;
+@@ -227,7 +228,8 @@
+ protected:
+   struct SPlane;
+ 
+-  void OverlayFlush(int64_t pts, int plane);
++  void OverlayFlush(int64_t pts, int plane, bool java = false);
++  void ReleaseDeferredMenu();
+   bool MenuGraphicsShown() const;
+   void OverlayClose(int plane);
+   static void OverlayClear(SPlane& plane, int x, int y, int w, int h);
+@@ -257,7 +259,12 @@
+   uint32_t m_angle = 0;
+   bool m_menu = false;
+   bool m_isInMainMenu = false;
+-  bool m_hasOverlay = false;
++  std::atomic<bool> m_hasOverlay{false};
++  //! A Java menu drawn while the player plays out the clip before it
++  std::shared_ptr<CDVDOverlayGroup> m_deferredMenu;
++  bool m_deferredMenuShown = false;
++  CCriticalSection m_deferredMenuLock;
++  std::atomic<bool> m_menuDeferred{false};
+   bool m_navmode = false;
+   int m_dispTimeBeforeRead = 0;
+   int                 m_nTitles = -1;
+@@ -294,7 +301,8 @@
+     HOLD_DATA,
+     HOLD_STILL,
+     HOLD_ERROR,
+-  } m_hold = HOLD_NONE;
++  };
++  std::atomic<EHoldState> m_hold{HOLD_NONE};
+   //! Units libbluray has failed to read since it last returned data
+   unsigned int m_readErrors = 0;
+   BD_EVENT m_event;
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -494,6 +494,11 @@
+ // close file and reset everything
+ void CDVDInputStreamBluray::Close()
+ {
++  {
++    std::unique_lock lock(m_deferredMenuLock);
++    m_deferredMenu.reset();
++    m_menuDeferred = false;
++  }
+   CloseMVCDemux();
+   FreeTitleInfo();
+ 
+@@ -615,6 +620,7 @@
+     pid = m_event.param;
+     m_player->OnDiscNavResult(static_cast<void*>(&pid), BD_EVENT_STILL_TIME);
+     m_hold = HOLD_STILL;
++    ReleaseDeferredMenu();
+     break;
+ 
+   case BD_EVENT_STILL:
+@@ -832,6 +838,8 @@
+       if (m_hold == HOLD_HELD)
+          return 0;
+ 
++      ReleaseDeferredMenu();
++
+       if (m_hold == HOLD_ERROR || m_aborted || HasGivenUpReading())
+         return -1;
+ 
+@@ -1210,7 +1218,7 @@
+ #endif
+ }
+ 
+-void CDVDInputStreamBluray::OverlayFlush(int64_t pts, int plane)
++void CDVDInputStreamBluray::OverlayFlush(int64_t pts, int plane, bool java)
+ {
+ #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
+   // A menu - a disc program's graphics, an HDMV menu's buttons - is drawn as the program reaches
+@@ -1225,12 +1233,43 @@
+   group->SetOverlayContainerFlushable(!menu);
+   group->m_overlays.assign(m_planes[plane].o.begin(), m_planes[plane].o.end());
+ 
++  std::unique_lock lock(m_deferredMenuLock, std::defer_lock);
++  if (menu)
++  {
++    lock.lock();
++    // the player is still showing the clip before the menu's title
++    if (java && !group->m_overlays.empty() && (m_hold == HOLD_HELD || m_hold == HOLD_DATA))
++    {
++      m_deferredMenuShown = MenuGraphicsShown();
++      m_deferredMenu = std::move(group);
++      m_menuDeferred = true;
++      return;
++    }
++    m_deferredMenu.reset();
++    m_menuDeferred = false;
++  }
++
+   m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
+   if (menu)
+     m_hasOverlay = MenuGraphicsShown();
+ #endif
+ }
+ 
++void CDVDInputStreamBluray::ReleaseDeferredMenu()
++{
++  if (!m_menuDeferred)
++    return;
++
++  std::unique_lock lock(m_deferredMenuLock);
++  if (!m_deferredMenu)
++    return;
++
++  auto group = std::move(m_deferredMenu);
++  m_menuDeferred = false;
++  m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
++  m_hasOverlay = m_deferredMenuShown;
++}
++
+ bool CDVDInputStreamBluray::MenuGraphicsShown() const
+ {
+ #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
+@@ -1382,7 +1421,7 @@
+   }
+ 
+   if(ov->cmd == BD_ARGB_OVERLAY_FLUSH)
+-    OverlayFlush(ov->pts, ov->plane);
++    OverlayFlush(ov->pts, ov->plane, true);
+ }
+ #endif
+ 

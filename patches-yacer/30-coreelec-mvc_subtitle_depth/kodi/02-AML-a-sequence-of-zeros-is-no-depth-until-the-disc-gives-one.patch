@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] AML: a sequence of zeros is no depth until the disc gives one
+
+Many 3D discs carry offset sequences that hold nothing but zeros: the
+disc set no subtitle depth, it did not put every subtitle on the screen
+plane. Taken as a depth, those zeros would replace the depth setting
+(01) and flatten every subtitle.
+
+CAMLSubtitleDepthRule (AMLSubtitleDepth.h, header-only) gives a
+sequence's offset as a depth only once that sequence has given a value
+other than zero; until then the picture has none and the setting stands
+in. From then on the disc's zeros are depths too. What a sequence has
+given is kept for the film, through seeks. The first time a sequence
+gives the subtitles their depth is logged once (INFO), with the time.
+
+AML code only.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLSubtitleDepth.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLSubtitleDepth.h
+new file mode 100644
+index 0000000..90c2c8a
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLSubtitleDepth.h
+@@ -0,0 +1,45 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *  This file is part of CoreELEC - https://coreelec.org
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <optional>
++
++//! Which offsets of a 3D Blu-ray's offset sequence are a subtitle depth (CMVCOffsetMetadata
++//! reads them). A sequence that has given nothing but zeros is a disc that set no subtitle
++//! depth, not one that put every subtitle on the screen plane: it gives none, and the depth
++//! setting stands in, until it gives a value of its own; from then on its zeros are depths
++//! too. What a sequence has given is kept for the film, through seeks.
++class CAMLSubtitleDepthRule
++{
++public:
++  static constexpr int SEQUENCES = 64;
++
++  //! the subtitle depth of the offset `offset` that sequence `sequence` gives a picture
++  std::optional<int> Depth(int sequence, int offset)
++  {
++    if (sequence < 0 || sequence >= SEQUENCES)
++      return std::nullopt;
++    const uint64_t bit = uint64_t{1} << sequence;
++    if (offset != 0)
++      m_given |= bit;
++    if (!(m_given & bit))
++      return std::nullopt;
++    return offset;
++  }
++
++  //! whether the sequence has given a value of its own
++  bool Given(int sequence) const
++  {
++    return sequence >= 0 && sequence < SEQUENCES && (m_given & (uint64_t{1} << sequence));
++  }
++
++private:
++  uint64_t m_given = 0;
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index b1a3c90..a7f7e0e 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -62,7 +62,8 @@ endif()
+ 
+ # header-only AML parts
+ if(TARGET ${APP_NAME_LC}::AML)
+-  list(APPEND HEADERS AMLPicProbe.h)
++  list(APPEND HEADERS AMLPicProbe.h
++                      AMLSubtitleDepth.h)
+ endif()
+ 
+ core_add_library(dvdvideocodecs)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index b098c18..885fe9f 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -1074,8 +1074,17 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+     // none where the stream has no depth for the subtitle: the setting stands in
+     pVideoPicture->m_3dSubtitleDepth.reset();
+     if (m_mvcOffsets && m_subtitlePlane != CMVCOffsetMetadata::NO_PLANE)
+-      pVideoPicture->m_3dSubtitleDepth =
+-          m_mvcOffsets->GetDepth(static_cast<double>(m_Codec->GetOMXPts()), m_subtitlePlane);
++    {
++      const bool given = m_subtitleDepthRule.Given(m_subtitlePlane);
++      pVideoPicture->m_3dSubtitleDepth = m_subtitleDepthRule.Depth(
++          m_subtitlePlane,
++          m_mvcOffsets->GetDepth(static_cast<double>(m_Codec->GetOMXPts()), m_subtitlePlane));
++      if (!given && pVideoPicture->m_3dSubtitleDepth)
++        CLog::Log(LOGINFO,
++                  "CDVDVideoCodecAmlogic: MVC subtitle depth: offset sequence {} gives the "
++                  "subtitles their depth from {:.3f} s",
++                  m_subtitlePlane, pVideoPicture->pts / DVD_TIME_BASE);
++    }
+ 
+     if (m_seekPreroll.ShouldDrop(m_videobuffer.pts != DVD_NOPTS_VALUE
+                                      ? std::optional<double>{m_videobuffer.pts}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+index fdcaa38..f180d3b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+@@ -12,6 +12,7 @@
+ #include "AMLHdr10PlusHook.h"
+ #include "AMLInbandDovi.h"
+ #include "AMLSeekPreroll.h"
++#include "AMLSubtitleDepth.h"
+ #include "DVDVideoCodec.h"
+ #include "DVDStreamInfo.h"
+ #include "threads/CriticalSection.h"
+@@ -135,6 +136,7 @@ protected:
+   std::vector<uint8_t> m_frameNumBuffer;
+   std::unique_ptr<CMVCOffsetMetadata> m_mvcOffsets;
+   int m_subtitlePlane{CMVCOffsetMetadata::NO_PLANE};
++  CAMLSubtitleDepthRule m_subtitleDepthRule;
+ private:
+   void OpenAsInbandDovi();
+   void MarkHdr10PlusRemoved();

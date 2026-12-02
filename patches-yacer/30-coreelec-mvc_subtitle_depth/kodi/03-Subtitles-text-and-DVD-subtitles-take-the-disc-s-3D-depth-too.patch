@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] Subtitles: text and DVD subtitles take the disc's 3D depth too
+
+Upstream draws only picture subtitles (DVDOVERLAY_TYPE_IMAGE) with the
+disc's depth. A text subtitle on a 3D film - a file's, one the subtitle
+translation writes, or an SSA track - and a DVD subtitle sit on the same
+picture and need the same depth, or they float in front of or behind
+the scene the disc authored for. Every overlay now takes its buffer's
+depth; where the disc gives none the setting applies as before (01).
+
+Text is drawn in screen coordinates (ALIGN_SCREEN), where upstream's
+scaling leaves the depth unscaled; the disc's offset is in pixels of the
+picture, so for text it follows the picture's scale on screen
+(destination width over source width), as upstream's picture-subtitle
+scaling does.
+
+Shared code, and why it cannot be AML code: the overlay renderer is
+where each overlay is drawn with its depth; two call sites and one
+scale.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index c662988..99cd3bb 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -180,8 +180,7 @@ void CRenderer::Render(int idx, float depth)
+         continue;
+ 
+       if (!(hdrComposite && o->m_isHDROverlay))
+-        Render(o.get(),
+-               it->overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ? it->depth : std::nullopt);
++        Render(o.get(), it->depth);
+     }
+   }
+ 
+@@ -221,8 +220,7 @@ void CRenderer::RenderHDROverlays(int idx)
+                                                              stereoView, m_stereomode))
+         continue;
+ 
+-      Render(o.get(),
+-             it->overlay_dvd->IsOverlayType(DVDOVERLAY_TYPE_IMAGE) ? it->depth : std::nullopt);
++      Render(o.get(), it->depth);
+     }
+   }
+ 
+@@ -256,6 +254,9 @@ void CRenderer::Render(COverlay* o, std::optional<int> subtitleDepth)
+       scale_y = m_rv.Height();
+       scale_w = scale_x;
+       scale_h = scale_y;
++      // text: a disc's depth is in pixels of the picture, so it follows the picture's scale
++      if (m_rs.Width() > 0)
++        depthScale = m_rd.Width() / m_rs.Width();
+     }
+     else if (align == COverlay::ALIGN_SCREEN_AR)
+     {

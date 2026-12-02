@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 16:00:00 -0500
+Subject: [PATCH] AML: a timed start lands on the display grid
+
+29_15 restarts the clock where the engine places the sound: reading the
+stop at the instant answered. That instant was off the display's refresh
+grid, so every frame after it landed by the remainder against the clock,
+which the genlock's placement (whole refreshes only) cannot take out. Build
+29d: the genlock's phase at the first frame after each timed un-pause read
++14.32, +13.54 and -18.33 ms, against -0.4 to +0.6 ms after every plain
+resume before; the engine measured the picture 15 to 17 ms behind the clock
+from then on, and the first moving frame 56 ms later than before.
+
+The request now carries the display grid (yse_shm.h page proto 3, agreed
+with the engine): start_grid_ns, the CLOCK_MONOTONIC_RAW instant at which
+the clock reading its start value puts the picture at phase 0, and
+start_period_ns, the vblank period (the refresh, not the frame: 24p on 60 Hz
+is on the 60 Hz grid). The AML codec takes it from the genlock's own phase
+(CAMLGenlock::Phase, as the start alignment does) for the clock where it
+stopped and the frame last presented: the phase a start now would have, so
+starting that much later takes it out. The engine answers on the first grid
+instant at or after its earliest; its hold lasts that much longer, under
+its carrier, and the lead-in stays whole. Kodi's anchor is unchanged.
+
+A seek while paused uses the same rule (the clock where the seek's start
+left it); the saved-spot start will.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index aec572a..ed8cbb9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2368,7 +2368,31 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         return phase;
+       });
+   // an un-pause on the sync engine's device starts the sound ahead of the picture
+-  m_processInfo.SetTimedResume([] { return AMLSyncEngine::TimedUnpause(); });
++  m_processInfo.SetTimedResume(
++      [this]
++      {
++        // The sound restarts where the engine places it, and the clock with it:
++        // on the display's grid, so the picture keeps its phase against the
++        // refresh (an instant off it moves every frame by the remainder, which
++        // the placement cannot take out). The phase a start now would have,
++        // for the clock where it stopped and the frame last presented.
++        const double rate = static_cast<double>(aml_resolution_rate());
++        const double pts = m_presentedPts.load(std::memory_order_relaxed);
++        CDVDClock* clock = m_clock;
++        int64_t grid = 0;
++        int64_t period = 0;
++        if (clock && rate > 0.0 && pts != DVD_NOPTS_VALUE)
++        {
++          const int64_t now = AMLSyncEngine::RawNowNs();
++          if (const auto phase = CAMLGenlock::Phase(rate, clock->GetClock(), m_processInfo,
++                                                    m_hints.hdrType, pts))
++          {
++            grid = AMLSyncEngine::StartGridNs(now, *phase);
++            period = std::llround(1e9 / rate);
++          }
++        }
++        return AMLSyncEngine::TimedUnpause(grid, period);
++      });
+ }
+ 
+ 
+@@ -3566,6 +3590,9 @@ void CAMLCodec::GenlockTick(uint64_t omxPts)
+   if (!m_opened.load(std::memory_order_acquire) || omxPts == DVD_NOPTS_VALUE)
+     return;
+ 
++  // the frame on screen, for the grid a timed start lands on
++  m_presentedPts.store(static_cast<double>(omxPts), std::memory_order_relaxed);
++
+   CDVDClock* clock = m_hints.pClock;
+   if (!clock)
+     return;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index a66274d..15d46d2 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -11,6 +11,7 @@
+ #include "AMLGenlock.h"
+ #include "DVDVideoCodec.h"
+ #include "cores/VideoPlayer/DVDStreamInfo.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/IPlayer.h"
+ #include "windowing/Resolution.h"
+ #include "rendering/RenderSystem.h"
+@@ -218,6 +219,7 @@ private:
+   CProcessInfo &m_processInfo;
+   CDVDClock* const m_clock;
+   CAMLGenlock      m_genlock;
++  std::atomic<double> m_presentedPts{DVD_NOPTS_VALUE}; //!< the last frame the genlock saw presented
+   int m_decoder_timeout{0};
+   //! Steady: these bound the drain and a decoder that hangs, and the wall clock can step under
+   //! them. The decoder makes progress when it takes a packet, its input level drops or it gives
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 01dd60f..d0df19a 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -571,13 +571,15 @@ std::optional<Page> CPageWriter::Read() const
+   return std::nullopt;
+ }
+ 
+-uint32_t CPageWriter::RequestStart(StartKind kind, uint64_t frame)
++uint32_t CPageWriter::RequestStart(StartKind kind, uint64_t frame, int64_t gridNs, int64_t periodNs)
+ {
+   std::unique_lock lock(m_write);
+   if (!m_page)
+     return 0;
+   m_page->start_kind = kind;
+   m_page->start_frame = frame;
++  m_page->start_grid_ns = gridNs;
++  m_page->start_period_ns = periodNs;
+   uint32_t seq = __atomic_load_n(&m_page->start_seq, __ATOMIC_RELAXED) + 1;
+   if (seq == 0)
+     seq = 1; // 0 is never asked
+@@ -598,8 +600,6 @@ std::optional<StartAnswer> ReadStartAnswer(const std::string& path)
+   return a;
+ }
+ 
+-namespace
+-{
+ int64_t RawNowNs()
+ {
+   struct timespec ts{};
+@@ -607,6 +607,13 @@ int64_t RawNowNs()
+   return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+ }
+ 
++int64_t StartGridNs(int64_t rawNowNs, double phaseUs)
++{
++  return rawNowNs + std::llround(phaseUs * 1000.0);
++}
++
++namespace
++{
+ std::atomic<bool> engineStreamOpen{false};
+ } // namespace
+ 
+@@ -647,7 +654,7 @@ std::optional<int64_t> StartAnswerWaitNs(const std::string& path)
+   return static_cast<int64_t>(a->leadin_cfg_ms) * 1'000'000;
+ }
+ 
+-std::optional<double> TimedUnpause(const std::string& startPath)
++std::optional<double> TimedUnpause(int64_t gridNs, int64_t periodNs, const std::string& startPath)
+ {
+   if (!EngineStreamOpen())
+     return std::nullopt;
+@@ -655,7 +662,8 @@ std::optional<double> TimedUnpause(const std::string& startPath)
+   if (!wait)
+     return std::nullopt;
+   // the stop frame is the engine's own: it soft-held there
+-  const uint32_t seq = CPageWriter::GetInstance().RequestStart(START_UNPAUSE, 0);
++  const uint32_t seq =
++      CPageWriter::GetInstance().RequestStart(START_UNPAUSE, 0, gridNs, periodNs);
+   const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
+   if (!a)
+   {
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index bda7c9c..ef07010 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -65,14 +65,14 @@ constexpr const char* ENGINE_CTL = "hw:CARD=YSE";
+ constexpr const char* CODEC_CONTROL = "Audio Codec";
+ 
+ 
+-//! \brief The player page (yse_shm.h struct yse_kpage, proto 2). Kodi writes it,
++//! \brief The player page (yse_shm.h struct yse_kpage, proto 3). Kodi writes it,
+ //! under a seqlock; the engine reads it for the landing and its ALSA plugin, in
+ //! this process, for the flush and generation marks. Created once, never
+ //! removed: a reader keeps its mapping across a Kodi restart.
+ constexpr const char* PAGE_DIR = "/run/yse";
+ constexpr const char* PAGE_PATH = "/run/yse/page";
+ constexpr uint32_t PAGE_MAGIC = 0x31475059; // "YPG1"
+-constexpr uint32_t PROTO = 2;
++constexpr uint32_t PROTO = 3;
+ 
+ //! \brief What a timed start asks of the engine (yse_shm.h enum yse_start_kind).
+ enum StartKind : uint32_t
+@@ -118,6 +118,12 @@ struct Page
+   uint32_t start_seq; //!< one more per request; 0 = never asked (atomic builtins only)
+   uint32_t start_kind;
+   uint64_t start_frame;
++  //! proto 3: the display grid the timed start lands on, written with the kind
++  //! and frame: the clock reading its start value at start_grid_ns puts the
++  //! picture at phase 0, and so does every whole number of start_period_ns (the
++  //! vblank period) from it; 0 = no grid
++  int64_t start_grid_ns;
++  int64_t start_period_ns;
+ };
+ 
+ static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
+@@ -129,7 +135,8 @@ static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
+                   offsetof(Page, pair_mono_ns) == 80 && offsetof(Page, pair_raw_ns) == 88 &&
+                   offsetof(Page, err_k_us) == 96 && offsetof(Page, pub_count) == 104 &&
+                   offsetof(Page, start_seq) == 112 && offsetof(Page, start_kind) == 116 &&
+-                  offsetof(Page, start_frame) == 120 && sizeof(Page) == 128,
++                  offsetof(Page, start_frame) == 120 && offsetof(Page, start_grid_ns) == 128 &&
++                  offsetof(Page, start_period_ns) == 136 && sizeof(Page) == 144,
+               "struct yse_kpage, as yse_shm.h lays it out");
+ 
+ //! \brief The frame on screen and the master clock, as the page carries them:
+@@ -327,7 +334,7 @@ public:
+ 
+   //! \brief Asks the engine for a timed start, with the clock still stopped:
+   //! the request's number, which the answer carries (0: no page).
+-  uint32_t RequestStart(StartKind kind, uint64_t frame);
++  uint32_t RequestStart(StartKind kind, uint64_t frame, int64_t gridNs = 0, int64_t periodNs = 0);
+ 
+ private:
+   template<typename F>
+@@ -387,6 +394,15 @@ bool EngineStreamOpen();
+ //! what it stopped at (the engine's first held frame is told then), the
+ //! engine replaying the sound already heard meanwhile. None where there is no
+ //! engine stream or no answer: the clock then starts at once.
+-std::optional<double> TimedUnpause(const std::string& startPath = START_PATH);
++std::optional<double> TimedUnpause(int64_t gridNs,
++                                   int64_t periodNs,
++                                   const std::string& startPath = START_PATH);
++
++//! \brief The display grid for a timed start, in CLOCK_MONOTONIC_RAW: the
++//! instant at which the clock reading its start value puts the picture at phase
++//! 0, from \p phaseUs, the phase a start now would have (CAMLGenlock::Phase, in
++//! DVD time): starting that much later takes it out.
++int64_t StartGridNs(int64_t rawNowNs, double phaseUs);
++int64_t RawNowNs();
+ 
+ } // namespace AMLSyncEngine

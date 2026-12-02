@@ -30,7 +30,7 @@ diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/x
 index 48181a6..f66a967 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
-@@ -101,6 +101,17 @@ CDVDInputStreamBluray::~CDVDInputStreamBluray()
+@@ -101,6 +101,16 @@ CDVDInputStreamBluray::~CDVDInputStreamBluray()
    Close();
  }
  
@@ -40,7 +40,6 @@ index 48181a6..f66a967 100644
 +
 +  // the extension's file may be waiting out a stalled source on the player thread
 +  std::unique_lock lock(m_mvcInputLock);
-+  m_mvcAborted = true;
 +  if (m_pMVCInput)
 +    m_pMVCInput->Abort();
 +}
@@ -48,14 +47,14 @@ index 48181a6..f66a967 100644
  bool CDVDInputStreamBluray::IsEOF()
  {
    return false;
-@@ -1756,9 +1767,15 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
+@@ -1756,9 +1766,15 @@ bool CDVDInputStreamBluray::OpenMVCDemux(int playItem)
    CLog::Log(LOGDEBUG, "CDVDInputStreamBluray::OpenMVCDemuxer(): Opening MVC extension stream at {}", strFileName);
  
    CFileItem fileitem(CURL(strFileName), false);
 -  m_pMVCInput = new CDVDInputStreamFile(fileitem, 0);
 +  {
 +    std::unique_lock lock(m_mvcInputLock);
-+    if (m_mvcAborted)
++    if (m_aborted)
 +      return false;
 +    auto* input = new CDVDInputStreamFile(fileitem, 0);
 +    input->SetWaitsForUser(true);
@@ -66,7 +65,7 @@ index 48181a6..f66a967 100644
    if (!m_pMVCInput->Open())
    {
      CloseMVCDemux();
-@@ -1790,8 +1807,14 @@ bool CDVDInputStreamBluray::CloseMVCDemux()
+@@ -1790,8 +1806,14 @@ bool CDVDInputStreamBluray::CloseMVCDemux()
      m_pMVCDemux = nullptr;
    }
  
@@ -95,13 +94,12 @@ index 559ff1e..5bda8fd 100644
    bool IsEOF() override;
    int64_t GetLength() override;
    int GetBlockSize() override { return 6144; }
-@@ -250,6 +251,9 @@ protected:
+@@ -250,6 +251,8 @@ protected:
    // MVC related members
    CDemuxMVC*          m_pMVCDemux = nullptr;
    CDVDInputStream    *m_pMVCInput = nullptr;
 +  //! guards m_pMVCInput against Abort, which comes from another thread
 +  CCriticalSection    m_mvcInputLock;
-+  bool                m_mvcAborted = false;
    bool                m_bMVCPlayback = false;
    int                 m_nMVCSubPathIndex = 0;
    int                 m_nMVCClip = -1;

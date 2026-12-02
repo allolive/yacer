@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display kept through a TV re-syncing its link
+
+A TV re-syncing its HDMI link reads disconnected, or with a short mode and
+capability list, for a second or two. The drivers' emulation is then read
+as not available: the frame-packed modes leave Kodi's list and the film
+drops to 2D with a mode switch, which makes the TV re-sync again. As
+Active 3D did, the emulation's 3D is kept while the drivers emulate, and
+otherwise until a second read agrees; the hotplug handling already keeps a
+playing film's mode while it is listed, frame-packed ones included.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index 480621f..efc80fd 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -1149,7 +1149,24 @@ void CAMLDisplay::aml_refresh_display_caps()
+       settingsComponent->GetSettings()->GetBool(
+           CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D);
+   m_support_3d_native = support_3d;
++  const bool emulated_before = m_support_3d && !support_3d;
+   m_support_3d = AMLFs3d::Support3D(support_3d, emulable, control);
++  // A sink re-syncing its HDMI link reads short for a second or two: while the
++  // drivers emulate, its 3D stays, or the film drops to 2D with a mode switch
++  // that makes it re-sync again; otherwise until a second read agrees
++  if (!m_support_3d && emulated_before && control && aml_get_display_connected())
++  {
++    const bool running = aml_fs3d_emulating();
++    if (running || !m_fpDropSeen)
++    {
++      m_fpDropSeen = !running;
++      m_support_3d = true;
++      CLog::Log(LOGINFO, "CAMLDisplay::{} - 3D on a VRR display read as not available, kept",
++                __FUNCTION__);
++    }
++  }
++  else
++    m_fpDropSeen = false;
+ }
+ 
+ bool CAMLDisplay::set_native_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name,
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index 0c99a89..d9ada09 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -216,6 +216,8 @@ public:
+   //! entering emulated frame packing: say the rate it plays at, once
+   void aml_fs3d_notify_entry(bool entered);
+   bool m_fpNotified = false;
++  //! a read without the emulation's 3D already seen once (see aml_refresh_display_caps)
++  bool m_fpDropSeen = false;
+   static constexpr const char* FS3D_SWITCH = "/sys/class/amhdmitx/amhdmitx0/fs3d";
+   static constexpr const char* FS3D_CAP = "/sys/class/amhdmitx/amhdmitx0/fs3d_cap";
+   static constexpr const char* FS3D_STATE = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";

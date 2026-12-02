@@ -1,0 +1,107 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] bluetooth: restore the audio device by its id, as Kodi lists it now
+
+The add-on remembers Kodi's audio device as Kodi stores it, "<id>|<label>",
+and sets it back at every Kodi start (and when a Bluetooth sink goes). Kodi
+matches the value it is given against the devices it lists, whole: once the
+label has changed since it was remembered (a new kernel names the card
+differently), nothing matches and Kodi falls back to its default output.
+A bare id set at run time does the same (Kodi maps a bare id to its device
+only when it validates its settings at its own start). Seen on the box after
+the engine's card was renamed ("Dummy, Dummy PCM" to "YSE, HDMI"): Kodi had
+moved its own setting to the new label at start, then the add-on set the old
+string back, or the bare id, and the main output became "Default
+(AML-AUGESOUND Analog)".
+
+Set the device back as Kodi lists it now: the option of
+audiooutput.audiodevice whose id is the remembered one; when Kodi lists no
+such device, leave the setting as it is.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/src/resources/lib/modules/bluetooth.py
++++ b/src/resources/lib/modules/bluetooth.py
+@@ -83,6 +83,37 @@
+     def do_init(self):
+         self.visible = True
+ 
++    @staticmethod
++    def _listed_device(device, options):
++        """The device Kodi lists now that is the stored one: the option whose
++        id (the part before '|') is the stored device's id, as Kodi stores it,
++        "<id>|<label>". A stored string whose label has changed since (a new
++        kernel, a renamed card) matches no device as it stands, and neither
++        does a bare id set at run time: Kodi then falls back to its default
++        output. None when Kodi lists no such device."""
++        if not device:
++            return None
++        want = device.split('|', 1)[0]
++        for value in options:
++            if value.split('|', 1)[0] == want:
++                return value
++        return None
++
++    def _kodi_device(self, device):
++        """_listed_device against the audio devices Kodi lists now"""
++        result = oe.jsonrpc({
++            'method': 'Settings.GetSettings',
++            'params': {'level': 'expert', 'filter': {'section': 'system', 'category': 'audio'}},
++        })
++        options = []
++        for setting in (result or {}).get('settings', []):
++            if setting.get('id') == 'audiooutput.audiodevice':
++                options = [o.get('value', '') for o in setting.get('options', [])]
++        listed = self._listed_device(device, options)
++        if listed is None:
++            log.log(f'Audio device {device} is not listed now: left as it is', log.INFO)
++        return listed
++
+     @log.log_function()
+     def start_service(self):
+         self._restore_audio_on_start()
+@@ -146,13 +177,15 @@
+         saved_device = oe.read_setting('bluetooth', 'default_audio_device')
+         if saved_device:
+             log.log(f'Restoring audio device on start: {saved_device}', log.DEBUG)
+-            oe.jsonrpc({
+-                'method': 'Settings.SetSettingValue',
+-                'params': {
+-                    'setting': 'audiooutput.audiodevice',
+-                    'value': saved_device,
+-                },
+-            })
++            listed = self._kodi_device(saved_device)
++            if listed:
++                oe.jsonrpc({
++                    'method': 'Settings.SetSettingValue',
++                    'params': {
++                        'setting': 'audiooutput.audiodevice',
++                        'value': listed,
++                    },
++                })
+             oe.write_setting('bluetooth', 'default_audio_device', '')
+         saved_passthrough = oe.read_setting('bluetooth', 'passthrough')
+         if saved_passthrough:
+@@ -795,13 +828,15 @@
+             log.log(f'Current audio device: {current_device}', log.INFO)
+             if 'PULSE' in current_device:
+                 log.log(f'Restoring audio device to: {saved_device}', log.INFO)
+-                oe.jsonrpc({
+-                    'method': 'Settings.SetSettingValue',
+-                    'params': {
+-                        'setting': 'audiooutput.audiodevice',
+-                        'value': saved_device,
+-                    },
+-                })
++                listed = self._kodi_device(saved_device)
++                if listed:
++                    oe.jsonrpc({
++                        'method': 'Settings.SetSettingValue',
++                        'params': {
++                            'setting': 'audiooutput.audiodevice',
++                            'value': listed,
++                        },
++                    })
+                 log.log(f'Audio device restored successfully', log.INFO)
+             else:
+                 log.log(f'Not on PULSE, skipping audio device restore', log.INFO)

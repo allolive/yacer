@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 18:00:00 -0500
+Subject: [PATCH] AMLDisplay: pass the out-fence pointer to the atomic commit
+ whole
+
+FlipPage() hands the CRTC's OUT_FENCE_PTR the address of m_outFenceFd
+through set_drmProp(), whose value parameter was an unsigned int: the
+64-bit pointer lost its upper half. That worked only while the object
+happened to sit below 4 GiB (glibc's brk heap on this non-PIE binary);
+with an allocator that maps its memory high (jemalloc), every page flip
+gave the kernel a bad user pointer, the atomic commit failed (logged at
+debug level only) and the GUI never reached the OSD plane: menus and
+the OSD stayed invisible while video and input worked.
+
+The property value is 64-bit in the DRM API; take it as uint64_t.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -708,7 +708,7 @@
+ }
+ 
+ void CAMLDRMUtils::set_drmProp(unsigned int id, std::string name,
+-  unsigned int obj_type, unsigned int value, drmModeAtomicReqPtr req)
++  unsigned int obj_type, uint64_t value, drmModeAtomicReqPtr req)
+ {
+   unsigned int i;
+   int res;
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -137,7 +137,7 @@
+                   void* data = nullptr,
+                   int* data_len = nullptr);
+   void set_drmProp(unsigned int id, std::string name,
+-    unsigned int obj_type, unsigned int value, drmModeAtomicReqPtr req);
++    unsigned int obj_type, uint64_t value, drmModeAtomicReqPtr req);
+   bool SupportsFormat(drmModePlane *plane, uint32_t format);
+   int m_fd{-1};
+   int m_width;

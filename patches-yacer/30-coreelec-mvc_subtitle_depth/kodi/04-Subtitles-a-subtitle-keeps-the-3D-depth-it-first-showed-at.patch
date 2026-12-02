@@ -1,0 +1,202 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] Subtitles: a subtitle keeps the 3D depth it first showed at
+
+Upstream draws a subtitle at the depth of every picture, so a subtitle
+on screen moves in depth with the disc's offset sequence. A subtitle
+now takes the disc's depth of its first drawn picture and holds it
+until it goes; the next one takes the depth of its own first frame.
+
+OVERLAY::CDepthLatches (OverlayStereoDepth.h, ours) holds the depth per
+subtitle source, so every overlay drawn of it (a redraw, an overlay
+rebuilt after a cache release) shares it: a picture subtitle's display
+set for as long as it exists, a text stream (one picture of all lines
+on screen) until nothing of it is drawn. A source that is gone gives
+its place up at the next draw. The viewer's settings are not held: they
+are read at every draw and move a subtitle at once.
+
+Shared code, and why it cannot be AML code: the renderer is the only
+place a subtitle is drawn and the only one that knows when text stops
+drawing; the two draw calls take the held depth and the text path says
+when nothing is drawn, the rest is in OverlayStereoDepth.cpp.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+index bff0bec..2dbfaea 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/CMakeLists.txt
+@@ -2,6 +2,7 @@ set(SOURCES BaseRenderer.cpp
+             ColorManager.cpp
+             OverlayRenderer.cpp
+             OverlayRendererUtil.cpp
++            OverlayStereoDepth.cpp
+             RenderFactory.cpp
+             RenderFlags.cpp
+             RenderManager.cpp
+@@ -12,6 +13,7 @@ set(HEADERS BaseRenderer.h
+             DebugInfo.h
+             OverlayRenderer.h
+             OverlayRendererUtil.h
++            OverlayStereoDepth.h
+             RenderFactory.h
+             RenderFlags.h
+             RenderInfo.h
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+index 99cd3bb..28929f2 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRenderer.cpp
+@@ -10,6 +10,7 @@
+ #include "OverlayRenderer.h"
+ 
+ #include "OverlayRendererUtil.h"
++#include "OverlayStereoDepth.h"
+ #include "ServiceBroker.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+@@ -180,7 +181,7 @@ void CRenderer::Render(int idx, float depth)
+         continue;
+ 
+       if (!(hdrComposite && o->m_isHDROverlay))
+-        Render(o.get(), it->depth);
++        Render(o.get(), SubtitleDrawDepth(it->overlay_dvd, it->depth));
+     }
+   }
+ 
+@@ -220,7 +221,7 @@ void CRenderer::RenderHDROverlays(int idx)
+                                                              stereoView, m_stereomode))
+         continue;
+ 
+-      Render(o.get(), it->depth);
++      Render(o.get(), SubtitleDrawDepth(it->overlay_dvd, it->depth));
+     }
+   }
+ 
+@@ -723,7 +724,10 @@ std::shared_ptr<COverlay> CRenderer::Convert(SElement& e)
+     r = ConvertLibass(e);
+ 
+     if (!r)
++    {
++      SubtitleNotDrawn(e.overlay_dvd); // the next text drawn is a new subtitle
+       return nullptr;
++    }
+   }
+   else if (o.m_textureid)
+   {
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
+new file mode 100644
+index 0000000..2966d25
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
+@@ -0,0 +1,35 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *  This file is part of CoreELEC - https://coreelec.org
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "OverlayStereoDepth.h"
++
++#include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
++
++namespace OVERLAY
++{
++namespace
++{
++CDepthLatches<CDVDOverlay>& Latches()
++{
++  static CDepthLatches<CDVDOverlay> latches;
++  return latches;
++}
++} // namespace
++
++std::optional<int> SubtitleDrawDepth(const std::shared_ptr<CDVDOverlay>& overlay,
++                                     std::optional<int> pictureDepth)
++{
++  return Latches().Take(overlay, pictureDepth);
++}
++
++void SubtitleNotDrawn(const std::shared_ptr<CDVDOverlay>& overlay)
++{
++  Latches().Release(overlay);
++}
++
++} // namespace OVERLAY
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h
+new file mode 100644
+index 0000000..e38c475
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h
+@@ -0,0 +1,69 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *  This file is part of CoreELEC - https://coreelec.org
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <map>
++#include <memory>
++#include <mutex>
++#include <optional>
++
++class CDVDOverlay;
++
++namespace OVERLAY
++{
++
++/*!
++ * A subtitle's 3D depth from the disc - an offset sequence, which moves frame by frame -
++ * taken when the subtitle is first drawn and held until it goes: a subtitle on screen never
++ * changes depth by itself, and the next one takes the depth of its own first frame. Held per
++ * subtitle source, so every overlay drawn of it (a redraw, a rebuilt one) shares it; a text
++ * stream, drawn as one picture, takes anew once nothing of it is drawn (Release). A source
++ * that is gone gives its place up at the next Take. The viewer's depth settings are not held:
++ * they are read at every draw.
++ */
++template<typename Source>
++class CDepthLatches
++{
++public:
++  //! the depth to draw the source with: the one held, or now's on its first draw
++  std::optional<int> Take(const std::shared_ptr<Source>& source, std::optional<int> now)
++  {
++    std::unique_lock lock(m_lock);
++    for (auto it = m_held.begin(); it != m_held.end();)
++      it = it->first.expired() ? m_held.erase(it) : std::next(it);
++    return m_held.try_emplace(source, now).first->second;
++  }
++
++  //! nothing of the source is drawn any more: its next draw takes anew
++  void Release(const std::shared_ptr<Source>& source)
++  {
++    std::unique_lock lock(m_lock);
++    m_held.erase(source);
++  }
++
++  size_t Size() const
++  {
++    std::unique_lock lock(m_lock);
++    return m_held.size();
++  }
++
++private:
++  mutable std::mutex m_lock;
++  std::map<std::weak_ptr<Source>, std::optional<int>, std::owner_less<std::weak_ptr<Source>>>
++      m_held;
++};
++
++//! the disc's depth an overlay is drawn with, `pictureDepth` being its picture's
++std::optional<int> SubtitleDrawDepth(const std::shared_ptr<CDVDOverlay>& overlay,
++                                     std::optional<int> pictureDepth);
++
++//! nothing of the overlay is drawn now
++void SubtitleNotDrawn(const std::shared_ptr<CDVDOverlay>& overlay);
++
++} // namespace OVERLAY

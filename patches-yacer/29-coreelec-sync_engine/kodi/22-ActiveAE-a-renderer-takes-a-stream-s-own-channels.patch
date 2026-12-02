@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ActiveAE: a renderer takes a stream's own channels
+
+With the sync engine's renderer rendering (Virtual Sound On), Kodi
+downmixed every multichannel PCM stream to its speaker setting before
+the engine's device got it: AAC 5.1, FLAC, LPCM, Opus, and AC-3 or DTS
+whenever the renderer does not decode them. With the setting at 2.0 the
+renderer took "S24_LE x 2 at 48000 Hz" for an AAC 5.1 film (box,
+12-01), each side L + 0.707 C + 0.707 Ls with the LFE dropped: the
+surrounds folded onto the front pair, the level +0.6 to +2.0 LU, peaks
++3.7 dB.
+
+The speaker setting says what a receiver behind the output takes. A
+renderer is the receiver, and takes multichannel PCM as it is, at
+unity, as a receiver does. So while a renderer renders on the PCM
+device (CAESinkFactory::RendererDecodes answers for it: NONE when none
+renders), CActiveAE::ApplySettingsToFormat gives the stream's own
+layout, up to the eight channels an output carries (more are resolved
+to 7.1), whatever audiooutput.channels says, and does not encode the
+PCM to AC-3 for a 2.0 receiver. A configuration kept across streams
+(KeepConfiguration) is kept only when it holds every channel of the
+stream; a stereo stream keeps a multichannel sink as before. A fixed
+configuration stands. The same rule 29_04 applies to bitstreams.
+
+When a renderer comes or goes with a film playing (Virtual Sound On or
+Off), the stream asks for another layout though the device still offers
+what is open: the caps change (29_20) reopens for it (ASKS_OTHER), at
+the film's pause as any reopen that waits (29_21). On, a 5.1 film opened
+at 2.0 gets its 5.1; Off, the receiver gets the setting's layout again
+rather than the 5.1 the renderer took.
+
+With no renderer rendering nothing changes: the settings decide as they
+stand, and a caps change decides as before.
+
+Shared code because the layout is ActiveAE's decision
+(ApplySettingsToFormat) and the reopen its caps change handler's; what
+renders is asked through the sink factory's generic renderer hook
+(29_04), the decision is AMLSyncEngineCaps.h.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 1e67547..d3e8a29 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -47,6 +47,14 @@ void AnswerCapsChange(const Message* msg, AMLSyncEngine::CapsAnswer answer)
+   AMLSyncEngine::AnswerCaps(reinterpret_cast<const MsgCapsChange*>(msg->data)->ask, answer);
+ }
+ 
++//! A renderer renders on the device now (the sync engine's Virtual Sound): it takes a stream's PCM
++//! as it is, as a receiver takes multichannel PCM; the speaker setting describes a receiver behind
++//! the output, which it is not. Asked with PCM, such a device answers that it decodes none of it.
++bool RendererTakesPcm(const std::string& device)
++{
++  return CAESinkFactory::RendererDecodes(device, AEAudioFormat()) != RendererTake::NONE;
++}
++
+ constexpr float MAX_CACHE_LEVEL = 0.4f; // total cache time of stream in seconds;
+ constexpr float MAX_WATER_LEVEL = 0.2f; // buffered time after stream stages in seconds;
+ constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
+@@ -1941,6 +1949,13 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+   int oldMode = m_mode;
+   if (mode)
+     *mode = MODE_PCM;
++  // a renderer takes the stream's own channels, never a downmix to the speaker setting, nor its
++  // PCM encoded; in a fixed configuration the configuration stands
++  const bool renders = RendererTakesPcm(settings.device);
++  const bool renderer = renders && format.m_dataFormat != AE_FMT_RAW;
++  const bool streamLayout = renderer && settings.config != AE_CONFIG_FIXED;
++  if (mode)
++    m_sinkRequestRenders = renders;
+ 
+   // raw pass through
+   if (format.m_dataFormat == AE_FMT_RAW)
+@@ -1950,6 +1965,7 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+   }
+   // transcode
+   else if (settings.channels <= AE_CH_LAYOUT_2_0 && // no multichannel pcm
++           !renderer &&
+            settings.passthrough &&
+            settings.ac3passthrough &&
+            settings.ac3transcode &&
+@@ -1974,9 +1990,10 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+     // 1. input stream is multichannel
+     // 2. stereo upmix is selected
+     // 3. fixed mode
+-    if ((format.m_channelLayout.Count() > 2) ||
++    if (!streamLayout &&
++        ((format.m_channelLayout.Count() > 2) ||
+          settings.stereoupmix ||
+-         (settings.config == AE_CONFIG_FIXED))
++         (settings.config == AE_CONFIG_FIXED)))
+     {
+       CAEChannelInfo stdLayout;
+       switch (settings.channels)
+@@ -2015,6 +2032,17 @@ void CActiveAE::ApplySettingsToFormat(AEAudioFormat& format,
+         format.m_channelLayout.ResolveChannels(stdLayout);
+       }
+     }
++    // the stream's own layout, up to the eight channels an output carries; a configuration kept
++    // across streams only when it holds every channel of the stream
++    else if (streamLayout && format.m_channelLayout.Count() > 2)
++    {
++      if (format.m_channelLayout.Count() > 8)
++        format.m_channelLayout.ResolveChannels(AE_CH_LAYOUT_7_1);
++      else if ((m_extKeepConfig > 0ms) && (settings.config == AE_CONFIG_AUTO) &&
++               (oldMode != MODE_RAW) &&
++               m_internalFormat.m_channelLayout.ContainsChannels(format.m_channelLayout))
++        format.m_channelLayout = m_internalFormat.m_channelLayout;
++    }
+     // don't change from multi to stereo in AUTO mode
+     else if ((settings.config == AE_CONFIG_AUTO) &&
+               m_stats.GetWaterLevel() > 0 && m_internalFormat.m_channelLayout.Count() > 2)
+@@ -3229,8 +3257,14 @@ void CActiveAE::HandleEngineCapsChange(bool mayReopen, unsigned int ask)
+         m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW ? m_settings.passthroughdevice
+                                                        : m_settings.device;
+     const bool listed = m_sink.DeviceInfo(device, info);
++    // a renderer came or went: what the stream asks for now (its own channels, or the speaker
++    // setting's)
++    AEAudioFormat asks = GetInputFormat();
++    ApplySettingsToFormat(asks, m_settings);
++    const bool rendererMoved = RendererTakesPcm(m_settings.device) != m_sinkRequestRenders;
+     const AMLSyncEngine::CapsReopen why =
+-        AMLSyncEngine::CapsReopenWhy(m_sinkRequestFormat, m_sinkFormat, listed ? &info : nullptr);
++        AMLSyncEngine::CapsReopenWhy(m_sinkRequestFormat, m_sinkFormat, listed ? &info : nullptr,
++                                     rendererMoved ? &asks : nullptr);
+     if (why == AMLSyncEngine::CapsReopen::NONE)
+     {
+       CLog::Log(LOGINFO,
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index f7a5971..9231ee0 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -390,6 +390,8 @@ protected:
+   CActiveAESink m_sink;
+   AEAudioFormat m_sinkFormat;
+   AEAudioFormat m_sinkRequestFormat;
++  //! the sink was asked for while a renderer rendered on its device (RendererTakesPcm)
++  bool m_sinkRequestRenders = false;
+   AEAudioFormat m_encoderFormat;
+   AEAudioFormat m_internalFormat;
+   AEAudioFormat m_inputFormat;
+diff --git a/xbmc/utils/AMLSyncEngineCaps.h b/xbmc/utils/AMLSyncEngineCaps.h
+index 8aba1b6..8e87fb6 100644
+--- a/xbmc/utils/AMLSyncEngineCaps.h
++++ b/xbmc/utils/AMLSyncEngineCaps.h
+@@ -22,6 +22,7 @@ enum class CapsReopen
+ {
+   NONE,
+   NOT_LISTED, //!< the device is not listed now
++  ASKS_OTHER, //!< a renderer came or went: the stream asks for other channels, or a bitstream for PCM
+   FEWER_CHANNELS, //!< the sink got fewer channels than it asked for
+   OTHER_RATE, //!< the sink got another rate than it asked for
+   CHANNELS_GONE, //!< the device no longer offers the channels opened
+@@ -39,6 +40,7 @@ inline const char* CapsReopenName(CapsReopen why)
+   {
+     case CapsReopen::NONE: return "none";
+     case CapsReopen::NOT_LISTED: return "the device is not listed";
++    case CapsReopen::ASKS_OTHER: return "a renderer came or went: the stream asks for another layout";
+     case CapsReopen::FEWER_CHANNELS: return "the sink got fewer channels than asked";
+     case CapsReopen::OTHER_RATE: return "the sink got another rate than asked";
+     case CapsReopen::CHANNELS_GONE: return "the device no longer offers its channels";
+@@ -60,12 +62,23 @@ inline const char* CapsReopenName(CapsReopen why)
+ //! (the engine's reconfigure flushes it): nothing is reopened, the new list serves the next open.
+ //! \param requested what the sink was asked for (after the settings), \param opened what it opened,
+ //! \param now the device's capabilities as listed again (nullptr: not listed).
++//! \param asks what the stream asks for now, after the settings, when a renderer came or went on
++//! the device since the sink was asked (nullptr: none did). A renderer takes the stream's own
++//! channels, a receiver what the speaker setting says (CActiveAE::ApplySettingsToFormat): Virtual
++//! Sound on gets a 5.1 film its 5.1 rather than the downmix a 2.0 setting asked for, and off gets
++//! the receiver the setting's layout again rather than the 5.1 asked for the renderer.
+ inline CapsReopen CapsReopenWhy(const AEAudioFormat& requested,
+                                 const AEAudioFormat& opened,
+-                                const CAEDeviceInfo* now)
++                                const CAEDeviceInfo* now,
++                                const AEAudioFormat* asks = nullptr)
+ {
+   if (!now)
+     return CapsReopen::NOT_LISTED;
++  // a bitstream asked then and now is the audio player's to switch (the renderer's codecs, 29_04)
++  if (asks && ((asks->m_dataFormat == AE_FMT_RAW) != (requested.m_dataFormat == AE_FMT_RAW) ||
++               (requested.m_dataFormat != AE_FMT_RAW &&
++                asks->m_channelLayout != requested.m_channelLayout)))
++    return CapsReopen::ASKS_OTHER;
+   const auto offers = [](const auto& list, const auto& v)
+   { return std::find(list.begin(), list.end(), v) != list.end(); };
+   // a bitstream is opened as the 16-bit PCM that carries it (CAESinkALSA::Initialize): what was asked
+@@ -101,9 +114,10 @@ inline CapsReopen CapsReopenWhy(const AEAudioFormat& requested,
+ 
+ inline bool CapsReopenNeeded(const AEAudioFormat& requested,
+                              const AEAudioFormat& opened,
+-                             const CAEDeviceInfo* now)
++                             const CAEDeviceInfo* now,
++                             const AEAudioFormat* asks = nullptr)
+ {
+-  return CapsReopenWhy(requested, opened, now) != CapsReopen::NONE;
++  return CapsReopenWhy(requested, opened, now, asks) != CapsReopen::NONE;
+ }
+ 
+ } // namespace AMLSyncEngine

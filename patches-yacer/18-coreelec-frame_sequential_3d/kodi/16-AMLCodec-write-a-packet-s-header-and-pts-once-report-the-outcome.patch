@@ -74,10 +74,10 @@ anything went in lost it.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 141535e..f77dce4 100644
+index 3f8e1bc..8abf507 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -382,6 +382,10 @@ static const uint64_t UINT64_0 = 0x8000000000000000ULL;
+@@ -358,6 +358,10 @@ static const uint64_t UINT64_0 = 0x8000000000000000ULL;
  #define PLAYER_WR_FAILED        (-(P_PRE|0x21))
  #define PLAYER_WR_EMPTYP        (-(P_PRE|0x22))
  #define PLAYER_WR_FINISH        (P_PRE|0x1)
@@ -88,7 +88,7 @@ index 141535e..f77dce4 100644
  
  #define PLAYER_PTS_ERROR        (-(P_PRE|0x31))
  #define PLAYER_UNSUPPORT        (-(P_PRE|0x35))
-@@ -430,6 +434,7 @@ typedef struct am_packet {
+@@ -406,6 +410,7 @@ typedef struct am_packet {
      unsigned char *buf;
      int           data_size;
      int           buf_size;
@@ -96,7 +96,7 @@ index 141535e..f77dce4 100644
      hdr_buf_t     *hdr;
      codec_para_t  *codec;
  } am_packet_t;
-@@ -726,6 +731,7 @@ static void am_packet_init(am_packet_t *pkt)
+@@ -702,6 +707,7 @@ static void am_packet_init(am_packet_t *pkt)
    pkt->buf        = NULL;
    pkt->data_size  = 0;
    pkt->buf_size   = 0;
@@ -104,7 +104,7 @@ index 141535e..f77dce4 100644
    pkt->hdr        = NULL;
    pkt->codec      = NULL;
  }
-@@ -746,12 +752,14 @@ void am_packet_release(am_packet_t *pkt)
+@@ -722,12 +728,14 @@ void am_packet_release(am_packet_t *pkt)
  
  int check_in_pts(am_private_t *para, am_packet_t *pkt)
  {
@@ -124,7 +124,7 @@ index 141535e..f77dce4 100644
    }
    return PLAYER_SUCCESS;
  }
-@@ -783,7 +791,7 @@ static int write_header(am_private_t *para, am_packet_t *pkt)
+@@ -759,7 +767,7 @@ static int write_header(am_private_t *para, am_packet_t *pkt)
                  } else {
                      if (++no_progress_attempts > 100) {
                          CLog::Log(LOGDEBUG, "ERROR:write header made no progress!");
@@ -133,7 +133,7 @@ index 141535e..f77dce4 100644
                      }
                      usleep(RW_WAIT_TIME);
                      continue;
-@@ -792,6 +800,7 @@ static int write_header(am_private_t *para, am_packet_t *pkt)
+@@ -768,6 +776,7 @@ static int write_header(am_private_t *para, am_packet_t *pkt)
                  no_progress_attempts = 0;
                  dumpfile_write(para, pkt->hdr->data + len, write_bytes);
                  len += write_bytes;
@@ -141,7 +141,7 @@ index 141535e..f77dce4 100644
                  if (len == pkt->hdr->size) {
                      break;
                  }
-@@ -815,20 +824,20 @@ int write_av_packet(am_private_t *para, am_packet_t *pkt)
+@@ -791,20 +800,20 @@ int write_av_packet(am_private_t *para, am_packet_t *pkt)
      unsigned char *buf;
      int size;
  
@@ -168,7 +168,7 @@ index 141535e..f77dce4 100644
      }
  
      buf = pkt->data;
-@@ -861,6 +870,7 @@ int write_av_packet(am_private_t *para, am_packet_t *pkt)
+@@ -837,6 +846,7 @@ int write_av_packet(am_private_t *para, am_packet_t *pkt)
              // keep track of what we write into codec from this pkt
              // in case we get hit with EAGAIN.
              len += write_bytes;
@@ -176,7 +176,7 @@ index 141535e..f77dce4 100644
              if (len == pkt->data_size) {
                  pkt->isvalid = 0;
                  pkt->data_size = 0;
-@@ -1917,7 +1927,7 @@ static int mpeg_add_header(am_private_t *para, am_packet_t *pkt)
+@@ -1916,7 +1926,7 @@ static int mpeg_add_header(am_private_t *para, am_packet_t *pkt)
      return write_av_packet(para, pkt);
  }
  
@@ -185,7 +185,7 @@ index 141535e..f77dce4 100644
  {
      int ret;
      if (para->stream_type == AM_STREAM_ES) {
-@@ -1928,7 +1938,7 @@ int pre_header_feeding(am_private_t *para, am_packet_t *pkt)
+@@ -1927,7 +1937,7 @@ int pre_header_feeding(am_private_t *para, am_packet_t *pkt)
              }
              pkt->hdr->data = (char *)malloc(HDR_BUF_SIZE);
              if (!pkt->hdr->data) {
@@ -194,7 +194,7 @@ index 141535e..f77dce4 100644
                  free(pkt->hdr);
                  pkt->hdr = NULL;
                  return PLAYER_NOMEM;
-@@ -2026,12 +2036,12 @@ int pre_header_feeding(am_private_t *para, am_packet_t *pkt)
+@@ -2025,12 +2035,12 @@ int pre_header_feeding(am_private_t *para, am_packet_t *pkt)
          if (pkt->hdr == NULL) {
              pkt->hdr = (hdr_buf_t*)malloc(sizeof(hdr_buf_t));
              if (!pkt->hdr) {
@@ -209,7 +209,7 @@ index 141535e..f77dce4 100644
                  free(pkt->hdr);
                  pkt->hdr = NULL;
                  return PLAYER_NOMEM;
-@@ -2056,6 +2066,14 @@ int pre_header_feeding(am_private_t *para, am_packet_t *pkt)
+@@ -2055,6 +2065,14 @@ int pre_header_feeding(am_private_t *para, am_packet_t *pkt)
      return PLAYER_SUCCESS;
  }
  
@@ -224,7 +224,7 @@ index 141535e..f77dce4 100644
  int divx3_prefix(am_packet_t *pkt)
  {
  #define DIVX311_CHUNK_HEAD_SIZE 13
-@@ -3086,15 +3104,17 @@ void CAMLCodec::Reset()
+@@ -3068,15 +3086,17 @@ void CAMLCodec::Reset()
    SetPollDevice(am_private->vcodec.cntl_handle);
  }
  
@@ -245,7 +245,7 @@ index 141535e..f77dce4 100644
    {
      m_buffer_level_ready = (streambuffer ? (new_buffer_level > 90.0f) : (new_buffer_level > 5.0f));
      m_minimum_buffer_level = (streambuffer ? 10.0f : 5.0f);
-@@ -3112,22 +3132,31 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+@@ -3094,22 +3114,31 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
      }
    }
  
@@ -290,7 +290,7 @@ index 141535e..f77dce4 100644
    {
      CLog::Log(LOGDEBUG, "CAMLCodec::{}: feed extradata on first frame. extradata size: {:d}", __FUNCTION__,
        am_private->hdr_buf.size);
-@@ -3143,7 +3172,7 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+@@ -3125,7 +3154,7 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
      if (ret < 0)
      {
        CLog::Log(LOGDEBUG, "CAMLCodec::{}: ERROR!!! grow_packet for apk failed.!!!", __FUNCTION__);
@@ -299,7 +299,7 @@ index 141535e..f77dce4 100644
      }
  
      pkt->data = pkt->avpkt.data;
-@@ -3153,9 +3182,6 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+@@ -3135,9 +3164,6 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
      memcpy(pkt->data, am_private->hdr_buf.data, am_private->hdr_buf.size);
  
      iSize += am_private->hdr_buf.size;
@@ -309,7 +309,7 @@ index 141535e..f77dce4 100644
    }
    else
    {
-@@ -3196,36 +3222,59 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+@@ -3178,36 +3204,59 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
    }
  
    // some formats need header/data tweaks.
@@ -377,7 +377,7 @@ index 141535e..f77dce4 100644
    }
    m_tp_no_progress = std::chrono::steady_clock::now();
    if (iSize > 50000)
-@@ -3233,16 +3282,12 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
+@@ -3215,16 +3264,12 @@ bool CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts, double pts)
  
    if (iSize > 0)
      CLog::Log(LOGDEBUG, LOGVIDEO,
@@ -397,10 +397,10 @@ index 141535e..f77dce4 100644
  
  int CAMLCodec::AddHDR10PData(uint8_t *pData, size_t iSize)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-index ceaf398..60269cb 100644
+index b717a06..c4f1edc 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-@@ -74,7 +74,18 @@ public:
+@@ -73,7 +73,18 @@ public:
    void          CloseDecoder();
    void          Reset();
  
@@ -421,10 +421,10 @@ index ceaf398..60269cb 100644
    CDVDVideoCodec::VCReturn GetPicture(VideoPicture* pVideoPicture);
  
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-index 6624f02..a56d6d3 100644
+index 61e4775..e2f1c39 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-@@ -121,6 +121,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+@@ -120,6 +120,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
    m_mvcParams = MvcParams::UNKNOWN;
    m_mvcParamsWait = 0;
    m_mvcParamsSkipped = 0;
@@ -433,7 +433,7 @@ index 6624f02..a56d6d3 100644
    m_nalLengthSize = 0;
    m_streamMeta = {};
    m_stripHdr10Plus = false;
-@@ -497,6 +499,8 @@ FAIL:
+@@ -500,6 +502,8 @@ FAIL:
  
  void CDVDVideoCodecAmlogic::Close(void)
  {
@@ -442,7 +442,7 @@ index 6624f02..a56d6d3 100644
    CLog::Log(LOGDEBUG, "{}::{}", __MODULE_NAME__, __FUNCTION__);
  
    // a successor codec may already own the store, so Unregister only clears our own values
-@@ -618,16 +622,27 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -621,16 +625,27 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
    if (!packet.pData || packet.iSize <= 0)
      return true;
  
@@ -471,9 +471,9 @@ index 6624f02..a56d6d3 100644
 -  if (pData)
 +  if (!refeed)
    {
-     // Blu-ray 3D subtitle depth, read before Convert() can rewrite the access unit:
-     // a remux's MVC1 and a disc's AMVC alike. Tables are keyed by display time: a
-@@ -769,6 +784,13 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+     // named by how the EL arrives; a track pair can open with solo packets, so
+     // dt-dl may correct an early st-dl
+@@ -725,6 +740,13 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
          m_has_keyframe = true;
      }
  
@@ -484,10 +484,10 @@ index 6624f02..a56d6d3 100644
 +      return true;
 +    }
 +
-     if (m_frameNumRewriter &&
-         m_frameNumRewriter->ProcessAnnexB(pData, iSize, m_frameNumBuffer))
+     if (m_mvcOffsets)
      {
-@@ -815,7 +837,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+       m_mvcOffsets->Parse(pData, iSize);
+@@ -780,7 +802,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
                                                                 packet.iSideDataElems,
                                                                 AV_PKT_DATA_DYNAMIC_HDR10_PLUS);
  
@@ -496,7 +496,7 @@ index 6624f02..a56d6d3 100644
      {
        // mkv block additions arrive parsed since ffmpeg 9, so the raw T.35 the
        // kernel ioctl expects is rebuilt behind the 6 header bytes ffmpeg's
-@@ -835,7 +857,35 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -800,7 +822,35 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
      }
    }
  
@@ -533,7 +533,7 @@ index 6624f02..a56d6d3 100644
  
    if (data_added && packet.pData)
    {
-@@ -874,6 +924,9 @@ void CDVDVideoCodecAmlogic::Reset(void)
+@@ -842,6 +892,9 @@ void CDVDVideoCodecAmlogic::Reset(void)
      m_mvcParamsSkipped = 0;
    }
    m_seekPreroll.Reset();
@@ -544,10 +544,10 @@ index 6624f02..a56d6d3 100644
    m_pendingMeta = m_streamMeta;
    if (m_bitstream)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-index d78f60e..5c5fa1f 100644
+index fc59f2d..3ada4ae 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-@@ -126,6 +126,14 @@ private:
+@@ -132,6 +132,14 @@ private:
    bool m_stripHdr10Plus{false};
    bool m_dualLayer{false};
    int m_nalLengthSize{0};

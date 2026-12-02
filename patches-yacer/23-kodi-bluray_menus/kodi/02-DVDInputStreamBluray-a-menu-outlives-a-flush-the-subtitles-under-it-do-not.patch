@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 21 Oct 2026 08:30:00 -0400
+Subject: [PATCH] DVDInputStreamBluray: a menu outlives a flush, the subtitles
+ under it do not
+
+Kodi keeps every overlay group libbluray hands the player through a
+flush, and counts each as a disc menu: a group carries both of its
+planes, the menu's (IG) and the subtitles' (PG). libbluray draws a
+playlist's subtitles on the PG plane while a disc plays in navigation
+mode, so a subtitle line counts as a menu: a flush after a seek leaves
+it on screen until libbluray draws the next one.
+
+Only the graphics a menu is made of now outlive a flush and count as a
+menu: a BD-J program's, and an HDMV menu's buttons. libbluray clears or
+closes them when the menu goes. Each plane is handed over on its own, so
+the menu's group never carries a subtitle line, nor a subtitle group the
+menu's buttons, and the subtitles libbluray draws are flushed and timed
+to the video as before. libbluray closes a plane at a time, and a close
+now empties that plane alone: closing the subtitles leaves the menu up.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index 84defe4..100d6ed 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -1025,17 +1025,19 @@ static uint32_t build_rgba(const BD_PG_PALETTE_ENTRY &e)
+        | static_cast<uint32_t>(clamp(b)) << PIXEL_BSHIFT;
+ }
+ 
+-void CDVDInputStreamBluray::OverlayClose()
++void CDVDInputStreamBluray::OverlayClose(int plane)
+ {
+ #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
+-  for(SPlane& plane : m_planes)
+-    plane.o.clear();
+-  auto group = std::make_shared<CDVDOverlayGroup>();
+-  group->bForced = true;
+-  group->SetDiscMenu(true);
+-  group->SetOverlayContainerFlushable(false);
+-  m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
+-  m_hasOverlay = false;
++  // libbluray closes one plane at a time, or all of them with no overlay
++  const bool all = plane != BD_OVERLAY_PG && plane != BD_OVERLAY_IG;
++  for (int i : {BD_OVERLAY_PG, BD_OVERLAY_IG})
++  {
++    if (all || i == plane)
++    {
++      m_planes[i].o.clear();
++      OverlayFlush(0, i);
++    }
++  }
+ #endif
+ }
+ 
+@@ -1087,24 +1089,24 @@ void CDVDInputStreamBluray::OverlayClear(SPlane& plane, int x, int y, int w, int
+ #endif
+ }
+ 
+-void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
++void CDVDInputStreamBluray::OverlayFlush(int64_t pts, int plane)
+ {
+ #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
++  // A menu - a disc program's graphics, an HDMV menu's buttons - is drawn as the program reaches
++  // it, ahead of what plays: the flush of the buffers read before must not remove it. The
++  // subtitles libbluray draws are timed to the video, and flushed with it.
++  const bool menu = plane == BD_OVERLAY_IG;
+   auto group = std::make_shared<CDVDOverlayGroup>();
+   group->bForced       = true;
+   group->iPTSStartTime = static_cast<double>(pts);
+   group->iPTSStopTime  = 0;
+-  group->SetDiscMenu(true);
+-  group->SetOverlayContainerFlushable(false);
+-
+-  for(SPlane& plane : m_planes)
+-  {
+-    for(SOverlays::iterator it = plane.o.begin(); it != plane.o.end(); ++it)
+-      group->m_overlays.push_back(*it);
+-  }
++  group->SetDiscMenu(menu);
++  group->SetOverlayContainerFlushable(!menu);
++  group->m_overlays.assign(m_planes[plane].o.begin(), m_planes[plane].o.end());
+ 
+   m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
+-  m_hasOverlay = true;
++  if (menu)
++    m_hasOverlay = !m_planes[plane].o.empty();
+ #endif
+ }
+ 
+@@ -1113,7 +1115,7 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
+ #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
+   if(ov == nullptr || ov->cmd == BD_OVERLAY_CLOSE)
+   {
+-    OverlayClose();
++    OverlayClose(ov ? ov->plane : -1);
+     return;
+   }
+ 
+@@ -1174,7 +1176,7 @@ void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
+   }
+ 
+   if (ov->cmd == BD_OVERLAY_FLUSH)
+-    OverlayFlush(ov->pts);
++    OverlayFlush(ov->pts, ov->plane);
+ #endif
+ }
+ 
+@@ -1183,7 +1185,7 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
+ {
+   if(ov == nullptr || ov->cmd == BD_ARGB_OVERLAY_CLOSE)
+   {
+-    OverlayClose();
++    OverlayClose(ov ? ov->plane : -1);
+     return;
+   }
+ 
+@@ -1229,7 +1231,7 @@ void CDVDInputStreamBluray::OverlayCallbackARGB(const struct bd_argb_overlay_s *
+   }
+ 
+   if(ov->cmd == BD_ARGB_OVERLAY_FLUSH)
+-    OverlayFlush(ov->pts);
++    OverlayFlush(ov->pts, ov->plane);
+ }
+ #endif
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 1df8467..aaabf47 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -226,8 +226,8 @@ public:
+ protected:
+   struct SPlane;
+ 
+-  void OverlayFlush(int64_t pts);
+-  void OverlayClose();
++  void OverlayFlush(int64_t pts, int plane);
++  void OverlayClose(int plane);
+   static void OverlayClear(SPlane& plane, int x, int y, int w, int h);
+   static void OverlayInit (SPlane& plane, int w, int h);
+   bool ProcessItem(int playitem);

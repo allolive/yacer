@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 18:00:00 -0500
+Subject: [PATCH] AESinkALSA: the sync engine's codec control says how long each
+ step took
+
+At two film starts of five on the box (batch 2) Kodi's sink waited 1.13 s
+between "initialize sink" and the "Audio Codec" line that this step logs,
+against 14 ms at the others, and nothing said where. The line now carries
+the step's time and its parts (the mixer attached to the engine's card, its
+controls loaded, the item set, the mixer closed). The time before it (the
+previous sink closed) is the engine plugin's to say: it logs its own open,
+hw_params, prepare, drain and close steps that take 10 ms or more.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -675,6 +675,13 @@
+ 
+ static void yse_configure_codec(const enum IEC958_mode_codec codec)
+ {
++  // each step's time, said with the result: on the box a film start once
++  // waited 1.13 s between the sink's init and this line, 14 ms at others
++  using Clock = std::chrono::steady_clock;
++  const auto ms = [](Clock::time_point a, Clock::time_point b)
++  { return std::chrono::duration<double, std::milli>(b - a).count(); };
++  const auto t0 = Clock::now();
++  auto tAttached = t0, tLoaded = t0;
+   snd_mixer_t* handle = nullptr;
+   snd_mixer_selem_id_t* sid;
+   snd_mixer_selem_id_alloca(&sid);
+@@ -683,23 +690,30 @@
+ 
+   int err = snd_mixer_open(&handle, 0);
+   if (err >= 0 && (err = snd_mixer_attach(handle, AMLSyncEngine::ENGINE_CTL)) >= 0 &&
+-      (err = snd_mixer_selem_register(handle, nullptr, nullptr)) >= 0 &&
++      ((tAttached = Clock::now()), (err = snd_mixer_selem_register(handle, nullptr, nullptr)) >= 0) &&
+       (err = snd_mixer_load(handle)) >= 0)
+   {
++    tLoaded = Clock::now();
+     snd_mixer_elem_t* elem = snd_mixer_find_selem(handle, sid);
+     err = elem ? snd_mixer_selem_set_enum_item(elem, (snd_mixer_selem_channel_id_t)0, codec)
+                : -ENOENT;
+   }
++  const auto tSet = Clock::now();
+   if (handle)
+     snd_mixer_close(handle);
++  const auto tClosed = Clock::now();
+ 
+   if (err < 0)
+     CLog::Log(LOGERROR, "CAESinkALSA - \"{}\" on {} not set to \"{}\": {}",
+               AMLSyncEngine::CODEC_CONTROL, AMLSyncEngine::ENGINE_CTL, AMLCodecToStr(codec),
+               snd_strerror(err));
+   else
+-    CLog::Log(LOGINFO, "CAESinkALSA - \"{}\" on {} set to \"{}\"", AMLSyncEngine::CODEC_CONTROL,
+-              AMLSyncEngine::ENGINE_CTL, AMLCodecToStr(codec));
++    CLog::Log(LOGINFO,
++              "CAESinkALSA - \"{}\" on {} set to \"{}\" (in {:.1} ms: the mixer attached "
++              "{:.1}, loaded {:.1}, set {:.1}, closed {:.1})",
++              AMLSyncEngine::CODEC_CONTROL, AMLSyncEngine::ENGINE_CTL, AMLCodecToStr(codec),
++              ms(t0, tClosed), ms(t0, tAttached), ms(tAttached, tLoaded), ms(tLoaded, tSet),
++              ms(tSet, tClosed));
+ }
+ 
+ void CAESinkALSA::aml_configure_simple_control(std::string &device, const enum IEC958_mode_codec codec)

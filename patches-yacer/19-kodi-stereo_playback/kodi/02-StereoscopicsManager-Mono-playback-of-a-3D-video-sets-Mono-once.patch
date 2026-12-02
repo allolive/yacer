@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 15:40:00 -0500
+Subject: [PATCH] StereoscopicsManager: Mono playback of a 3D video sets Mono
+ once, not on every stream change
+
+With the stereoscopic playback mode at Mono, a 3D video on a display that
+takes 3D had its stream-change handler set Mono and tell the player on
+every stream change, Mono already set or not. Telling the player has the
+render manager choose the resolution again, and that reports a stream
+change again: measured on an Amlogic box, the resolution was chosen 1887
+times in 78 s (once a frame at 24p), and each choice woke the presenter
+an extra time.
+
+The check that keeps a stream change from changing a stereo mode already
+as asked now also holds for Mono: in Mono it is Mono, else the preferred
+mode as before. A Mono asked while another stereo mode runs is set, as
+the preferred mode is.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -630,8 +630,8 @@
+     if (m_settings->GetBool(CSettings::SETTING_VIDEOPLAYER_QUITSTEREOMODEONSTOP) == false)
+       return;
+ 
+-    // only change to new stereo mode if not yet in preferred stereo mode
+-    if (mode == preferred || (preferred == RenderStereoMode::AUTO && mode == playing))
++    // only change to new stereo mode if not yet in the one asked for
++    if (StereoModeAsAsked(playbackMode, mode, preferred, playing))
+       return;
+   }
+ 
+diff --git a/xbmc/guilib/StereoscopicsManager.h b/xbmc/guilib/StereoscopicsManager.h
+--- a/xbmc/guilib/StereoscopicsManager.h
++++ b/xbmc/guilib/StereoscopicsManager.h
+@@ -33,6 +33,22 @@
+   STEREOSCOPIC_PLAYBACK_MODE_IGNORE = 100,
+ };
+ 
++/*!
++ * @brief Whether a stream change finds the stereo mode already as the playback
++ * mode asks: Mono in Mono, else the preferred mode or, preferred being auto, the
++ * playing video's. Then nothing is set and the player is not told: telling it
++ * chooses the resolution again, which reports a stream change again.
++ */
++inline bool StereoModeAsAsked(STEREOSCOPIC_PLAYBACK_MODE playbackMode,
++                              RenderStereoMode mode,
++                              RenderStereoMode preferred,
++                              RenderStereoMode playing)
++{
++  if (playbackMode == STEREOSCOPIC_PLAYBACK_MODE_MONO)
++    return mode == RenderStereoMode::MONO;
++  return mode == preferred || (preferred == RenderStereoMode::AUTO && mode == playing);
++}
++
+ class CStereoscopicsManager : public ISettingCallback,
+                               public IMsgTargetCallback
+ {

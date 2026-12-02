@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 08:00:00 -0500
+Subject: [PATCH] ActiveAE: a buffer pool's samples are one piece of their own
+
+A buffer pool holds its samples for as long as its stream plays: for a
+passthrough stream some seventy buffers of 60 KB (4.2 MB), for PCM a few
+megabytes more. Each buffer took its samples from malloc on its own. They
+are above the mmap threshold, but malloc serves them from free space in
+the audio engine thread's arena first, where they sit among the small
+allocations of the other threads sharing that arena (the add-ons'
+interpreters, the player's threads). When the stream ends the arena keeps
+the space they used, held by whatever small allocation landed above it
+in the meantime; measured on a box, ActiveAE's pools were 6.6 MB of the
+22.7 MB a playing film had in such an arena, and the arena stayed 18 MB
+larger after the film stopped.
+
+A pool now takes all its buffers' samples in one mapping, each buffer's
+64-byte aligned and laid out as av_samples_alloc lays them out, silenced
+the same way. The mapping goes when the last packet using it goes, so a
+packet the stream swapped out of the pool keeps its samples. A pool whose
+mapping cannot be made allocates per buffer as before.
+
+The pool is the audio engine's own code, shared by every platform: this
+is where its buffers are made.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -15,8 +15,64 @@
+ 
+ #include <memory>
+ 
++#if defined(TARGET_POSIX)
++#include <sys/mman.h>
++#else
++#include "utils/MemUtils.h"
++#endif
++
+ using namespace ActiveAE;
+ 
++namespace ActiveAE
++{
++/*!
++ * \brief The samples of a whole buffer pool, in one piece of memory of their own.
++ *
++ * A pool holds its samples for as long as a stream plays: for a passthrough stream some seventy
++ * buffers of 60 KB, for PCM a few megabytes more. Taken one buffer at a time from malloc they
++ * land among the small allocations of the threads sharing the audio engine's arena, which the
++ * arena then cannot give back once the stream ends. Here they are one mapping, gone with the
++ * last packet that uses it.
++ */
++class CSampleStore
++{
++public:
++  static std::shared_ptr<CSampleStore> Create(size_t size)
++  {
++#if defined(TARGET_POSIX)
++    void* data = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (data == MAP_FAILED)
++      return {};
++#else
++    void* data = KODI::MEMORY::AlignedMalloc(size, 64);
++    if (!data)
++      return {};
++#endif
++    return std::shared_ptr<CSampleStore>(new CSampleStore(static_cast<uint8_t*>(data), size));
++  }
++
++  ~CSampleStore()
++  {
++#if defined(TARGET_POSIX)
++    munmap(m_data, m_size);
++#else
++    KODI::MEMORY::AlignedFree(m_data);
++#endif
++  }
++
++  CSampleStore(const CSampleStore&) = delete;
++  CSampleStore& operator=(const CSampleStore&) = delete;
++
++  uint8_t* Data() const { return m_data; }
++
++private:
++  CSampleStore(uint8_t* data, size_t size) : m_data(data), m_size(size) {}
++
++  uint8_t* m_data;
++  size_t m_size;
++};
++} // namespace ActiveAE
++
+ CSoundPacket::CSoundPacket(const SampleConfig& conf, int samples) : config(conf)
+ {
+   data = CActiveAE::AllocSoundSample(config, samples, bytes_per_sample, planes, linesize);
+@@ -25,9 +81,30 @@
+   pause_burst_ms = 0;
+ }
+ 
++CSoundPacket::CSoundPacket(const SampleConfig& conf,
++                           int samples,
++                           std::shared_ptr<CSampleStore> store,
++                           uint8_t* storage)
++  : config(conf), m_store(std::move(store))
++{
++  // what AllocSoundSample does, on memory the pool already has
++  planes = av_sample_fmt_is_planar(config.fmt) ? config.channels : 1;
++  data = new uint8_t*[planes];
++  av_samples_fill_arrays(data, &linesize, storage, config.channels, samples, config.fmt, 16);
++  av_samples_set_silence(data, 0, samples, config.channels, config.fmt);
++  bytes_per_sample = av_get_bytes_per_sample(config.fmt);
++  max_nb_samples = samples;
++  nb_samples = 0;
++  pause_burst_ms = 0;
++}
++
+ CSoundPacket::~CSoundPacket()
+ {
+-  if (data)
++  if (!data)
++    return;
++  if (m_store)
++    delete[] data;
++  else
+     CActiveAE::FreeSoundSample(data);
+ }
+ 
+@@ -107,14 +184,33 @@
+   unsigned int n = 0;
+   while (time < totaltime || n < 5)
+   {
++    time += buffertime;
++    n++;
++  }
++
++  // all the pool's samples in one piece, each buffer's 64-byte aligned as av_malloc would
++  std::shared_ptr<CSampleStore> store;
++  size_t stride = 0;
++  const int bytes = av_samples_get_buffer_size(nullptr, config.channels, m_format.m_frames,
++                                               config.fmt, 16);
++  if (bytes > 0)
++  {
++    stride = (static_cast<size_t>(bytes) + 63) & ~size_t{63};
++    store = CSampleStore::Create(stride * n);
++  }
++
++  for (unsigned int i = 0; i < n; i++)
++  {
+     buffer = new CSampleBuffer();
+     buffer->pool = this;
+-    buffer->pkt = std::make_unique<CSoundPacket>(config, m_format.m_frames);
++    if (store)
++      buffer->pkt = std::make_unique<CSoundPacket>(config, m_format.m_frames, store,
++                                                   store->Data() + i * stride);
++    else
++      buffer->pkt = std::make_unique<CSoundPacket>(config, m_format.m_frames);
+ 
+     m_allSamples.push_back(buffer);
+     m_freeSamples.push_back(buffer);
+-    time += buffertime;
+-    n++;
+   }
+ 
+   return true;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -22,6 +22,8 @@
+ namespace ActiveAE
+ {
+ 
++class CSampleStore;
++
+ /**
+  * the variables here follow ffmpeg naming
+  */
+@@ -29,6 +31,11 @@
+ {
+ public:
+   CSoundPacket(const SampleConfig& conf, int samples);
++  //! The samples are at \p storage, in \p store: the packet keeps the store while it lives.
++  CSoundPacket(const SampleConfig& conf,
++               int samples,
++               std::shared_ptr<CSampleStore> store,
++               uint8_t* storage);
+   ~CSoundPacket();
+   uint8_t **data;                        // array with pointers to planes of data
+   SampleConfig config;
+@@ -38,6 +45,9 @@
+   int nb_samples;                        // number of frames used
+   int max_nb_samples;                    // max number of frames this packet can hold
+   int pause_burst_ms;
++
++private:
++  std::shared_ptr<CSampleStore> m_store;
+ };
+ 
+ class CActiveAEBufferPool;

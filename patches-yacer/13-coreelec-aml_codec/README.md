@@ -13,3 +13,8 @@ kodi 17 sends MJPEG to software decoding: the hardware locked the S6 up on a
 kodi 18 pairs only HEVC or AVC tracks as Dolby Vision layers: a cover picture
 kept as a video track was the base layer the film was paired with, and the
 player showed the cover.
+
+kodi 19 sends HEVC's parameter sets in front of the first packet after a
+decoder reset: on a stream that carries them in band only at its start (a
+WEBRip), every seek's first IDR went without them, decoded with errors, and
+amvdec_h265 dropped everything up to the next IDR, 6-12 s past the target.

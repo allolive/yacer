@@ -1,0 +1,20 @@
+[Unit]
+Description=yacer sync engine: routing, landing and clock trim
+After=yse-holder.service
+BindsTo=yse-holder.service
+Before=kodi.service
+
+[Service]
+# ready once it advertises what the backends offer: Kodi, ordered after it,
+# then lists the engine's device as the engine's (before that a player gets
+# the AML card's own PCM, and Kodi would name the device after that card).
+# Never ready (no AML card): Kodi starts after the timeout all the same.
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=10s
+ExecStart=/usr/lib/yse/yse-start core
+Restart=always
+RestartSec=200ms
+
+[Install]
+WantedBy=multi-user.target

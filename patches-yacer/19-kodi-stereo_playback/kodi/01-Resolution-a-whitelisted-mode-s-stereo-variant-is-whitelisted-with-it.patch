@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 24 Nov 2026 17:00:00 -0500
+Subject: [PATCH] Resolution: a whitelisted mode's stereo variant is whitelisted
+ with it
+
+A user whitelist is made of the modes the settings list shows, and the
+stereo modes Kodi builds for a 3D sink (frame packed, side by side, top and
+bottom, one per 2D mode the sink takes in 3D) are seldom ticked. With such
+a whitelist, a 3D film in Hardware based found no match and stayed on the
+2D desktop mode: its stacked frame showed as top and bottom. Without a
+whitelist the default list already includes the stereo variants.
+
+When a stereo mode is looked for, the stereo variant of each whitelisted
+2D mode (the same size, scan and refresh rate, with the stereo flag asked
+for) is taken as whitelisted with it. A search for a 2D mode, and a
+whitelist that already lists the stereo mode, are unchanged.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/Resolution.cpp b/xbmc/windowing/Resolution.cpp
+--- a/xbmc/windowing/Resolution.cpp
++++ b/xbmc/windowing/Resolution.cpp
+@@ -129,6 +129,32 @@
+       break;
+   }
+ 
++  // A stereo mode is looked for: the stereo variant of a whitelisted 2D mode, the
++  // one the sink offers with the stereo flag asked for, is whitelisted with it, so
++  // a whitelist of 2D modes still lets a 3D film have its mode. The default
++  // whitelist below already holds the stereo modes.
++  if (!noWhiteList && (dwFlags & STEREO_FLAGS))
++  {
++    std::vector<CVariant> variants;
++    for (const auto& mode : indexList)
++    {
++      const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo(
++          CDisplaySettings::GetInstance().GetResFromString(mode.asString()));
++      for (size_t r = RES_CUSTOM; r < CDisplaySettings::GetInstance().ResolutionInfoSize(); ++r)
++      {
++        const RESOLUTION_INFO& v =
++            CDisplaySettings::GetInstance().GetResolutionInfo(static_cast<RESOLUTION>(r));
++        if (IsStereoVariantOf(v.dwFlags & (dwFlags | ~STEREO_FLAGS), v.iScreenWidth,
++                              v.iScreenHeight, v.fRefreshRate, info.dwFlags, info.iScreenWidth,
++                              info.iScreenHeight, info.fRefreshRate, STEREO_FLAGS,
++                              D3DPRESENTFLAG_INTERLACED))
++          variants.emplace_back(
++              CDisplaySettings::GetInstance().GetStringFromRes(static_cast<RESOLUTION>(r)));
++      }
++    }
++    indexList.insert(indexList.end(), variants.begin(), variants.end());
++  }
++
+   if (noWhiteList)
+   {
+     CLog::Log(LOGDEBUG,
+diff --git a/xbmc/windowing/Resolution.h b/xbmc/windowing/Resolution.h
+--- a/xbmc/windowing/Resolution.h
++++ b/xbmc/windowing/Resolution.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <cmath>
+ #include <stdint.h>
+ #include <string>
+ 
+@@ -115,6 +116,27 @@
+   float DisplayRatio() const;
+ };
+ 
++/*!
++ * \brief Whether a mode (flags, size, refresh rate) is the stereo variant of a 2D
++ * mode: one of stereoFlags set where the 2D mode has none, the same size, the
++ * same scan (interlacedFlag) and the same refresh rate.
++ */
++inline bool IsStereoVariantOf(uint32_t flags,
++                              int width,
++                              int height,
++                              float refreshRate,
++                              uint32_t modeFlags,
++                              int modeWidth,
++                              int modeHeight,
++                              float modeRefreshRate,
++                              uint32_t stereoFlags,
++                              uint32_t interlacedFlag)
++{
++  return (flags & stereoFlags) != 0 && (modeFlags & stereoFlags) == 0 && width == modeWidth &&
++         height == modeHeight && (flags & interlacedFlag) == (modeFlags & interlacedFlag) &&
++         std::fabs(refreshRate - modeRefreshRate) < 0.01f;
++}
++
+ class CResolutionUtils
+ {
+ public:

@@ -1,0 +1,277 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display kept from one film to the next
+
+Between two 3D films Kodi asks for 2D (its own end of the first item,
+quitstereomodeonstop) and sets its 2D mode before it has read the next
+film's layout. With the 3D in the drivers that mode set would leave the
+emulation and the next film enter it again: two mode switches and two link
+re-syncs between films, and a blink at each clip join where a disc opens a
+new decoder. Active 3D was kept through that; this keeps the drivers' 3D
+the same way, with the same rule, now as the driver's hold (hdmitx
+fs3d_hold), which keeps the link on a plain mode of the same base and
+leaves when the hold ends:
+
+- a decoder closing while the drivers emulate (or while held) holds;
+- the hold lasts while the player plays, the decoder closed or the next one
+  was made less than 5 s ago, and the next one has not opened on a mono
+  layout or did so less than 1.5 s ago (AMLFs3d::KeepHold, tested);
+- a stop is not playing and leaves at once; a film decoded in software
+  never says and leaves at 5 s; the next 3D film's frame-packed mode on the
+  same base enters with no mode switch.
+
+A 2D film whose mode the same base would carry leaves when its decoder has
+been open on a mono layout for 1.5 s; one with another mode leaves at
+Kodi's mode switch for it, as before.
+
+The AML codec records the stereo layout of the stream each decoder opens
+on (the stream's stereo mode, which GetPicture passes on, and the file's
+video settings only when it has none) and forgets it at its close; it
+tells the display when a decoder is made and when one closes. Checked
+every 200 ms on a timer of CAMLDisplay's; nothing outside the AML files.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 7d92984..1005303 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -75,6 +75,22 @@ void RestoreDvdBlackout()
+   dvdKeepPolicy = -1;
+ }
+ 
++// as a picture of this codec gets its layout: the stream's stereo mode, which
++// GetPicture passes on, and the file's video settings only when it has none
++bool StreamIsStereo(const CDVDStreamInfo& hints, const CVideoSettings& settings)
++{
++  if (!hints.stereo_mode.empty())
++    return hints.stereo_mode != "mono";
++  switch (static_cast<RenderStereoMode>(settings.m_StereoMode))
++  {
++    case RenderStereoMode::SPLIT_VERTICAL:
++    case RenderStereoMode::SPLIT_HORIZONTAL:
++    case RenderStereoMode::HARDWAREBASED:
++      return true;
++    default:
++      return false;
++  }
++}
+ 
+ std::mutex pollSyncMutex;
+ 
+@@ -2313,6 +2329,9 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo)
+   , m_processInfo(processInfo)
+ {
+   am_private = new am_private_t();
++  // 3D on a VRR display: a hold for the next film waits for this decoder's layout
++  if (auto* winSystem = static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem()))
++    winSystem->GetAmlDisplay()->aml_fs3d_decoder_opening();
+   m_dll = new DllLibAmCodec;
+   if(!m_dll->Load())
+     CLog::Log(LOGWARNING, "CAMLCodec::CAMLCodec libamcodec.so not found");
+@@ -2372,6 +2391,8 @@ void CAMLCodec::SetDoviZeroLevel5(bool value)
+ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType outputHdrType)
+ {
+   m_stillPicture.clear();
++  m_openedLayout = StreamIsStereo(hints, m_processInfo.GetVideoSettings()) ? OpenedLayout::STEREO
++                                                                          : OpenedLayout::MONO;
+   m_speed = DVD_PLAYSPEED_NORMAL;
+   m_drain = false;
+   m_cur_pts = DVD_NOPTS_VALUE;
+@@ -2891,8 +2912,11 @@ void CAMLCodec::SetVfmMap(const std::string &name, const std::string &map)
+ 
+ void CAMLCodec::CloseDecoder()
+ {
++  m_openedLayout = OpenedLayout::NONE;
+   auto* AmlDisplay =
+       static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->GetAmlDisplay();
++  // 3D on a VRR display: held for the next film while it opens
++  AmlDisplay->aml_fs3d_decoder_closed();
+   int dolby_vision_policy = AmlDisplay->aml_get_drmProperty("dv_policy", DRM_MODE_OBJECT_CRTC);
+   // A failed read (-1, e.g. connector not connected) is not an enabled core.
+   bool dv_enabled(AmlDisplay->aml_get_drmProperty("dv_enable", DRM_MODE_OBJECT_CRTC) > 0);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index a1b58bf..c418720 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -109,6 +109,14 @@ public:
+ 
+   static int    PollFrame();
+   static void   SetPollDevice(int device);
++  //! the stereo layout of the stream a decoder was last opened on, none since a close
++  enum class OpenedLayout
++  {
++    NONE,
++    MONO,
++    STEREO
++  };
++  static OpenedLayout GetOpenedLayout() { return m_openedLayout; }
+ 
+   enum class VsyncWake
+   {
+@@ -201,6 +209,7 @@ private:
+   std::string      m_defaultVfmMap;
+ 
+   static std::atomic_flag  m_pollSync;
++  static inline std::atomic<OpenedLayout> m_openedLayout{OpenedLayout::NONE};
+   static int m_pollDevice;
+   static double m_ttd;
+   CProcessInfo &m_processInfo;
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index efc80fd..f637273 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -12,6 +12,9 @@
+ 
+ #include "AMLDisplay.h"
+ #include "AMLFs3d.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "platform/linux/SysfsPath.h"
+@@ -1208,6 +1211,63 @@ bool CAMLDisplay::set_native_resolution(const RESOLUTION_INFO &res, std::string
+   return result;
+ }
+ 
++// The driver's 3D, kept for the next film while it opens, or held already (a
++// clip's decoder closing while the hold runs counts from now)
++void CAMLDisplay::aml_fs3d_decoder_closed()
++{
++  std::unique_lock lock(m_fs3d_hold_lock);
++  if (!m_fs3d_holding && !aml_fs3d_emulating())
++    return;
++  m_fs3d_hold_from = std::chrono::steady_clock::now();
++  m_fs3d_hold_mono.reset();
++  if (m_fs3d_holding)
++    return;
++  CSysfsPath hold{FS3D_HOLD};
++  if (!hold.Exists())
++    return;
++  hold.Set(1);
++  m_fs3d_holding = true;
++  lock.unlock();
++  // a timer stopped by its last check may still be finishing it
++  if (!m_fs3d_hold_timer.Start(std::chrono::milliseconds(200), true))
++  {
++    m_fs3d_hold_timer.Stop(true);
++    m_fs3d_hold_timer.Start(std::chrono::milliseconds(200), true);
++  }
++}
++
++// A Blu-ray's next clip can take longer than the wait to open (libbluray reads
++// ahead into it), so the wait counts from when its decoder is made, not only
++// from when the last one closed.
++void CAMLDisplay::aml_fs3d_decoder_opening()
++{
++  std::unique_lock lock(m_fs3d_hold_lock);
++  if (m_fs3d_holding)
++    m_fs3d_hold_from = std::chrono::steady_clock::now();
++}
++
++// On the hold's timer: once AMLFs3d::KeepHold no longer holds, the driver
++// leaves, unless 3D was asked for again (the next film entered it).
++void CAMLDisplay::fs3d_hold_check()
++{
++  const auto now = std::chrono::steady_clock::now();
++  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  const bool playing = appPlayer && appPlayer->IsPlaying();
++  std::unique_lock lock(m_fs3d_hold_lock);
++  if (!m_fs3d_holding)
++    return;
++  if (CAMLCodec::GetOpenedLayout() == CAMLCodec::OpenedLayout::MONO && !m_fs3d_hold_mono)
++    m_fs3d_hold_mono = now;
++  std::optional<std::chrono::steady_clock::duration> sinceMono;
++  if (m_fs3d_hold_mono)
++    sinceMono = now - *m_fs3d_hold_mono;
++  if (AMLFs3d::KeepHold(playing, now - m_fs3d_hold_from, sinceMono))
++    return;
++  m_fs3d_holding = false;
++  CSysfsPath(FS3D_HOLD, 0);
++  m_fs3d_hold_timer.Stop();
++}
++
+ void CAMLDisplay::handle_display_stereo_mode(const RenderStereoMode stereo_mode)
+ {
+   if (m_stereo_mode == RenderStereoMode::UNDEFINED)
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index d9ada09..cb3d598 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -9,13 +9,17 @@
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+ #include <atomic>
++#include <chrono>
+ #include <memory>
++#include <mutex>
++#include <optional>
+ #include <unistd.h>
+ #include <utility>
+ #include <vector>
+ 
+ #include "rendering/RenderSystemTypes.h"
+ #include "threads/CriticalSection.h"
++#include "threads/Timer.h"
+ #include "utils/HDRCapabilities.h"
+ #include "windowing/Resolution.h"
+ 
+@@ -223,6 +227,11 @@ public:
+   static constexpr const char* FS3D_STATE = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";
+   //! the drivers' eye swap: right-eye-first sources and the viewer's Invert
+   static constexpr const char* FS3D_SWAP = "/sys/module/aml_media/parameters/fa_swap_eyes";
++  static constexpr const char* FS3D_HOLD = "/sys/class/amhdmitx/amhdmitx0/fs3d_hold";
++  //! a decoder closed: while the drivers emulate, their 3D is held for the next film
++  void aml_fs3d_decoder_closed();
++  //! the next decoder is being made: the hold's wait for its layout runs from here
++  void aml_fs3d_decoder_opening();
+ private:
+   std::unique_ptr<CAMLDRMUtils> m_amlDRMUtils;
+   bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO *res);
+@@ -232,4 +241,13 @@ private:
+   bool m_is_widescreen = false;
+   std::atomic<bool> m_support_3d{false};
+   std::atomic<bool> m_support_3d_native{false};
++  //! The driver's 3D held from one film to the next (AMLFs3d::KeepHold):
++  //! started when a decoder closes while it emulates, checked every 200 ms.
++  void fs3d_hold_check();
++  std::mutex m_fs3d_hold_lock;
++  bool m_fs3d_holding = false;
++  std::chrono::steady_clock::time_point m_fs3d_hold_from;
++  std::optional<std::chrono::steady_clock::time_point> m_fs3d_hold_mono;
++  //! last: stopped and joined before the hold's state goes
++  CTimer m_fs3d_hold_timer{[this] { fs3d_hold_check(); }};
+ };
+diff --git a/xbmc/windowing/amlogic/AMLFs3d.h b/xbmc/windowing/amlogic/AMLFs3d.h
+index b08a7bd..0239915 100644
+--- a/xbmc/windowing/amlogic/AMLFs3d.h
++++ b/xbmc/windowing/amlogic/AMLFs3d.h
+@@ -22,6 +22,8 @@
+ 
+ #include "rendering/RenderSystemTypes.h"
+ 
++#include <chrono>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ 
+@@ -136,4 +138,17 @@ inline StereoMigration ReadStereoMigration(std::string_view guisettings)
+   return m;
+ }
+ 
++//! Between two films, the 3D the first was shown in is held for the next one
++//! (the driver's fs3d_hold) while the player plays, its decoder closed (or
++//! the next one was made) less than 5 s ago, and the next decoder has not
++//! opened on a mono layout, or did so less than 1.5 s ago. A stop is not
++//! playing; a film decoded in software never says, and leaves at the 5 s.
++inline bool KeepHold(bool playing,
++                     std::chrono::steady_clock::duration sinceDecoder,
++                     std::optional<std::chrono::steady_clock::duration> sinceMono)
++{
++  using namespace std::chrono_literals;
++  return playing && sinceDecoder < 5s && (!sinceMono || *sinceMono < 1500ms);
++}
++
+ } // namespace AMLFs3d

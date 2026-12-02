@@ -1,13 +1,4 @@
 # Tests for the frame-sequential 3D group.
-#
-# The Blu-ray subtitle depth parser and its tables are header-only and depend
-# on nothing.
-
-yacer_add_test(
-  NAME MvcSubtitleDepth
-  STANDARD 20
-  SOURCES TestMvcSubtitleDepth.cpp
-)
 
 # The real Reorder/DropLate bodies and VideoPicture's reference handling,
 # extracted at configure time: the codec itself needs the AML decoder stack.
@@ -25,4 +16,18 @@ yacer_add_test(
   STANDARD 20
   SOURCES TestMvcReorder.cpp
   INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}
+)
+
+# The frame-sequential 3D control's gate and the Active 3D migration: header-only.
+yacer_add_test(
+  NAME AMLFs3d
+  STANDARD 17
+  SOURCES TestAMLFs3d.cpp
+)
+
+# pic_probe's line, the first-shown picture and the clock at it: header-only.
+yacer_add_test(
+  NAME AMLPicProbe
+  STANDARD 17
+  SOURCES TestAMLPicProbe.cpp
 )

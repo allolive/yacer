@@ -27,7 +27,7 @@ index 3200bca..73be091 100644
          clock = m_CurrentVideo.starttime - m_CurrentVideo.cachetotal;
        }
  
-+      // As a prepared start does: take out where the first picture would land in
++      // As 11_32's alignment does: take out where the first picture would land in
 +      // the display's refresh while nothing is on the clock yet, or the picture
 +      // is placed afterwards, a frame repeated or dropped each time.
 +      if (m_CurrentVideo.id >= 0 && m_CurrentVideo.starttime != DVD_NOPTS_VALUE)

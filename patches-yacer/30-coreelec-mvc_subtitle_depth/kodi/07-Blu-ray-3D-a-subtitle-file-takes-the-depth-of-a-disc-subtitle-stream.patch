@@ -1,0 +1,190 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] Blu-ray 3D: a subtitle file takes the depth of a disc subtitle stream
+
+03 says a file's text subtitle takes the disc's depth; on a 3D Blu-ray it
+did not. A subtitle's offset sequence comes from the playlist's entry for
+its PG stream (STN_table_SS, Get3dSubtitlePlane) or from an MKV's
+3d-plane tag, and a subtitle file has neither, so the decoder was handed
+no sequence and the depth setting applied.
+
+A subtitle from outside the disc - a text file, a .sup or VobSub file -
+now takes the sequence of a PG or text subtitle stream of the play item
+playing: the first stream in the file's language, if Kodi knows it (a
+text file's, from its name), else the first stream, which is stream
+number 1, the disc's default. Those are the streams a player shows for
+that language and without one, and each sequence is the depth the disc
+set for its stream's subtitles, so the stream in the file's language is
+the nearest the disc has to the file. A stream that names no sequence is
+passed over; a disc with none leaves the file at the setting, as before.
+A subtitle with a sequence of its own (a disc stream's, an MKV or MKS
+3d-plane tag) keeps it, and a disc stream its playlist gives none stays
+without one. The rule is BLURAY3D::SubtitlePlane
+(Bluray3dSubtitlePlane.h, header-only); the decoder reads the chosen
+sequence as it reads a disc stream's, with 02's rule on sequences of
+zeros. A text file's language reaches the player's hint through
+07-kodi-subtitle_cleanup (CVideoPlayer::OpenStream); without it a text
+file takes stream number 1's sequence.
+
+Shared code, and why it cannot be AML code: the playlist's streams are
+known only to the Blu-ray input stream and which subtitle is current
+only to the player, which hands the decoder its sequence with each video
+packet (beside 06's menu sequence).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/Bluray3dSubtitlePlane.h b/xbmc/cores/VideoPlayer/DVDInputStreams/Bluray3dSubtitlePlane.h
+new file mode 100644
+index 0000000..650930d
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/Bluray3dSubtitlePlane.h
+@@ -0,0 +1,53 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *  This file is part of CoreELEC - https://coreelec.org
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <span>
++
++namespace BLURAY3D
++{
++//! an STN_table_SS entry that names no offset sequence
++constexpr uint8_t NO_SEQUENCE = 0xff;
++
++/*!
++ * \brief The offset sequence a subtitle on a 3D Blu-ray is drawn at, -1 for none.
++ *
++ * A subtitle keeps its own sequence: the one the playlist gives a stream of the disc, or a
++ * file's 3d-plane tag. A disc stream without one stays without one; the disc gave it none. A
++ * subtitle from outside the disc (a file) has no entry in the playlist, so it takes the sequence
++ * of the play item's PG or text subtitle stream a player would show for its language: the first
++ * stream in that language, else the first one, stream number 1 being the disc's default. A
++ * stream that names no sequence is passed over.
++ *
++ * \param own the subtitle's own sequence, -1 if none
++ * \param outside whether the subtitle comes from outside the disc
++ * \param language the subtitle's language (Language: Parse, Matches, IsUndetermined)
++ * \param streams the play item's PG_textST entries in stream number order (Stream: lang,
++ *        ss_offset_sequence_id)
++ */
++template<typename Language, typename Stream>
++int SubtitlePlane(int own, bool outside, const Language& language, std::span<const Stream> streams)
++{
++  if (own >= 0 || !outside)
++    return own;
++
++  if (!language.IsUndetermined())
++  {
++    for (const Stream& stream : streams)
++      if (stream.ss_offset_sequence_id != NO_SEQUENCE &&
++          Language::Parse(stream.lang).Matches(language))
++        return stream.ss_offset_sequence_id;
++  }
++  for (const Stream& stream : streams)
++    if (stream.ss_offset_sequence_id != NO_SEQUENCE)
++      return stream.ss_offset_sequence_id;
++  return -1;
++}
++} // namespace BLURAY3D
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+index 4c19d60..26a0c4c 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
+@@ -31,7 +31,8 @@ set(HEADERS BlurayStateSerializer.h
+ if(TARGET ${APP_NAME_LC}::Bluray)
+   list(APPEND SOURCES BlurayClipReader.cpp
+                       DVDInputStreamBluray.cpp)
+-  list(APPEND HEADERS BlurayClipReader.h
++  list(APPEND HEADERS Bluray3dSubtitlePlane.h
++                      BlurayClipReader.h
+                       DVDInputStreamBluray.h)
+ endif()
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index c1f586a..aa067ed 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDInputStreamBluray.h"
+ 
++#include "Bluray3dSubtitlePlane.h"
+ #include "DVDCodecs/Overlay/DVDOverlay.h"
+ #include "DVDCodecs/Overlay/DVDOverlayImage.h"
+ #include "DVDInputStreamFile.h"
+@@ -1988,6 +1989,19 @@ int CDVDInputStreamBluray::Get3dMenuPlane() const
+   return sequence == 0xff ? -1 : sequence;
+ }
+ 
++int CDVDInputStreamBluray::Get3dSubtitlePlane(int own,
++                                              bool outside,
++                                              const UTILS::CLanguageTag& language) const
++{
++  const MPLS_PL* mpls = m_bMVCDisabled ? nullptr : bd_get_title_mpls(m_bd);
++  const int item = BaseClip();
++  if (!mpls || item < 0 || item >= mpls->list_count)
++    return own;
++  const MPLS_STN& stn = mpls->play_item[item].stn;
++  return BLURAY3D::SubtitlePlane(own, outside, language,
++                                 std::span<const MPLS_STREAM>(stn.pg, stn.num_pg));
++}
++
+ // At the end of its file the extension goes on to the next play item, if the base view has moved
+ // past the one it was in; without a file it joins the base view.
+ bool CDVDInputStreamBluray::OpenNextStream()
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index ef8cdfc..a78f708 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -23,6 +23,11 @@
+ #include <optional>
+ #include <string>
+ 
++namespace KODI::UTILS
++{
++class CLanguageTag;
++}
++
+ extern "C"
+ {
+ #include <libbluray/bluray.h>
+@@ -148,6 +153,9 @@ public:
+   void GetStreamInfo(int pid, std::string &language);
+ 
+   int Get3dSubtitlePlane(uint16_t pid);
++  //! the offset sequence of the subtitle, -1 if none: its own, or a disc stream's for a subtitle
++  //! from outside the disc (Bluray3dSubtitlePlane.h)
++  int Get3dSubtitlePlane(int own, bool outside, const KODI::UTILS::CLanguageTag& language) const;
+   //! the offset sequence of the disc menu (the interactive graphics stream in use), -1 if none
+   int Get3dMenuPlane() const;
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 44cc473..f593372 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2135,8 +2135,16 @@ void CVideoPlayer::Process()
+       pPacket->subtitlePlane = m_CurrentSubtitle.hint.m_3dSubtitlePlane;
+ #if defined(HAVE_LIBBLURAY)
+       if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
+-        pPacket->menuPlane =
+-            static_cast<CDVDInputStreamBluray*>(m_pInputStream.get())->Get3dMenuPlane();
++      {
++        auto* bluray = static_cast<CDVDInputStreamBluray*>(m_pInputStream.get());
++        pPacket->menuPlane = bluray->Get3dMenuPlane();
++        // a subtitle from outside the disc (a file) takes a sequence of the disc's
++        pPacket->subtitlePlane = bluray->Get3dSubtitlePlane(
++            pPacket->subtitlePlane,
++            m_CurrentSubtitle.id >= 0 &&
++                STREAM_SOURCE_MASK(m_CurrentSubtitle.source) != STREAM_SOURCE_DEMUX,
++            m_CurrentSubtitle.hint.language);
++      }
+ #endif
+     }
+ 

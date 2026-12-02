@@ -570,7 +570,7 @@ index 20d53c9..7c2c0b8 100644
  
    // the extension's file may be waiting out a stalled source on the player thread
    std::unique_lock lock(m_mvcInputLock);
-@@ -469,6 +471,10 @@ bool CDVDInputStreamBluray::GetCacheStatus(XFILE::SCacheStatus* status)
+@@ -468,6 +470,10 @@ bool CDVDInputStreamBluray::GetCacheStatus(XFILE::SCacheStatus* status)
  void CDVDInputStreamBluray::SetReadRate(uint32_t rate)
  {
    m_clipReader.SetReadRate(rate);
@@ -581,7 +581,7 @@ index 20d53c9..7c2c0b8 100644
  }
  
  // close file and reset everything
-@@ -1768,54 +1774,50 @@ bool CDVDInputStreamBluray::OpenBaseClip()
+@@ -1767,54 +1773,50 @@ bool CDVDInputStreamBluray::OpenBaseClip()
    return OpenMVCDemux(clip);
  }
  
@@ -634,7 +634,7 @@ index 20d53c9..7c2c0b8 100644
 -  CFileItem fileitem(CURL(strFileName), false);
    {
      std::unique_lock lock(m_mvcInputLock);
-     if (m_mvcAborted)
+     if (m_aborted)
        return false;
 -    auto* input = new CDVDInputStreamFile(fileitem, 0);
 -    input->SetWaitsForUser(true);

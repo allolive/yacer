@@ -26,26 +26,26 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  2 files changed, 48 insertions(+)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 5f4ccc2..72d99ae 100644
+index 2f817a9..230c755 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2376,6 +2376,7 @@ void CAMLCodec::SetDoviZeroLevel5(bool value)
+@@ -2367,6 +2367,7 @@ void CAMLCodec::SetDoviZeroLevel5(bool value)
  
  bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType outputHdrType)
  {
 +  m_stillPicture.clear();
-   m_openedLayout = StreamIsStereo(hints, m_processInfo.GetVideoSettings()) ? OpenedLayout::STEREO
-                                                                           : OpenedLayout::MONO;
    m_speed = DVD_PLAYSPEED_NORMAL;
-@@ -3067,6 +3068,7 @@ void CAMLCodec::Reset()
-   CAMLAudioTrim::GetInstance().Forget();
+   m_drain = false;
+   m_cur_pts = DVD_NOPTS_VALUE;
+@@ -3018,6 +3019,7 @@ void CAMLCodec::Reset()
+   m_genlock.Restart();
  
    CLog::Log(LOGDEBUG, "CAMLCodec::Reset");
 +  m_stillPicture.clear();
  
    if (!m_opened)
-   {
-@@ -3181,6 +3183,7 @@ CAMLCodec::AddResult CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts
+     return;
+@@ -3122,6 +3124,7 @@ CAMLCodec::AddResult CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts
  
    // the extradata goes with the first packet that gets into the decoder
    const bool withExtradata = am_private->hdr_buf.size > 0;
@@ -53,7 +53,7 @@ index 5f4ccc2..72d99ae 100644
    if (withExtradata)
    {
      CLog::Log(LOGDEBUG, "CAMLCodec::{}: feed extradata on first frame. extradata size: {:d}", __FUNCTION__,
-@@ -3302,6 +3305,7 @@ CAMLCodec::AddResult CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts
+@@ -3243,6 +3246,7 @@ CAMLCodec::AddResult CAMLCodec::AddData(uint8_t *pData, size_t iSize, double dts
      am_private->hdr_buf.data = NULL;
    }
    m_tp_no_progress = std::chrono::steady_clock::now();
@@ -61,7 +61,7 @@ index 5f4ccc2..72d99ae 100644
    if (iSize > 50000)
      usleep(2000); // wait 2ms to process larger packets
  
-@@ -3828,6 +3832,10 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
+@@ -3655,6 +3659,10 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
            amlVideoFile->IOControl(AMLVIDEO_IOC_GET_VFQ, &queued_frames) == 0 ? queued_frames : 0;
    }
  
@@ -72,7 +72,7 @@ index 5f4ccc2..72d99ae 100644
    // Draining, what is decoded is owed however little filled the buffer - a disc menu's still is a
    // clip of one picture - and is asked for: the queue count misses a picture the driver holds ready.
    if ((m_drain ||
-@@ -3907,6 +3915,40 @@ void CAMLCodec::RestartDecoderTimeout()
+@@ -3734,6 +3742,40 @@ void CAMLCodec::RestartDecoderTimeout()
    m_tp_last_frame = m_tp_no_progress = std::chrono::steady_clock::now();
  }
  
@@ -114,10 +114,10 @@ index 5f4ccc2..72d99ae 100644
  void CAMLCodec::NoteCall(std::chrono::steady_clock::time_point now)
  {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-index 2598c13..fda9f81 100644
+index ccf2450..a8e5bc8 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-@@ -20,6 +20,7 @@
+@@ -19,6 +19,7 @@
  
  #include <deque>
  #include <mutex>
@@ -125,7 +125,7 @@ index 2598c13..fda9f81 100644
  #include <atomic>
  
  typedef struct am_private_t am_private_t;
-@@ -239,6 +240,11 @@ private:
+@@ -206,6 +207,11 @@ private:
    std::chrono::steady_clock::time_point m_tp_last_call;
    int m_last_data_len{0};
    void NoteCall(std::chrono::steady_clock::time_point now);

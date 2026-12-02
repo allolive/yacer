@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 20:00:00 -0500
+Subject: [PATCH] AML: ALSA's default is the sync engine's device when it is
+ the engine's plugin
+
+The yse package makes ALSA's default the engine's plugin (pcm.!default,
+type yse), which Kodi lists as "Default (YSE, HDMI)". Kodi knew the engine's
+device only by its card in the name ("CARD=YSE"), so on the default it set no
+codec before the open, did not hold a pause, and said "Audio not on YSE"
+while it played through the engine. "default" (also as "ALSA:default" and
+"ALSA:default|<label>") is now the engine's device while ALSA's
+configuration gives pcm.default the type "yse"; any other default (a user's
+asound.conf, an image without the package) is not. The configuration is
+read only for a device named "default".
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 9da74c9..aec6207 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -15,6 +15,9 @@
+ #include <ctime>
+ #include <fstream>
+ 
++#if defined(HAS_ALSA)
++#include <alsa/asoundlib.h>
++#endif
+ #include <dirent.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -52,7 +55,9 @@ Codec CodecFor(CAEStreamInfo::DataType type, bool passthrough, unsigned int chan
+   return channels > 2 ? CODEC_MULTI_CHANNEL_LPCM : CODEC_STEREO_PCM;
+ }
+ 
+-bool IsEngineDevice(const std::string& device)
++namespace
++{
++bool OnEngineCard(const std::string& device)
+ {
+   static const std::string card = "CARD=YSE";
+   for (size_t at = device.find(card); at != std::string::npos; at = device.find(card, at + 1))
+@@ -64,6 +69,44 @@ bool IsEngineDevice(const std::string& device)
+   return false;
+ }
+ 
++//! "default", "ALSA:default" or "ALSA:default|<label>"
++bool IsDefault(const std::string& device)
++{
++  std::string name = device.substr(0, device.find('|'));
++  if (name.rfind("ALSA:", 0) == 0)
++    name.erase(0, 5);
++  return name == "default";
++}
++} // namespace
++
++bool IsEngineDevice(const std::string& device)
++{
++  return OnEngineCard(device) || (IsDefault(device) && DefaultIsEngine());
++}
++
++bool IsEngineDevice(const std::string& device, bool defaultIsEngine)
++{
++  return OnEngineCard(device) || (defaultIsEngine && IsDefault(device));
++}
++
++bool DefaultIsEngine()
++{
++#if defined(HAS_ALSA)
++  snd_config_t* top = nullptr;
++  if (snd_config_update_ref(&top) < 0)
++    return false;
++  snd_config_t* node = nullptr;
++  const char* type = nullptr;
++  const bool engine = snd_config_search(top, "pcm.default.type", &node) >= 0 &&
++                      snd_config_get_string(node, &type) >= 0 && type &&
++                      std::strcmp(type, "yse") == 0;
++  snd_config_unref(top);
++  return engine;
++#else
++  return false;
++#endif
++}
++
+ 
+ Picture PictureFromPairing(double lastVblankMonoUs,
+                            double periodUs,
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 3bb05aa..2bc9144 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -44,9 +44,20 @@ enum Codec : uint32_t
+ //! when it passes through, else stereo or multichannel PCM by channel count.
+ Codec CodecFor(CAEStreamInfo::DataType type, bool passthrough, unsigned int channels);
+ 
+-//! \brief Whether an ALSA device name opens on the engine's card.
++//! \brief Whether an ALSA device name opens on the engine's card, or is ALSA's
++//! default while that is the engine's plugin (the yse package's pcm.!default,
++//! which Kodi lists as "Default (YSE, HDMI)").
+ bool IsEngineDevice(const std::string& device);
+ 
++//! \brief IsEngineDevice, with whether ALSA's default is the engine's plugin
++//! given: "default", "ALSA:default" and "ALSA:default|<label>" are the
++//! engine's device then.
++bool IsEngineDevice(const std::string& device, bool defaultIsEngine);
++
++//! \brief Whether ALSA's default PCM is the engine's plugin (type "yse"), as
++//! the ALSA configuration says now. False without ALSA.
++bool DefaultIsEngine();
++
+ //! \brief The engine's control device, and the control it prepares the AML
+ //! card's backend from: the codec has to be known before the backend's
+ //! prepare, and nothing in an IEC 61937 stream says it before the first burst.

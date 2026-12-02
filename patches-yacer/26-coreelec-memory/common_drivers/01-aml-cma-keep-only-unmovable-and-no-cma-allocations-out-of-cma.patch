@@ -1,0 +1,110 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] aml_cma: keep only unmovable and no-CMA allocations out of CMA
+
+can_use_cma() also refused CMA to every allocation while any cma_alloc()
+was in flight, and to any task with nice > 0. Neither says anything about
+whether a page can be migrated out again: the allocation in flight already
+isolates its own range and migrates into regular memory (__GFP_NO_CMA in
+get_migrate_page()). Refusing CMA globally for the length of a decoder
+allocation (unbounded while a page stays busy) leaves every movable
+allocation in that time to the regular area and to its watermarks; nice
++1 workers (Kodi's job workers) put all their anonymous memory there.
+The in-flight refusal is not in can_use_cma() of Amlogic's 4.9 or 5.4
+trees; nice > 0 is, since 4.9, with no reason stated.
+
+Mark the range being allocated before it is isolated and make
+in_cma_allocating() a half-open [start, end) test that is false when no
+allocation runs (it matched pfn 0 and the page after the range); the page
+allocator uses it to skip that range on the per-cpu lists.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/drivers/memory_ext/aml_cma.c
++++ b/drivers/memory_ext/aml_cma.c
+@@ -271,11 +271,6 @@
+ EXPORT_SYMBOL(get_cma_allocated);
+ 
+ #if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
+-static int cma_alloc_ref(void)
+-{
+-	return atomic_read(&cma_allocate);
+-}
+-
+ static bool cma_first_wm_low __read_mostly;
+ 
+ static int __init early_cma_first_wm_low_param(char *buf)
+@@ -325,15 +320,17 @@
+ 	if (unlikely(!cma_first_wm_low))
+ 		return false;
+ 
++	/*
++	 * Only what CMA cannot hold stays out: unmovable allocations and
++	 * the __GFP_NO_CMA / __GFP_WRITE ones. A CMA allocation in flight
++	 * isolates its own range (the page allocator also skips that range
++	 * on the per-cpu lists, see in_cma_allocating()), so it no longer
++	 * closes all of CMA to everyone, and a task's nice value says
++	 * nothing about whether its pages can be migrated.
++	 */
+ 	if (cma_forbidden_mask(gfp_flags))
+ 		return false;
+ 
+-	if (cma_alloc_ref())
+-		return false;
+-
+-	if (task_nice(current) > 0)
+-		return false;
+-
+ 	return true;
+ }
+ EXPORT_SYMBOL(can_use_cma);
+@@ -1194,7 +1191,8 @@
+ 	if (!page)
+ 		return 0;
+ 	pfn = page_to_pfn(page);
+-	if (pfn >= cur_alloc_start && pfn <= cur_alloc_end)
++	/* [start, end): end is exclusive, and 0/0 means no allocation */
++	if (pfn >= READ_ONCE(cur_alloc_start) && pfn < READ_ONCE(cur_alloc_end))
+ 		return 1;
+ 
+ 	return 0;
+@@ -1226,6 +1224,14 @@
+ 	cma_debug(0, NULL, " range [%lx-%lx]\n", start, end);
+ #if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
+ 	mutex_lock(&cma_mutex);
++#endif
++	/*
++	 * Mark the range before isolating it: a page of it still on a
++	 * per-cpu list is not handed out between isolation and the drain.
++	 */
++	WRITE_ONCE(cur_alloc_start, start);	/* start first: never [0, end) */
++	WRITE_ONCE(cur_alloc_end, end);
++#if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
+ #if CONFIG_AMLOGIC_KERNEL_VERSION >= 14515
+ 	ret = start_isolate_page_range(pfn_max_align_down(start),
+ 				       aml_pfn_max_align_up(end), migrate_type,
+@@ -1245,12 +1251,12 @@
+ #endif
+ #endif
+ 	if (ret < 0) {
++		WRITE_ONCE(cur_alloc_end, 0);
++		WRITE_ONCE(cur_alloc_start, 0);
+ 		cma_debug(1, NULL, "ret:%d\n", ret);
+ 		return ret;
+ 	}
+ 
+-	cur_alloc_start = start;
+-	cur_alloc_end = end;
+ 	cma_isolated += (aml_pfn_max_align_up(end) - pfn_max_align_down(start));
+ try_again:
+ #if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
+@@ -1340,8 +1346,8 @@
+ 				aml_pfn_max_align_up(end), migrate_type);
+ #endif
+ 	cma_isolated -= (aml_pfn_max_align_up(end) - pfn_max_align_down(start));
+-	cur_alloc_start = 0;
+-	cur_alloc_end = 0;
++	WRITE_ONCE(cur_alloc_end, 0);
++	WRITE_ONCE(cur_alloc_start, 0);
+ #if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
+ 	mutex_unlock(&cma_mutex);
+ #endif

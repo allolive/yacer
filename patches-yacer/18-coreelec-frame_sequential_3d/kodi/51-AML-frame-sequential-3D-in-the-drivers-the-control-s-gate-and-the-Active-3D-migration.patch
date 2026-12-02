@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:00:00 -0500
+Subject: [PATCH] AML: frame-sequential 3D in the drivers, the control's gate
+ and the Active 3D migration
+
+Frame-sequential 3D on a 2D display with game VRR is the drivers': they
+emulate frame packing (amhdmitx0/fs3d), so stock Kodi's hardware-based
+mode plays it. What Kodi's AML code decides about it, in one header with
+no Kodi dependencies so it is tested on its own:
+
+- the gate of aml_display_support_3d: the sink's own HDMI 3D, or the
+  drivers' emulation of it (fs3d_cap lists a mode) with the CoreELEC
+  control "3D on a VRR display" on; with it off such a display stays 2D,
+  as it did for anyone who had not chosen Active 3D;
+- what Kodi writes to fs3d: "auto" with the control on, "off" with it off,
+  so the drivers never emulate unasked;
+- the migration of a persisted Active 3D (stereo mode 10, the mode earlier
+  builds had): read from guisettings.xml on disk, since 10 is outside the
+  stock options and may be dropped at load; either setting at 10 becomes
+  hardware-based (8) and turns the control on. Kodi saving its settings
+  then leaves no 10, so it runs once with no marker.
+
+The setting, its callback and the calls in CAMLDisplay and
+CWinSystemAmlogic are 18_52's.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/AMLFs3d.h b/xbmc/windowing/amlogic/AMLFs3d.h
+new file mode 100644
+--- /dev/null
++++ b/xbmc/windowing/amlogic/AMLFs3d.h
+@@ -0,0 +1,139 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// Frame-sequential 3D on a 2D display with game VRR, done by the drivers
++// (amhdmitx0/fs3d): the decisions Kodi's AML code makes about it, apart from
++// the files it reads them from, so they can be tested on their own.
++//
++// - The CoreELEC control coreelec.amlogic.framesequential3d ("3D on a VRR
++//   display") turns it on. With it on, a display the drivers can emulate
++//   frame packing for counts as a 3D display, and Kodi's stock hardware-based
++//   mode plays frame-sequentially on it; with it off such a display stays 2D.
++// - The drivers emulate only while Kodi says so: fs3d "auto" with the control
++//   on, "off" with it off.
++// - A stereo mode of 10 ("Active 3D") persisted by an earlier build is Kodi's
++//   hardware-based mode (8) now, and turns the control on once.
++
++#include "rendering/RenderSystemTypes.h"
++
++#include <string>
++#include <string_view>
++
++namespace AMLFs3d
++{
++
++// RenderStereoMode as Kodi persists it
++constexpr int STEREO_MODE_HARDWAREBASED = 8;
++static_assert(STEREO_MODE_HARDWAREBASED == static_cast<int>(RenderStereoMode::HARDWAREBASED),
++              "the persisted value of the hardware-based mode");
++// what earlier builds persisted for their own "Active 3D" mode
++constexpr int STEREO_MODE_ACTIVE_3D = 10;
++
++// The stereo settings the migration reads, as guisettings.xml names them.
++constexpr std::string_view SETTING_PREFERRED = "videoscreen.preferedstereoscopicmode";
++constexpr std::string_view SETTING_CURRENT = "videoscreen.stereoscopicmode";
++
++namespace detail
++{
++inline std::string_view Trim(std::string_view s)
++{
++  const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
++  while (!s.empty() && space(s.front()))
++    s.remove_prefix(1);
++  while (!s.empty() && space(s.back()))
++    s.remove_suffix(1);
++  return s;
++}
++
++// Whether a <setting ...> tag carries id="id".
++inline bool HasId(std::string_view tag, std::string_view id)
++{
++  std::string attr = "id=\"";
++  attr.append(id);
++  attr.push_back('"');
++  return tag.find(attr) != std::string_view::npos;
++}
++} // namespace detail
++
++// aml_display_support_3d: the sink's own HDMI 3D, or the drivers' emulation
++// of it with the control on.
++inline bool Support3D(bool sinkHas3D, bool emulable, bool controlOn)
++{
++  return sinkHas3D || (emulable && controlOn);
++}
++
++// What Kodi writes to amhdmitx0/fs3d.
++inline const char* SwitchValue(bool controlOn)
++{
++  return controlOn ? "auto" : "off";
++}
++
++// amhdmitx0/fs3d_cap lists one frame-packed mode per line, nothing when the
++// display can be given none.
++inline bool Emulable(std::string_view cap)
++{
++  return !detail::Trim(cap).empty();
++}
++
++
++// Which of the two stereo settings an earlier build left at Active 3D. Read
++// from the file on disk, not through CSettings: 10 is outside the stock
++// options and may be dropped when Kodi loads it. Once Kodi saves its
++// settings the file holds 8, so the migration runs once with no marker.
++struct StereoMigration
++{
++  bool preferred = false;
++  bool current = false;
++  bool TurnsControlOn() const { return preferred || current; }
++};
++
++inline StereoMigration ReadStereoMigration(std::string_view guisettings)
++{
++  StereoMigration m;
++  bool seenPreferred = false, seenCurrent = false;
++  const std::string_view active = "10";
++  // one pass over every <setting ...>value</setting> (a self-closing one has none)
++  for (size_t at = guisettings.find("<setting"); at != std::string_view::npos;
++       at = guisettings.find("<setting", at + 1))
++  {
++    const size_t close = guisettings.find('>', at);
++    if (close == std::string_view::npos)
++      break;
++    const std::string_view tag = guisettings.substr(at, close - at);
++    // <setting followed by a space: not <settings
++    if (tag.size() <= 8 || (tag[8] != ' ' && tag[8] != '\t' && tag[8] != '\n'))
++      continue;
++    // the first of each counts
++    bool* hit = nullptr;
++    if (!seenPreferred && detail::HasId(tag, SETTING_PREFERRED))
++    {
++      hit = &m.preferred;
++      seenPreferred = true;
++    }
++    else if (!seenCurrent && detail::HasId(tag, SETTING_CURRENT))
++    {
++      hit = &m.current;
++      seenCurrent = true;
++    }
++    if (!hit)
++      continue;
++    std::string_view value;
++    if (tag.back() != '/')
++    {
++      const size_t end = guisettings.find("</setting>", close);
++      if (end == std::string_view::npos)
++        break;
++      value = detail::Trim(guisettings.substr(close + 1, end - close - 1));
++    }
++    *hit = value == active;
++  }
++  return m;
++}
++
++} // namespace AMLFs3d

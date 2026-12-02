@@ -1,0 +1,204 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] auge: say how full the FIFO behind each playback PCM is
+
+The PCM pointer is where the FRDDR's DMA has fetched to, not the frame
+leaving for the serialiser: the FRDDR FIFO holds what was fetched and not yet
+sent. spdif, tdm and earc program it with the chip's whole depth and a
+threshold of min(period bytes, depth) (aml_frddr_set_fifos): 1 KiB on g12a,
+g12b, sm1 and the t5-class manager S6 uses, which is 256 frames of 2-channel
+16-bit audio, 5.3 ms at 48 kHz. How full it is moves with every fetch, by up
+to the threshold, so a fixed figure for it is not the frame leaving.
+
+Add "FRDDR FIFO Bytes" on every playback PCM (iface PCM, the PCM's own
+device number), read only: value 0 the FIFO's depth in bytes as programmed,
+value 1 its fill in bytes while the stream runs or drains, -1 where there is
+none. A reader that opened the PCM finds it on that PCM, with no table of
+SoCs or DAIs. Nothing that exists changes: no register is written, the
+pointer is the same.
+
+The FRDDR is found by the device holding it, as unregister_frddr_l does,
+under ddr_mutex, which a close takes before the runtime goes; the fill is
+read under the stream lock and only while the stream runs, the state the
+pointer callback reads the position in. The count is in units of the 8-byte
+FIFO_BURST the depth field is programmed in; FRDDR_FIFO_CNT spans bit 17,
+which the stop routine reads as stop_ddr_done, so a count beyond the depth is
+taken without that bit and one still beyond it is not reported.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/sound/soc/amlogic/auge/card.c b/sound/soc/amlogic/auge/card.c
+index 03ce479..74f034e 100644
+--- a/sound/soc/amlogic/auge/card.c
++++ b/sound/soc/amlogic/auge/card.c
+@@ -28,6 +28,7 @@
+ #include <linux/amlogic/pm.h>
+ #endif
+ #include "card.h"
++#include "ddr_mngr.h"
+ 
+ #include "effects.h"
+ #include "iomap.h"
+@@ -877,6 +878,65 @@ static struct snd_soc_ops aml_card_ops = {
+ 	.hw_params  = aml_card_hw_params,
+ };
+ 
++/*
++ * "FRDDR FIFO Bytes", read-only, on each playback PCM (iface PCM, the PCM's
++ * own device number), so a reader finds it on the PCM it opened, with no
++ * table of SoCs or DAIs: value 0 is the FIFO's depth in bytes and value 1
++ * its fill while the stream runs, -1 where there is none (the PCM is not
++ * open, or it is not on an FRDDR). See aml_frddr_fifo_of.
++ */
++static int aml_card_fifo_info(struct snd_kcontrol *kcontrol,
++			      struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 2;
++	uinfo->value.integer.min = -1;
++	uinfo->value.integer.max = INT_MAX;
++	return 0;
++}
++
++static int aml_card_fifo_get(struct snd_kcontrol *kcontrol,
++			     struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_pcm_runtime *rtd =
++		(struct snd_soc_pcm_runtime *)kcontrol->private_value;
++	struct snd_pcm_substream *ss =
++		rtd->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream;
++	int depth, fill;
++
++	aml_frddr_fifo_of(asoc_rtd_to_cpu(rtd, 0)->dev, ss, &depth, &fill);
++	ucontrol->value.integer.value[0] = depth;
++	ucontrol->value.integer.value[1] = fill;
++	return 0;
++}
++
++static void aml_card_add_fifo_controls(struct snd_soc_card *card)
++{
++	struct snd_soc_pcm_runtime *rtd;
++
++	for_each_card_rtds(card, rtd) {
++		struct snd_kcontrol_new k = {
++			.iface = SNDRV_CTL_ELEM_IFACE_PCM,
++			.name = "FRDDR FIFO Bytes",
++			.access = SNDRV_CTL_ELEM_ACCESS_READ |
++				  SNDRV_CTL_ELEM_ACCESS_VOLATILE,
++			.info = aml_card_fifo_info,
++			.get = aml_card_fifo_get,
++		};
++		int ret;
++
++		if (!rtd->pcm || rtd->dai_link->no_pcm ||
++		    !rtd->pcm->streams[SNDRV_PCM_STREAM_PLAYBACK].substream)
++			continue;
++		k.device = rtd->pcm->device;
++		k.private_value = (unsigned long)rtd;
++		ret = snd_ctl_add(card->snd_card, snd_ctl_new1(&k, NULL));
++		if (ret < 0)
++			dev_warn(card->dev, "FRDDR FIFO Bytes for pcm %d: %d\n",
++				 rtd->pcm->device, ret);
++	}
++}
++
+ static int aml_card_dai_init(struct snd_soc_pcm_runtime *rtd)
+ {
+ 	struct aml_card_data *priv = snd_soc_card_get_drvdata(rtd->card);
+@@ -1558,6 +1618,8 @@ static int aml_card_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 
++	aml_card_add_fifo_controls(&priv->snd_card);
++
+ 	/* Add controls */
+ 	ret = aml_card_add_controls(&priv->snd_card);
+ 	if (ret < 0) {
+diff --git a/sound/soc/amlogic/auge/ddr_mngr.c b/sound/soc/amlogic/auge/ddr_mngr.c
+index bb827f0..502ee39 100644
+--- a/sound/soc/amlogic/auge/ddr_mngr.c
++++ b/sound/soc/amlogic/auge/ddr_mngr.c
+@@ -1740,6 +1740,71 @@ unsigned int aml_frddr_get_fifo_id(struct frddr *fr)
+ 	return fr->fifo_id;
+ }
+ 
++/*
++ * The FIFO behind a playback DAI's DMA, for a reader that wants the frame
++ * leaving the FIFO rather than the one the DMA last fetched (the pointer,
++ * aml_frddr_get_position): its depth as aml_frddr_set_fifos programs it, and
++ * while the stream runs, how much of it is filled.
++ *
++ * The FRDDR is found the way unregister_frddr_l finds it, by the device that
++ * holds it, under ddr_mutex: a close releases it under the same lock before
++ * the substream's runtime goes, so the runtime is there while it is held.
++ * The fill is read only while the stream runs or drains, under the stream's
++ * lock: the state the pointer callback reads the position in.
++ *
++ * The count is in units of FIFO_BURST bytes, the unit the depth field of
++ * CTRL1 is programmed in (aml_frddr_set_fifos); the TODDR's count is compared
++ * against its FIFO in the same unit (aml_toddr_burst_finished's 0x40).
++ * FRDDR_FIFO_CNT spans bit 17, which aml_frddr_burst_finished reads as
++ * stop_ddr_done, so a count beyond the depth is taken without that bit, and
++ * one still beyond it is not reported.
++ */
++int aml_frddr_fifo_of(struct device *dev, struct snd_pcm_substream *ss,
++		      int *depth_bytes, int *fill_bytes)
++{
++	struct frddr *fr = NULL;
++	unsigned long flags;
++	unsigned int status, words, depth;
++	int i;
++
++	*depth_bytes = -1;
++	*fill_bytes = -1;
++	if (!dev || !ss)
++		return -EINVAL;
++
++	mutex_lock(&ddr_mutex);
++	for (i = 0; i < DDRMAX; i++) {
++		if (frddrs[i].in_use && frddrs[i].dev == dev) {
++			fr = &frddrs[i];
++			break;
++		}
++	}
++	if (!fr || !fr->chipinfo) {
++		mutex_unlock(&ddr_mutex);
++		return -ENODEV;
++	}
++
++	depth = fr->chipinfo->fifo_depth;
++	*depth_bytes = depth;
++
++	snd_pcm_stream_lock_irqsave(ss, flags);
++	if (ss->runtime &&
++	    (ss->runtime->status->state == SNDRV_PCM_STATE_RUNNING ||
++	     ss->runtime->status->state == SNDRV_PCM_STATE_DRAINING)) {
++		status = aml_audiobus_read(fr->actrl,
++			calc_frddr_address(EE_AUDIO_FRDDR_A_STATUS1, fr->reg_base));
++		words = (status & FRDDR_FIFO_CNT) >> 8;
++		if (words * FIFO_BURST > depth)
++			words &= ~(1u << 9);
++		if (words * FIFO_BURST <= depth)
++			*fill_bytes = words * FIFO_BURST;
++	}
++	snd_pcm_stream_unlock_irqrestore(ss, flags);
++	mutex_unlock(&ddr_mutex);
++
++	return 0;
++}
++
+ void aml_frddr_set_format(struct frddr *fr,
+ 	unsigned int chnum,
+ 	unsigned int rate,
+diff --git a/sound/soc/amlogic/auge/ddr_mngr.h b/sound/soc/amlogic/auge/ddr_mngr.h
+index dc6b053..57a43d3 100644
+--- a/sound/soc/amlogic/auge/ddr_mngr.h
++++ b/sound/soc/amlogic/auge/ddr_mngr.h
+@@ -347,6 +347,8 @@ int aml_check_sharebuffer_valid(struct frddr *fr, int ss_sel);
+ void aml_frddr_set_fifos(struct frddr *fr,
+ 		unsigned int depth, unsigned int threshold);
+ unsigned int aml_frddr_get_fifo_id(struct frddr *fr);
++int aml_frddr_fifo_of(struct device *dev, struct snd_pcm_substream *ss,
++		      int *depth_bytes, int *fill_bytes);
+ void aml_frddr_set_format(struct frddr *fr,
+ 	unsigned int chnum,
+ 	unsigned int rate,

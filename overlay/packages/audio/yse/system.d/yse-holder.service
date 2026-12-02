@@ -1,0 +1,12 @@
+[Unit]
+Description=yacer sync engine: the AML card's PCMs
+After=systemd-modules-load.service sound.target
+Before=kodi.service
+
+[Service]
+ExecStart=/usr/lib/yse/yse-start holder
+Restart=always
+RestartSec=200ms
+
+[Install]
+WantedBy=multi-user.target

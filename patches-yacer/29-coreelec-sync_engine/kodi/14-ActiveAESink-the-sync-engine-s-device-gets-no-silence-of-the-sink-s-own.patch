@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 14:00:00 -0500
+Subject: [PATCH] ActiveAESink: the sync engine's device gets no silence of the
+ sink's own
+
+ActiveAE's sink writes silence of its own: one buffer ahead of the first
+samples when it comes out of idle (a pause of the stream's frame duration,
+TrueHD 20 ms, E-AC-3 32 ms; one period of PCM, 50 ms), and the same
+buffer again and again while no stream plays, to keep the link up. Neither
+is in the delay a stream's first sample is measured against, so on the
+engine's device, where a start goes from the first sample (29_13), each
+one written around a start moved it: the audio started late by it, and a
+few seconds later 11_09's step moved the clock by it, the picture with it.
+Build 25d: the first write of every new generation was the start silence
+(steps -26, -50, -55 ms). Build 28d, with the start silence gone: the
+keep-alive wrote 3840 frames (TrueHD) and 2400 (PCM) 3 to 5 ms after each
+flush, and on TrueHD a further 19.6 ms of silence the first sample was not
+measured against came ahead of the first burst (steps -25 to -39 ms, PCM
+-50 to -58 ms).
+
+The engine keeps its own carrier: pause bursts or a floor of silence while
+idle, paused and between streams, and it lands a start itself. So it needs
+no silence of the sink's: IAESink::NeedsSilence() (true by default);
+CAESinkALSA answers false on the engine's device; ActiveAESink asks before
+both starts from idle and before the keep-alive. Without the keep-alive the
+sink's state goes round as it would have, at the silence's own pace, to
+idle when the silence timeout ends. Every other output keeps both.
+
+Shared code kept to a generic accessor: the silence is written by
+ActiveAE's sink thread, which no platform code reaches.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index e8b586a..3c9f048 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -527,7 +527,8 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+           OpenSink();
+           if (!m_extError)
+           {
+-            OutputSamples(&m_sampleOfSilence);
++            if (m_sink->NeedsSilence())
++              OutputSamples(&m_sampleOfSilence);
+             m_state = S_TOP_CONFIGURED_PLAY;
+             m_extTimeout = 0ms;
+             m_bStateMachineSelfTrigger = true;
+@@ -563,7 +564,9 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         switch (signal)
+         {
+         case CSinkDataProtocol::SAMPLE:
+-          OutputSamples(&m_sampleOfSilence);
++          // A start after the output stood idle, measured before this silence existed
++          if (m_sink->NeedsSilence())
++            OutputSamples(&m_sampleOfSilence);
+           m_state = S_TOP_CONFIGURED_PLAY;
+           m_extTimeout = 0ms;
+           m_bStateMachineSelfTrigger = true;
+@@ -621,6 +624,15 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+         switch (signal)
+         {
+         case CSinkControlProtocol::TIMEOUT:
++          // An output that keeps its own carrier is written nothing while no stream
++          // plays: its state goes round as if it had been, the wait as long as the
++          // silence it would have taken.
++          if (!m_sink->NeedsSilence())
++          {
++            m_state = S_TOP_CONFIGURED_PLAY;
++            m_extTimeout = SilenceDuration();
++            return;
++          }
+           OutputSamples(&m_sampleOfSilence);
+           if (m_extError)
+           {
+@@ -1262,6 +1274,18 @@ void CActiveAESink::SwapInit(CSampleBuffer* samples)
+ 
+ #define PI 3.1415926536f
+ 
++std::chrono::milliseconds CActiveAESink::SilenceDuration() const
++{
++  if (!m_sampleOfSilence.pkt)
++    return 0ms;
++  if (m_sampleOfSilence.pkt->pause_burst_ms > 0)
++    return std::chrono::milliseconds(m_sampleOfSilence.pkt->pause_burst_ms);
++  if (m_sinkFormat.m_sampleRate == 0)
++    return 0ms;
++  return std::chrono::milliseconds(static_cast<int64_t>(m_sampleOfSilence.pkt->max_nb_samples) *
++                                   1000 / m_sinkFormat.m_sampleRate);
++}
++
+ void CActiveAESink::GenerateNoise()
+ {
+   int nb_floats = m_sampleOfSilence.pkt->max_nb_samples;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index dce40f8..f82805c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -130,6 +130,7 @@ protected:
+   void SwapInit(CSampleBuffer* samples);
+ 
+   void GenerateNoise();
++  std::chrono::milliseconds SilenceDuration() const;
+ 
+   CEvent m_outMsgEvent;
+   CEvent *m_inMsgEvent;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AESink.h b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+index dc9b3f9..66c9c32 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AESink.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AESink.h
+@@ -92,6 +92,16 @@ public:
+    */
+   virtual void Release(bool discard) {}
+ 
++  /*
++    Whether the output wants silence written by the sink: a buffer ahead of
++    the first samples after it stood idle, and silence while no stream plays
++    to keep the link up. Neither is in the delay a stream's first samples are
++    measured against, so either written around a start moves that start. An
++    output that keeps its own carrier (pause bursts or a floor of silence,
++    idle, paused and between streams) and lands a start itself says no.
++   */
++  virtual bool NeedsSilence() const { return true; }
++
+   /*
+     Indicates if sink can handle volume control.
+   */
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index 9559b37..9bea134 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -870,6 +870,7 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+   /* get the actual device name that was used */
+   device = snd_pcm_name(m_pcm);
+   m_device = device;
++  m_engine = engine;
+ 
+   CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Opened device \"{}\"", device);
+ 
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h
+index becece5..d583e84 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.h
+@@ -54,6 +54,7 @@ public:
+   void Drain() override;
+   bool Hold() override;
+   void Release(bool discard) override;
++  bool NeedsSilence() const override { return !m_engine; }
+ 
+ private:
+   CAEChannelInfo GetChannelLayoutRaw(const AEAudioFormat& format);
+@@ -81,6 +82,7 @@ private:
+   double m_formatSampleRateMul = 0.0;
+   bool m_passthrough = false;
+   bool m_canHold = false; //!< the device keeps its output alive across a pause itself
++  bool m_engine = false; //!< the sync engine's device: it keeps its carrier and lands a start itself
+   bool m_heldPrepared = false; //!< held before anything was written since the prepare
+   std::string m_device;
+   snd_pcm_t *m_pcm;

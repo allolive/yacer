@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 06:29:13 -0500
+Subject: [PATCH] GUIBaseContainer: a list that is gone does not keep its
+ items' memory
+
+Reset() keeps a weak_ptr to every item it drops, so that the container's
+destructor can release the layouts of the ones still alive. An item made
+with make_shared (every CFileItem a library list builds) has its object
+and its reference counts in one allocation, and a weak_ptr keeps that
+allocation until the weak_ptr goes, after the item itself is destroyed.
+The set is pruned only at the next Reset() of the same container, so the
+items of the last list a view showed stay, one dead CFileItem block each,
+after the window has closed: 16-18 MB for a list of 9068 movies, spread
+through the memory the list used, while the next list is built.
+
+Only an item that holds a layout has one to release, and a container
+frees the layouts of items off screen as it scrolls, so Reset() now
+tracks only items that hold one. Those are the ones the destructor would
+act on; the others it would have found with nothing to release.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+ xbmc/guilib/GUIBaseContainer.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/xbmc/guilib/GUIBaseContainer.cpp b/xbmc/guilib/GUIBaseContainer.cpp
+index 168b869..e6233e9 100644
+--- a/xbmc/guilib/GUIBaseContainer.cpp
++++ b/xbmc/guilib/GUIBaseContainer.cpp
+@@ -1375,7 +1375,14 @@ void CGUIBaseContainer::Reset()
+   // Static items are fetched again right away and must keep their layout state
+   // (e.g. an already applied UnFocus animation).
+   std::erase_if(m_releasedItems, [](const auto& weakItem) { return weakItem.expired(); });
+-  m_releasedItems.insert(m_items.begin(), m_items.end());
++  // Only an item that holds a layout has one to release later. A weak_ptr keeps the memory of an
++  // item made with make_shared until the weak_ptr goes, so tracking every item of a long list
++  // would keep the memory of the whole list after the list is gone.
++  for (const auto& item : m_items)
++  {
++    if (item->GetLayout() || item->GetFocusedLayout())
++      m_releasedItems.insert(item);
++  }
+ 
+   m_items.clear();
+   m_lastItem.reset();

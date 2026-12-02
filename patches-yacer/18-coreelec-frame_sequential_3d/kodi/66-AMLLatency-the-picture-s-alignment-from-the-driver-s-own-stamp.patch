@@ -1,0 +1,423 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 24 Nov 2026 15:00:00 -0500
+Subject: [PATCH] AMLLatency: the picture's alignment from the driver's own stamp
+ (pic_probe)
+
+AMLLatency paired pts_video with a DRM vblank read to say where the
+picture landed. That pairing is right or a whole period out depending on
+where in the refresh the read falls: under the emulation every poll sits
+at the pick (all 3D polls 29-33 ms into the 41.7 ms period, build 13), so
+some read -42 ms, and no age guard separates them.
+
+The driver now says it itself: /sys/class/video/pic_probe gives, per real
+vsync, the 90 kHz pts of the frame on screen and the time its first active
+line leaves the encoder, on CLOCK_MONOTONIC_RAW, Kodi's clock source.
+
+- A reader thread, started by the first poll, does one blocking read per
+  vsync (the driver's own wait queue: every reader gets every line it keeps
+  up with, the sync engine's alongside) and keeps the newest picture newly
+  on screen (AMLPicProbe::FirstShow: a new non-zero pts; while emulating, on
+  a group's first vsync only). It parks after two seconds without a poll,
+  and stays off where the file is missing (an older kernel).
+- Update() takes Kodi's clock at that picture's first line as the clock
+  now less the clock speed times the raw time since, and the alignment as
+  that against the picture's pts (unwrapped across the 32-bit wrap). One
+  sample per picture; none while the player is not at normal speed, none
+  for a picture from before the last seek, pause or clock step, none older
+  than two frame intervals (two refreshes where a refresh is longer: a
+  sample is taken once a frame, so at 24p on 120 Hz the newest picture is
+  up to five refreshes old), none whose first line is more than a refresh
+  ahead. The driver stamps each picture at its vsync with its first active
+  line's time, which comes after the vsync by the vertical blanking, so a
+  sample read just after the vsync has its first line still to come; it is
+  taken, the clock carried forward to it.
+- Where the stamp is read, it replaces the pts_video/vblank pairing for the
+  alignment, which feeds the minute report, the lead, the refresh shift and
+  the published alignment. The pipeline count and the cadence checks keep
+  their vblank counting.
+
+The arithmetic is AMLPicProbe.h, header-only and host-tested.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
+index 03c98e7..872ee00 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
+@@ -13,12 +13,17 @@
+ #include <cmath>
+ #include <string>
+ 
++#include <fcntl.h>
++#include <time.h>
++#include <unistd.h>
++
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "utils/AMLUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
++#include "cores/DataCacheCore.h"
+ 
+ namespace
+ {
+@@ -82,8 +87,91 @@ constexpr unsigned int WARN_LIMIT = 10;
+ constexpr double WARN_INTERVAL_US = 1.0e6;
+ } // namespace
+ 
++namespace
++{
++double RawNowUs()
++{
++  struct timespec now;
++  if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) != 0)
++    return 0.0;
++  return static_cast<double>(now.tv_sec) * 1000000.0 + static_cast<double>(now.tv_nsec) / 1000.0;
++}
++
++constexpr const char* PIC_PROBE = "/sys/class/video/pic_probe";
++} // namespace
++
++void CAMLLatency::PicReader()
++{
++  const int fd = open(PIC_PROBE, O_RDONLY | O_CLOEXEC);
++  if (fd < 0)
++    return;
++  AMLPicProbe::FirstShow first;
++  char buf[128];
++  for (;;)
++  {
++    {
++      // parked while nothing polls: no wake-up per vsync in the GUI
++      std::unique_lock<std::mutex> lock(m_picLock);
++      m_picWake.wait(lock, [this] {
++        return m_picStop || aml_monotonic_us() - m_picPolledUs < 2.0e6;
++      });
++      if (m_picStop)
++        break;
++    }
++    // each read from offset 0 waits for the next vsync, the driver's own wait;
++    // "off" after 100 ms without one
++    const ssize_t got = pread(fd, buf, sizeof(buf) - 1, 0);
++    if (got <= 0)
++      break;
++    const auto line = AMLPicProbe::Parse(std::string_view(buf, static_cast<size_t>(got)));
++    if (!line)
++    {
++      first.Reset();
++      continue;
++    }
++    m_picLive.store(true, std::memory_order_relaxed);
++    if (first.Feed(*line))
++    {
++      std::lock_guard<std::mutex> lock(m_picLock);
++      m_picShown = *line;
++      ++m_picShownSeq;
++    }
++  }
++  m_picLive.store(false, std::memory_order_relaxed);
++  close(fd);
++}
++
++std::optional<double> CAMLLatency::PicAlignment(CDVDClock& clock, double fps)
++{
++  m_picTaken = false;
++  AMLPicProbe::Line shown;
++  {
++    std::lock_guard<std::mutex> lock(m_picLock);
++    if (m_picShownSeq == m_picUsedSeq)
++      return std::nullopt;
++    m_picUsedSeq = m_picShownSeq;
++    shown = m_picShown;
++  }
++  // trick play and pause have the player driving the clock
++  if (CServiceBroker::GetDataCacheCore().GetSpeed() != 1.0f)
++    return std::nullopt;
++  const double speed = clock.GetClockSpeed();
++  const double clockNow = clock.GetClock();
++  const double rawNow = RawNowUs();
++  const auto at = AMLPicProbe::ClockAt(clockNow, speed, rawNow, static_cast<double>(shown.ns) / 1000.0,
++                                       m_picDisturbedRawUs.load(std::memory_order_relaxed),
++                                       AMLPicProbe::MaxAgeUs(m_period, fps), m_period);
++  if (!at)
++    return std::nullopt;
++  m_picTaken = true;
++  m_picTPicRawUs = static_cast<double>(shown.ns) / 1000.0;
++  m_picPtsUs = AMLPicProbe::PtsUs(shown.pts, *at);
++  return AMLPicProbe::Alignment(*at, shown.pts);
++}
++
+ void CAMLLatency::Restart()
+ {
++  NotePicDiscontinuity();
+   // Called from the decode thread. Raised as a request because everything it
+   // resets belongs to the thread that polls.
+   m_rearm.store(true, std::memory_order_relaxed);
+@@ -379,6 +467,15 @@ void CAMLLatency::ClassifyRefresh(uint64_t seq, uint32_t ticks)
+ 
+ void CAMLLatency::Poll()
+ {
++  {
++    // the picture's own stamp is read while frames are polled
++    std::lock_guard<std::mutex> lock(m_picLock);
++    m_picPolledUs = aml_monotonic_us();
++    if (!m_picThread.joinable() && !m_picStop)
++      m_picThread = std::thread([this] { PicReader(); });
++  }
++  m_picWake.notify_all();
++
+   m_pollValid = false;
+ 
+   // Requests raised on the decode thread, acted on here where the members live.
+@@ -556,7 +653,15 @@ void CAMLLatency::Update(
+   // Passing the clock into the poll would undo the one thing keeping the count
+   // safe from anything that steps it.
+   const double carried = aml_monotonic_us() - m_pollHostUs;
+-  if (carried >= 0.0 && carried <= m_period)
++  // With the driver's stamp of the picture on screen, the alignment is its own:
++  // a sample only for a picture newly on screen, and none across a seek, a
++  // pause or a clock step. Without it, the pts_video and vblank pairing below.
++  std::optional<double> picAlignment;
++  const bool fromPic = m_picLive.load(std::memory_order_relaxed);
++  m_picTaken = false;
++  if (fromPic)
++    picAlignment = PicAlignment(clock, fps);
++  if ((!fromPic || picAlignment) && carried >= 0.0 && carried <= m_period)
+   {
+     // pts_video names the frame that appears at the next vblank, so the one on
+     // screen is a refresh older and its timestamp fell due a period sooner.
+@@ -588,7 +693,8 @@ void CAMLLatency::Update(
+     constexpr double ptsWrapUs = 4294967296.0 * (DVD_TIME_BASE / 90000.0);
+     const double shownRef = clockNow - age;
+     shownUs += std::round((shownRef - shownUs) / ptsWrapUs) * ptsWrapUs;
+-    const double alignment = clockNow - age - shownUs +
++    // the driver's stamp where it is read, else the pairing
++    const double alignment = picAlignment ? *picAlignment : clockNow - age - shownUs +
+                              static_cast<double>(RDMA_COMMIT_VBLANKS) * m_period;
+     CAMLLatencyStore::GetInstance().SetAlignment(static_cast<float>(alignment / 1000.0));
+     m_lastAlign = alignment;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
+index 384de30..9b45720 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
+@@ -7,12 +7,19 @@
+ 
+ #pragma once
+ 
++#include "AMLPicProbe.h"
++
+ #include <array>
+ #include <atomic>
++#include <condition_variable>
+ #include <cstdint>
++#include <mutex>
+ #include <optional>
++#include <thread>
+ #include <utility>
+ 
++#include <time.h>
++
+ class CDVDClock;
+ 
+ //! \brief What the video pipeline costs, measured once rather than assumed.
+@@ -159,6 +166,20 @@ public:
+   {
+     m_disturbed.store(true, std::memory_order_relaxed);
+     m_classReset.store(true, std::memory_order_relaxed);
++    NotePicDiscontinuity();
++  }
++
++  //! Inline, as the rest of what other code reaches without this file: the
++  //! genlock calls NoteClockDisturbed() and links without AMLLatency.cpp.
++  ~CAMLLatency()
++  {
++    {
++      std::lock_guard<std::mutex> lock(m_picLock);
++      m_picStop = true;
++    }
++    m_picWake.notify_all();
++    if (m_picThread.joinable())
++      m_picThread.join();
+   }
+ 
+   //! \brief Drop the published answer too. For a refresh-period change, and for
+@@ -168,6 +189,41 @@ public:
+ private:
+   void Rearm();
+ 
++  //! \brief The driver's stamp of the picture on screen (pic_probe), read on a
++  //! thread of its own, one blocking read per vsync, while frames are polled;
++  //! it parks after two seconds without a poll. Each read waits for the next
++  //! vsync from the driver's wait queue, whatever other reader there is.
++  void PicReader();
++  //! \brief Where the newest first-shown picture landed against Kodi's clock,
++  //! once per picture; nothing when there is none since the last, or it cannot
++  //! be trusted (a discontinuity, a paused or trick-playing clock, a stale one).
++  std::optional<double> PicAlignment(CDVDClock& clock, double fps);
++  //! the raw time of the last seek, pause or clock step: a picture from before
++  //! it gives no sample
++  void NotePicDiscontinuity()
++  {
++    struct timespec now;
++    if (clock_gettime(CLOCK_MONOTONIC_RAW, &now) == 0)
++      m_picDisturbedRawUs.store(static_cast<double>(now.tv_sec) * 1000000.0 +
++                                    static_cast<double>(now.tv_nsec) / 1000.0,
++                                std::memory_order_relaxed);
++  }
++  //! the picture behind the last alignment taken from the stamp, for the sync
++  //! engine's page: its first line (raw) and its pts, and whether this Update took one
++  bool m_picTaken{false};
++  double m_picTPicRawUs{0.0};
++  double m_picPtsUs{0.0};
++  std::mutex m_picLock;
++  std::condition_variable m_picWake;
++  std::thread m_picThread;
++  bool m_picStop{false};                 //!< under m_picLock
++  double m_picPolledUs{0.0};             //!< the last poll's time, under m_picLock
++  AMLPicProbe::Line m_picShown;          //!< the newest first-shown line, under m_picLock
++  uint32_t m_picShownSeq{0};             //!< counts them, under m_picLock
++  uint32_t m_picUsedSeq{0};              //!< the last one taken (render thread)
++  std::atomic<bool> m_picLive{false};    //!< the file is there and lines come
++  std::atomic<double> m_picDisturbedRawUs{0.0};
++
+   //! \brief Takes a steady whole-refresh alignment out of the frame latency,
+   //! once per start, where a frame spans several refreshes.
+   void TrackRefreshShift(double alignment);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h
+new file mode 100644
+index 0000000..e80c1fb
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h
+@@ -0,0 +1,130 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// The driver's per-vsync stamp of the picture on screen (/sys/class/video/
++// pic_probe, a common_drivers patch): what AMLLatency measures the picture's
++// timing from. Header-only and free of Kodi, so the arithmetic is host-tested.
++//
++// One line per real vsync: "<real> <ns> <pts> <g> <k> <n> <how>". ns is the
++// frame's first active line leaving the encoder, CLOCK_MONOTONIC_RAW; pts the
++// 90 kHz pts of the frame on screen from that vsync, 0 when none; g, k, n the
++// frame-packed group, the place in it and the vsyncs per group while emulating,
++// else real, 0, 1; how 'r', 'd' or '-' (an older kernel prints no how).
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <optional>
++#include <string_view>
++
++namespace AMLPicProbe
++{
++
++struct Line
++{
++  uint32_t real = 0;
++  uint64_t ns = 0;
++  uint32_t pts = 0;
++  uint32_t g = 0;
++  uint32_t k = 0;
++  uint32_t n = 1;
++  char how = '?';
++};
++
++//! A line as the driver prints it; nothing for "off" (no vsync for 100 ms) or
++//! anything else.
++inline std::optional<Line> Parse(std::string_view text)
++{
++  char buf[128];
++  const size_t len = text.size() < sizeof(buf) - 1 ? text.size() : sizeof(buf) - 1;
++  text.copy(buf, len);
++  buf[len] = '\0';
++  Line l;
++  unsigned long long ns = 0;
++  char how = '?';
++  const int got = std::sscanf(buf, "%u %llu %u %u %u %u %c", &l.real, &ns, &l.pts, &l.g, &l.k,
++                              &l.n, &how);
++  if (got < 6 || l.n == 0)
++    return std::nullopt;
++  l.ns = ns;
++  l.how = got == 7 ? how : '?';
++  return l;
++}
++
++//! Which lines start a frame's time on screen: the first carrying a new,
++//! non-zero pts. Later lines with the same pts hold it; while emulating, a
++//! frame can only start on a group's first vsync.
++class FirstShow
++{
++public:
++  bool Feed(const Line& l)
++  {
++    const bool starts = l.pts != 0 && l.pts != m_last && (l.n <= 1 || l.k == 0);
++    if (l.pts != 0 && (l.n <= 1 || l.k == 0))
++      m_last = l.pts;
++    if (l.pts == 0)
++      m_last = 0;
++    return starts;
++  }
++  void Reset() { m_last = 0; }
++
++private:
++  uint32_t m_last = 0;
++};
++
++//! The 90 kHz pts in microseconds, in the 2^32-tick period nearest ref.
++inline double PtsUs(uint32_t pts90, double refUs)
++{
++  constexpr double wrapUs = 4294967296.0 * 1000000.0 / 90000.0;
++  const double us = static_cast<double>(pts90) * 1000000.0 / 90000.0;
++  return us + std::round((refUs - us) / wrapUs) * wrapUs;
++}
++
++//! Kodi's clock at tPicUs (CLOCK_MONOTONIC_RAW, as the clock's own source),
++//! from a reading of both now: the clock moved by speed for every microsecond
++//! between. The driver stamps a picture at its vsync with the time its first
++//! active line leaves the encoder, which is after the vsync by the vertical
++//! blanking, so a sample read just after the vsync has its first line still
++//! to come: up to maxAheadUs (a refresh) ahead, as exact as one behind.
++//! Nothing when the sample cannot be trusted: from before the last
++//! discontinuity (a seek, a pause, a clock step), older than maxAgeUs, further
++//! ahead than maxAheadUs, or with the clock not running.
++inline std::optional<double> ClockAt(double clockNowUs,
++                                     double speed,
++                                     double rawNowUs,
++                                     double tPicUs,
++                                     double disturbedRawUs,
++                                     double maxAgeUs,
++                                     double maxAheadUs)
++{
++  const double age = rawNowUs - tPicUs;
++  if (speed <= 0.0 || age < -maxAheadUs || age > maxAgeUs || tPicUs <= disturbedRawUs)
++    return std::nullopt;
++  return clockNowUs - speed * age;
++}
++
++//! How old a sample may be when it is taken: two frame intervals, or two
++//! refreshes where a refresh is longer. A sample is taken when a frame is
++//! handed over, once a frame; the picture newest on screen then is up to a
++//! frame interval old (five refreshes for 24p at 120 Hz), so a limit of
++//! refreshes alone turns most or every sample away wherever a frame spans
++//! several.
++inline double MaxAgeUs(double periodUs, double fps)
++{
++  const double frameUs = fps > 0.0 ? 1000000.0 / fps : 0.0;
++  return 2.0 * (frameUs > periodUs ? frameUs : periodUs);
++}
++//! Where the picture landed: its first line on screen against the time it was
++//! due, positive late.
++inline double Alignment(double clockAtPicUs, uint32_t pts90)
++{
++  return clockAtPicUs - PtsUs(pts90, clockAtPicUs);
++}
++
++} // namespace AMLPicProbe

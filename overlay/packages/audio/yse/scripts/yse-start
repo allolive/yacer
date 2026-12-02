@@ -1,0 +1,46 @@
+#!/bin/sh
+# yse-start holder|core: the sync engine's daemons at SCHED_FIFO (they set it
+# themselves), pinned to one CPU (spec v2 B15): the holder at priority 10,
+# the core at 5 below it on the same CPU, so the holder's output never waits
+# for the core. Which CPU: S6 (four A55) the last, off CPU0; g12b (CPU0-1
+# A53, CPU2-5 A73) the second A53, off CPU0 and off the A73s Kodi's decoding
+# and rendering run on; others the last. YSE_RT_CPU in
+# /storage/.config/yse.conf overrides it.
+# (CoreELEC's busybox has no nproc: with it the CPU came out -1, the core
+# refused the argument and never ran, the holder ran without SCHED_FIFO.)
+# The clock trim is Kodi's setting "Audio PLL trimming": Kodi writes "off"
+# or "on" to /storage/.config/yse-trim and restarts the core while nothing
+# plays; "off" starts the core with --no-trim.
+# The timed start: an un-pause replays the last YSE_LEADIN_MS (default 500)
+# of sound while the picture holds; the core answers Kodi in /run/yse/start.
+# YSE_CPUINFO, YSE_BIN and YSE_TRIM are for tests.
+[ -f /storage/.config/yse.conf ] && . /storage/.config/yse.conf
+info=${YSE_CPUINFO:-/proc/cpuinfo}
+bin=${YSE_BIN:-/usr/bin}
+fam=$(sed -n 's/^Serial[[:space:]]*:[[:space:]]*\(..\).*/\1/p' "$info" | head -n 1)
+n=$(grep -c '^processor' "$info")
+case "$fam" in
+  29) cpu=1 ;;
+  *) cpu=$((n - 1)) ;;
+esac
+cpu=${YSE_RT_CPU:-$cpu}
+# a CPU it cannot name: not pinned (a bad argument would stop the daemon)
+case "$cpu" in
+  ''|*[!0-9]*) pin= ;;
+  *) [ "$cpu" -lt "$n" ] && pin="--rt-cpu $cpu" || pin= ;;
+esac
+trim=${YSE_TRIM:-/storage/.config/yse-trim}
+notrim=
+if [ -f "$trim" ]; then
+  read -r word < "$trim"
+  [ "$word" = off ] && notrim=--no-trim
+fi
+leadin=${YSE_LEADIN_MS:-500}
+case "$leadin" in
+  ''|*[!0-9]*) leadin=500 ;;
+esac
+case "$1" in
+  holder) exec "$bin/yse-holder" $pin ${YSE_HOLDER_ARGS} ;;
+  core) exec "$bin/yse-core" --page /run/yse/page --start-file /run/yse/start --lead-in-ms "$leadin" $pin $notrim ${YSE_CORE_ARGS} ;;
+  *) echo "usage: yse-start holder|core" >&2; exit 2 ;;
+esac

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 15:30:00 -0500
+Subject: [PATCH] VideoDatabaseDirectory: a library list is not kept in the
+ directory cache
+
+Every directory Kodi lists goes into its directory cache as a copy, item
+by item, unless the directory says not to. The cache answers two kinds of
+question: a listing asked for with DIR_FLAG_READ_CACHE, and whether a file
+exists in a directory listed before. Both are asked of folders on disks
+and shares, never of a videodb:// path, so a library list kept there is
+never read back. It stays until fifty other directories push it out, and
+a titles view copies the whole library: on a library of nine thousand
+movies, some 75 MB held after the window closed, built again at each visit.
+
+The video library's lists are not cached any more. Opening one costs one
+copy less.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/filesystem/VideoDatabaseDirectory.h b/xbmc/filesystem/VideoDatabaseDirectory.h
+--- a/xbmc/filesystem/VideoDatabaseDirectory.h
++++ b/xbmc/filesystem/VideoDatabaseDirectory.h
+@@ -27,6 +27,9 @@ enum class NodeType;
+     bool GetDirectory(const CURL& url, CFileItemList &items) override;
+     bool Exists(const CURL& url) override;
+     bool AllowAll() const override { return true; }
++    // nothing reads a library listing back from the directory cache: a copy kept there only
++    // holds every item of each list opened, the whole library for a titles view
++    CacheType GetCacheType(const CURL& url) const override { return CacheType::NEVER; }
+     static VIDEODATABASEDIRECTORY::NodeType GetDirectoryChildType(const std::string& strPath);
+     static VIDEODATABASEDIRECTORY::NodeType GetDirectoryType(const std::string& strPath);
+     static VIDEODATABASEDIRECTORY::NodeType GetDirectoryParentType(const std::string& strPath);

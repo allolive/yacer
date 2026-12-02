@@ -15,13 +15,15 @@ steps its clock only by the error measured (11_08): handing the same error
 to the player as well corrects it twice. The first window stays muted and
 the correction stays here, as before upstream's change.
 
+Upstream's d1cdf12935 has since taken passthrough out of the hand-over
+(clockFollowsAudio is false in MODE_RAW); PCM without resampling was still
+handed over, so the hand-over is removed as a whole, as before.
+
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
- .../AudioEngine/Engines/ActiveAE/ActiveAE.cpp | 30 ++-----------------
- 1 file changed, 3 insertions(+), 27 deletions(-)
 
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 0d027ea..97d487c 100644
+index 70db5bb..1c3991d 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -44,7 +44,6 @@ constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
@@ -32,8 +34,8 @@ index 0d027ea..97d487c 100644
  // What a TrueHD passthrough stream's sync error is shrunk by before the sync
  // loop sees it. Named so the unscaled copy kept beside it has one source.
  constexpr double TRUEHD_SYNC_ERROR_SCALE = 0.45;
-@@ -2715,18 +2714,14 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
-     ResetSyncObservation(stream, "sync-start");
+@@ -2658,18 +2657,14 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     stream->m_syncErrorRaw.Flush(100ms);
      stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
      stream->m_resampleIntegral = 0;
 -    stream->m_lateStartHandedOver = false;
@@ -51,9 +53,9 @@ index 0d027ea..97d487c 100644
      if (stream->m_pClock)
      {
        double clockspeed = stream->m_pClock->GetClockSpeed();
-@@ -2749,27 +2744,6 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
-     }
-   }
+@@ -2685,27 +2680,6 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+   if (newerror)
+     stream->m_syncErrorRaw.Latch(timeout);
  
 -  if (newerror && stream->m_lateStartHandedOver)
 -  {
@@ -66,10 +68,10 @@ index 0d027ea..97d487c 100644
 -  }
 -
 -  // Without resampling, the player moves its clock to the audio once the error exceeds its own
--  // limit. Audio starting late is therefore left to the player, as skipping it would lose the
--  // start of the audio. The errors of TrueHD passthrough are scaled down, so they do not tell how
--  // late the audio is.
--  const bool clockFollowsAudio{!stream->m_resampleMode && !IsTrueHDPassthrough()};
+-  // limit, but not below it. Audio starting late is therefore left to the player, as skipping it
+-  // would lose the start of the audio. Not in passthrough, which is muted while the error is
+-  // measured anyway, so the error is adjusted here.
+-  const bool clockFollowsAudio{!stream->m_resampleMode && m_mode != MODE_RAW};
 -  const auto keepAudible = [&](double syncError)
 -  {
 -    return fabs(syncError) <= startThreshold ||
@@ -79,7 +81,7 @@ index 0d027ea..97d487c 100644
    if (newerror && fabs(error) > threshold && stream->m_syncState == CAESyncInfo::AESyncState::SYNC_INSYNC)
    {
      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
-@@ -2799,12 +2773,9 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2735,12 +2709,9 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
                average);
    }
  

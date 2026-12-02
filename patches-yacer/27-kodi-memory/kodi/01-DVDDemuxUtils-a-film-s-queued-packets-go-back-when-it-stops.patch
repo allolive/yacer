@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 15:00:00 -0500
+Subject: [PATCH] DVDDemuxUtils: a film's queued packets go back when it stops
+
+A player keeps seconds of packets queued between its demuxer and its
+decoders: some 60 MB of data for a Blu-ray, and for its TrueHD track
+more than a thousand small packets a second, each with its side data,
+written and freed again all the time. From malloc they land in the
+arena glibc gave the player's threads, among small allocations of
+threads that live on (the GL shader compiler, CEC, the directory cache),
+which keep that arena from shrinking once the film stops: about 80 MB
+stays held as free memory. The next film's threads are handed another
+arena and do the same, so Kodi's memory climbed by some 65 MB with every
+film.
+
+Packets, their data and their side data now come from a region of their
+own. Its address space is reserved once; its pages go back to the
+system ten seconds after the last packet is freed, from a thread of its
+own, unless a packet is taken first, so a film opened over another, or
+right after it, finds them in place and nothing is mapped or unmapped
+when playback starts or stops.
+
+Free blocks are kept by size class and merged with their free
+neighbours as they come back, so taking and freeing a block cost the
+same few steps however many packets are queued. A list walked from the
+lowest address would grow with the queue: flushing a queue of 11,000
+packets then costs 200 ms on this box, and a film opened over another
+waits for that flush before it can start.
+
+Packets are allocated here for every demuxer, so this has to be in the
+shared demuxer code; a decoder cannot change where its input lives.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index 593eecd..1e639cd 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -11,6 +11,7 @@ set(SOURCES DemuxMultiSource.cpp
+             DVDDemuxClient.cpp
+             DVDDemuxFFmpeg.cpp
+             DemuxDualLayer.cpp
++            DemuxPacketStore.cpp
+             DemuxStreamSSIF.cpp
+             DemuxMVC.cpp
+             DVDDemuxUtils.cpp
+@@ -34,6 +35,7 @@ set(HEADERS DemuxMultiSource.h
+             DVDDemuxClient.h
+             DVDDemuxFFmpeg.h
+             DemuxDualLayer.h
++            DemuxPacketStore.h
+             DemuxStreamSSIF.h
+             DemuxMVC.h
+             DVDDemuxUtils.h
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
+index 0824687..ee86113 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "DVDDemuxUtils.h"
+ 
++#include "DemuxPacketStore.h"
+ #include "cores/VideoPlayer/Interface/DemuxCrypto.h"
+ #include "utils/MemUtils.h"
+ #include "utils/log.h"
+@@ -20,16 +21,25 @@ extern "C"
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
+ #include <locale>
++#include <new>
+ #include <sstream>
+ 
+ void CDVDDemuxUtils::FreeDemuxPacket(DemuxPacket* pPacket)
+ {
+   if (pPacket)
+   {
+-    if (pPacket->pData)
+-      KODI::MEMORY::AlignedFree(pPacket->pData);
+-    if (pPacket->iSideDataElems)
++    FreePacketData(pPacket->pData);
++    auto* sideData = static_cast<AVPacketSideData*>(pPacket->pSideData);
++    // side data is in the store as a whole or not at all (StoreSideData)
++    if (pPacket->iSideDataElems && CDemuxPacketStore::Free(sideData[0].data))
++    {
++      for (int i = 1; i < pPacket->iSideDataElems; ++i)
++        CDemuxPacketStore::Free(sideData[i].data);
++      CDemuxPacketStore::Free(reinterpret_cast<uint8_t*>(sideData));
++    }
++    else if (pPacket->iSideDataElems)
+     {
+       AVPacket* avPkt = av_packet_alloc();
+       if (!avPkt)
+@@ -52,13 +62,17 @@ void CDVDDemuxUtils::FreeDemuxPacket(DemuxPacket* pPacket)
+     }
+     if (pPacket->cryptoInfo)
+       delete pPacket->cryptoInfo;
+-    delete pPacket;
++    pPacket->~DemuxPacket();
++    if (!CDemuxPacketStore::Free(reinterpret_cast<uint8_t*>(pPacket)))
++      ::operator delete(pPacket);
+   }
+ }
+ 
+ DemuxPacket* CDVDDemuxUtils::AllocateDemuxPacket(int iDataSize)
+ {
+-  DemuxPacket* pPacket = new DemuxPacket();
++  // the packet itself lives with its data: a queue of small packets (audio) is as many of them
++  uint8_t* store = CDemuxPacketStore::Allocate(sizeof(DemuxPacket));
++  DemuxPacket* pPacket = store ? new (store) DemuxPacket() : new DemuxPacket();
+ 
+   if (iDataSize > 0)
+   {
+@@ -71,7 +85,7 @@ DemuxPacket* CDVDDemuxUtils::AllocateDemuxPacket(int iDataSize)
+      * Note, if the first 23 bits of the additional bytes are not 0 then damaged
+      * MPEG bitstreams could cause overread and segfault
+      */
+-    pPacket->pData = static_cast<uint8_t*>(KODI::MEMORY::AlignedMalloc(iDataSize + AV_INPUT_BUFFER_PADDING_SIZE, 16));
++    pPacket->pData = AllocatePacketData(iDataSize + AV_INPUT_BUFFER_PADDING_SIZE);
+     if (!pPacket->pData)
+     {
+       FreeDemuxPacket(pPacket);
+@@ -85,6 +99,19 @@ DemuxPacket* CDVDDemuxUtils::AllocateDemuxPacket(int iDataSize)
+   return pPacket;
+ }
+ 
++uint8_t* CDVDDemuxUtils::AllocatePacketData(size_t size)
++{
++  if (uint8_t* data = CDemuxPacketStore::Allocate(size))
++    return data;
++  return static_cast<uint8_t*>(KODI::MEMORY::AlignedMalloc(size, 16));
++}
++
++void CDVDDemuxUtils::FreePacketData(uint8_t* data)
++{
++  if (data && !CDemuxPacketStore::Free(data))
++    KODI::MEMORY::AlignedFree(data);
++}
++
+ DemuxPacket* CDVDDemuxUtils::AllocateDemuxPacket(unsigned int iDataSize, unsigned int encryptedSubsampleCount)
+ {
+   DemuxPacket *ret(AllocateDemuxPacket(iDataSize));
+@@ -95,6 +122,39 @@ DemuxPacket* CDVDDemuxUtils::AllocateDemuxPacket(unsigned int iDataSize, unsigne
+ 
+ void CDVDDemuxUtils::StoreSideData(DemuxPacket *pkt, AVPacket *src)
+ {
++  if (src->side_data_elems <= 0)
++    return;
++
++  // with the packet's data in the store: a copy of each element, padded as ffmpeg pads
++  const int count = src->side_data_elems;
++  if (auto* sideData = reinterpret_cast<AVPacketSideData*>(
++          CDemuxPacketStore::Allocate(count * sizeof(AVPacketSideData))))
++  {
++    int i = 0;
++    for (; i < count; ++i)
++    {
++      const AVPacketSideData& from = src->side_data[i];
++      uint8_t* data = CDemuxPacketStore::Allocate(from.size + AV_INPUT_BUFFER_PADDING_SIZE);
++      if (!data)
++        break;
++      if (from.size)
++        memcpy(data, from.data, from.size);
++      memset(data + from.size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++      sideData[i].data = data;
++      sideData[i].size = from.size;
++      sideData[i].type = from.type;
++    }
++    if (i == count)
++    {
++      pkt->pSideData = sideData;
++      pkt->iSideDataElems = count;
++      return;
++    }
++    while (i-- > 0)
++      CDemuxPacketStore::Free(sideData[i].data);
++    CDemuxPacketStore::Free(reinterpret_cast<uint8_t*>(sideData));
++  }
++
+   AVPacket* avPkt = av_packet_alloc();
+   if (!avPkt)
+   {
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h
+index df30331..7d91839 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.h
+@@ -11,6 +11,8 @@
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+ 
+ #include <chrono>
++#include <cstddef>
++#include <cstdint>
+ #include <span>
+ #include <string>
+ #include <vector>
+@@ -38,6 +40,10 @@ public:
+   static DemuxPacket* AllocateDemuxPacket(int iDataSize = 0);
+   static DemuxPacket* AllocateDemuxPacket(unsigned int iDataSize,
+                                           unsigned int encryptedSubsampleCount);
++  //! Data for a packet: from CDemuxPacketStore, or malloc when it has no room; 16-byte
++  //! aligned. Free it with FreePacketData() (FreeDemuxPacket() does).
++  static uint8_t* AllocatePacketData(size_t size);
++  static void FreePacketData(uint8_t* data);
+   static void StoreSideData(DemuxPacket* pkt, AVPacket* src);
+   static std::vector<ChapterFFmpeg> LoadChapters(std::span<AVChapter*> chapters);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.cpp
+new file mode 100644
+index 0000000..15d5c65
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.cpp
+@@ -0,0 +1,313 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DemuxPacketStore.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <system_error>
++#include <thread>
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace
++{
++// address space reserved once for packets; only the pages written to are memory, and those go
++// back to the system once no packet has been out for a while. A packet that does not fit goes to
++// malloc.
++constexpr size_t REGION_SIZE = size_t{512} * 1024 * 1024;
++// what AlignedMalloc gave packet data; block sizes and addresses are multiples of it
++constexpr size_t ALIGN = 16;
++// in front of each block: the size of the block before it, and its own size and flags
++constexpr size_t HEADER = 16;
++// a free block also holds its two list links
++constexpr size_t MIN_BLOCK = 32;
++
++// size flags: this block is free, the block before it is free
++constexpr size_t FREE = 1;
++constexpr size_t PREV_FREE = 2;
++constexpr size_t FLAGS = FREE | PREV_FREE;
++
++// free blocks are listed by size class: a power of two (first level), cut into 16 (second
++// level); below 256 bytes the classes are 16 bytes apart. Finding a block that fits and putting
++// one back take the same few steps however many blocks are free.
++constexpr unsigned SL_LOG2 = 4;
++constexpr unsigned SL_COUNT = 1u << SL_LOG2;
++constexpr size_t SMALL = SL_COUNT * ALIGN;
++constexpr unsigned FL_SHIFT = 7; // log2(SMALL) - 1: 256 bytes is first level 1
++constexpr unsigned FL_COUNT = 30 - FL_SHIFT; // up to REGION_SIZE (2^29) inclusive
++
++// how long the pages stay once no packet is out: a film opened right after another (or over it)
++// finds them in place, and handing them back is off the threads that stop and start playback
++constexpr auto IDLE_RELEASE = std::chrono::seconds(10);
++
++struct Block
++{
++  size_t prevSize; // size of the block before this one; valid while that one is free
++  size_t size; // header included, with FLAGS in the low bits
++  Block* nextFree; // free blocks only
++  Block* prevFree;
++
++  size_t Size() const { return size & ~FLAGS; }
++  bool IsFree() const { return size & FREE; }
++  bool IsPrevFree() const { return size & PREV_FREE; }
++};
++
++struct State
++{
++  std::mutex lock;
++  std::atomic<uint8_t*> base{nullptr}; // reserved on first use, never moved or given up
++  uint32_t flBitmap = 0;
++  uint32_t slBitmap[FL_COUNT] = {};
++  Block* heads[FL_COUNT][SL_COUNT] = {};
++  uint8_t* touched = nullptr; // end of the highest page written to since the pages last went back
++  size_t blocks = 0; // handed out and not freed
++  uint64_t idleSince = 0; // generation of the moment the last block came back
++  bool releasing = false; // the pages are going back: serve nothing meanwhile
++  std::condition_variable wake;
++};
++
++// never destroyed: a packet may be freed while static objects are being torn down
++State& GetState()
++{
++  static State* state = new State();
++  return *state;
++}
++
++void Mapping(size_t size, unsigned& fl, unsigned& sl)
++{
++  if (size < SMALL)
++  {
++    fl = 0;
++    sl = static_cast<unsigned>(size / ALIGN);
++    return;
++  }
++  const unsigned bit = 63 - static_cast<unsigned>(__builtin_clzll(size));
++  sl = static_cast<unsigned>(size >> (bit - SL_LOG2)) ^ SL_COUNT;
++  fl = bit - FL_SHIFT;
++}
++
++uint8_t* End(Block* block)
++{
++  return reinterpret_cast<uint8_t*>(block) + block->Size();
++}
++
++// the block after this one in the region, or nullptr at its end
++Block* Next(State& state, Block* block)
++{
++  uint8_t* end = End(block);
++  return end < state.base.load(std::memory_order_relaxed) + REGION_SIZE
++             ? reinterpret_cast<Block*>(end)
++             : nullptr;
++}
++
++void Insert(State& state, Block* block)
++{
++  unsigned fl, sl;
++  Mapping(block->Size(), fl, sl);
++  Block* head = state.heads[fl][sl];
++  block->nextFree = head;
++  block->prevFree = nullptr;
++  if (head)
++    head->prevFree = block;
++  state.heads[fl][sl] = block;
++  state.flBitmap |= 1u << fl;
++  state.slBitmap[fl] |= 1u << sl;
++}
++
++void Remove(State& state, Block* block)
++{
++  unsigned fl, sl;
++  Mapping(block->Size(), fl, sl);
++  if (block->prevFree)
++    block->prevFree->nextFree = block->nextFree;
++  else
++    state.heads[fl][sl] = block->nextFree;
++  if (block->nextFree)
++    block->nextFree->prevFree = block->prevFree;
++  if (!state.heads[fl][sl])
++  {
++    state.slBitmap[fl] &= ~(1u << sl);
++    if (!state.slBitmap[fl])
++      state.flBitmap &= ~(1u << fl);
++  }
++}
++
++// a free block now: the one after it learns its size and that it is free
++void MarkFree(State& state, Block* block, size_t prevFlag)
++{
++  block->size = block->Size() | FREE | prevFlag;
++  if (Block* next = Next(state, block))
++  {
++    next->prevSize = block->Size();
++    next->size |= PREV_FREE;
++  }
++  Insert(state, block);
++}
++
++// the whole region one free block again
++void Reset(State& state)
++{
++  state.flBitmap = 0;
++  for (auto& bits : state.slBitmap)
++    bits = 0;
++  for (auto& row : state.heads)
++    for (auto& head : row)
++      head = nullptr;
++  auto* block = reinterpret_cast<Block*>(state.base.load(std::memory_order_relaxed));
++  block->prevSize = 0;
++  block->size = REGION_SIZE;
++  MarkFree(state, block, 0);
++}
++
++// a free block of at least `need` bytes from the smallest class all of whose blocks fit
++Block* Find(State& state, size_t need)
++{
++  if (need >= SMALL)
++  {
++    const unsigned bit = 63 - static_cast<unsigned>(__builtin_clzll(need));
++    need += (size_t{1} << (bit - SL_LOG2)) - 1;
++  }
++  unsigned fl, sl;
++  Mapping(need, fl, sl);
++  if (fl >= FL_COUNT)
++    return nullptr;
++  uint32_t slMap = state.slBitmap[fl] & (~0u << sl);
++  if (!slMap)
++  {
++    const uint32_t flMap = fl + 1 < 32 ? state.flBitmap & (~0u << (fl + 1)) : 0;
++    if (!flMap)
++      return nullptr;
++    fl = static_cast<unsigned>(__builtin_ctz(flMap));
++    slMap = state.slBitmap[fl];
++  }
++  return state.heads[fl][__builtin_ctz(slMap)];
++}
++
++// the pages go back once no block has been out for IDLE_RELEASE, unless one is taken first
++void Releaser(State& state)
++{
++  std::unique_lock lock(state.lock);
++  for (;;)
++  {
++    state.wake.wait(lock, [&state] { return state.blocks == 0 && state.touched; });
++    const uint64_t since = state.idleSince;
++    if (state.wake.wait_for(lock, IDLE_RELEASE, [&state, since]
++                            { return state.idleSince != since || state.blocks > 0; }))
++      continue;
++
++    uint8_t* base = state.base.load(std::memory_order_relaxed);
++    const size_t length = state.touched - base;
++    state.touched = nullptr;
++    state.releasing = true;
++    lock.unlock();
++    // nothing is out and nothing is handed out meanwhile: no one touches these pages
++    madvise(base, length, MADV_DONTNEED);
++    lock.lock();
++    Reset(state);
++    state.releasing = false;
++  }
++}
++} // namespace
++
++uint8_t* CDemuxPacketStore::Allocate(size_t size)
++{
++  if (size == 0 || size > REGION_SIZE / 2)
++    return nullptr;
++
++  const size_t need = std::max((size + HEADER + ALIGN - 1) & ~(ALIGN - 1), MIN_BLOCK);
++  State& state = GetState();
++  std::unique_lock lock(state.lock);
++  if (state.releasing)
++    return nullptr;
++
++  if (!state.base.load(std::memory_order_relaxed))
++  {
++    void* base = mmap(nullptr, REGION_SIZE, PROT_READ | PROT_WRITE,
++                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    if (base == MAP_FAILED)
++      return nullptr;
++    try
++    {
++      std::thread(Releaser, std::ref(state)).detach();
++    }
++    catch (const std::system_error&)
++    {
++      munmap(base, REGION_SIZE);
++      return nullptr;
++    }
++    state.base.store(static_cast<uint8_t*>(base), std::memory_order_release);
++    Reset(state);
++  }
++
++  Block* block = Find(state, need);
++  if (!block)
++    return nullptr;
++  Remove(state, block);
++
++  const size_t size0 = block->Size();
++  const size_t prevFlag = block->size & PREV_FREE;
++  if (size0 - need >= MIN_BLOCK)
++  {
++    block->size = need | prevFlag;
++    auto* rest = reinterpret_cast<Block*>(End(block));
++    rest->size = size0 - need;
++    MarkFree(state, rest, 0);
++  }
++  else
++  {
++    block->size = size0 | prevFlag;
++    if (Block* next = Next(state, block))
++      next->size &= ~PREV_FREE;
++  }
++
++  // the free block after this one had its header written too
++  uint8_t* touched = End(block) + MIN_BLOCK;
++  if (touched > state.touched)
++    state.touched = std::min(touched, state.base.load(std::memory_order_relaxed) + REGION_SIZE);
++  ++state.blocks;
++  return reinterpret_cast<uint8_t*>(block) + HEADER;
++}
++
++bool CDemuxPacketStore::Free(uint8_t* data)
++{
++  State& state = GetState();
++  // the region never moves once reserved: a pointer outside it is not ours, no lock needed
++  uint8_t* base = state.base.load(std::memory_order_acquire);
++  if (!data || !base || data < base || data >= base + REGION_SIZE)
++    return false;
++
++  std::unique_lock lock(state.lock);
++  auto* block = reinterpret_cast<Block*>(data - HEADER);
++  if (Block* next = Next(state, block); next && next->IsFree())
++  {
++    Remove(state, next);
++    block->size += next->Size();
++  }
++  size_t prevFlag = 0;
++  if (block->IsPrevFree())
++  {
++    auto* prev = reinterpret_cast<Block*>(reinterpret_cast<uint8_t*>(block) - block->prevSize);
++    Remove(state, prev);
++    prev->size += block->Size();
++    prevFlag = prev->size & PREV_FREE;
++    block = prev;
++  }
++  MarkFree(state, block, prevFlag);
++
++  if (--state.blocks == 0)
++  {
++    ++state.idleSince;
++    state.wake.notify_one();
++  }
++  return true;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h
+new file mode 100644
+index 0000000..cfb7edc
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxPacketStore.h
+@@ -0,0 +1,33 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++/*!
++ * \brief Where demux packets live: each packet, its data and its side data.
++ *
++ * A player queues seconds of packets between its demuxer and its decoders, tens of megabytes
++ * that come and go with each film. From malloc they land in whichever arena the player's
++ * threads were given, between small allocations of longer-lived threads sharing it, and stay
++ * held there as free memory after the film: the next film's threads get another arena and do
++ * it again. Here they come from a region of their own whose pages go back to the system ten
++ * seconds after the last packet is freed. Taking and freeing a block costs the same few steps
++ * however many packets are queued, so a full queue is as quick to fill and to flush as with
++ * malloc.
++ */
++class CDemuxPacketStore
++{
++public:
++  //! \p size bytes, 16-byte aligned, or nullptr: no room. The caller then uses malloc.
++  static uint8_t* Allocate(size_t size);
++  //! Frees \p data if it came from Allocate(); false, untouched, otherwise.
++  static bool Free(uint8_t* data);
++};

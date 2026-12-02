@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 12 Nov 2026 01:10:00 -0500
+Subject: [PATCH] RendererAML: a screenshot includes the video layer
+
+Kodi hands a screenshot of a player that draws the video outside the
+framebuffer to the renderer. The Amlogic renderer answered neither
+request, so a screenshot during playback had a black picture.
+
+Read the frame from /dev/amvideocap0, scaled to the capture size, and
+put the GUI over it where the video's place is certain. The capture is
+the video layer as the driver converts it: colours of HDR and Dolby
+Vision pictures are not right, which does not matter for a test aid.
+Replaces CScreenshotAML's old blending function, which nothing called.
+
+The GUI blend repeats the macOS renderer's private one; sharing it would
+change that renderer.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/utils/ScreenshotAML.h b/xbmc/utils/ScreenshotAML.h
+--- a/xbmc/utils/ScreenshotAML.h
++++ b/xbmc/utils/ScreenshotAML.h
+@@ -8,10 +8,12 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++
+ class CScreenshotAML
+ {
+   public:
+-    // Captures the current visible video framebuffer and blends it into
+-    // the passed overlay. The buffer format is BGRA (4 byte)
+-    static void CaptureVideoFrame(unsigned char *buffer, int iWidth, int iHeight, bool bBlendToBuffer = true);
++    // The video layer scaled to width x height, as BGRA with alpha 255
++    static bool CaptureVideoFrame(unsigned int width, unsigned int height, uint8_t* bgra,
++                                  int tries = 10);
+ };
+diff --git a/xbmc/utils/ScreenshotAML.cpp b/xbmc/utils/ScreenshotAML.cpp
+--- a/xbmc/utils/ScreenshotAML.cpp
++++ b/xbmc/utils/ScreenshotAML.cpp
+@@ -16,6 +16,8 @@
+ 
+ #include <sys/ioctl.h>
+ 
++#include <memory>
++
+ // taken from linux/amlogic/amports/amvideocap.h - needs to be synced - no changes expected though
+ #define AMVIDEOCAP_IOC_MAGIC    'V'
+ #define CAP_FLAG_AT_CURRENT      0
+@@ -32,76 +34,62 @@
+ 
+ #define CAPTURE_DEVICEPATH "/dev/amvideocap0"
+ #define AMVIDEOCAP_WAIT_MAX_MS 40
++// the driver's largest frame
++#define AMVIDEOCAP_MAX_WIDTH 3840
++#define AMVIDEOCAP_MAX_HEIGHT 2160
++// how long the driver's conversion takes to finish after its read returns
++#define AMVIDEOCAP_SETTLE_US 30000
+ 
+-//the buffer format is BGRA (4 byte)
+-void CScreenshotAML::CaptureVideoFrame(unsigned char *buffer, int iWidth, int iHeight, bool bBlendToBuffer)
++bool CScreenshotAML::CaptureVideoFrame(unsigned int width, unsigned int height, uint8_t* bgra,
++                                       int tries)
+ {
+-  int captureFd = open(CAPTURE_DEVICEPATH, O_RDWR, 0);
+-  if (captureFd >= 0)
++  if (!width || !height || width > AMVIDEOCAP_MAX_WIDTH || height > AMVIDEOCAP_MAX_HEIGHT)
++    return false;
++
++  const int captureFd = open(CAPTURE_DEVICEPATH, O_RDWR, 0);
++  if (captureFd < 0)
++    return false;
++
++  // the frame is BGR despite the documentation, each line padded to 32 pixels
++  const size_t stride = ((width + 31) & ~31U) * 3;
++  const size_t frameSize = stride * height;
++  const auto frame = std::unique_ptr<uint8_t[]>(new uint8_t[frameSize]);
++  const auto want = static_cast<ssize_t>(frameSize);
++  ssize_t size = -1;
++  for (int retry = 0; retry < tries && size != want; ++retry)
+   {
+-    int stride = ((iWidth + 31) & ~31) * 3;
+-    int buffSize = stride * iHeight;
+-    int readSize = -1;
+-    // videobuffer should be rgb according to docu - but it is bgr ...
+-    unsigned char *videoBuffer = new unsigned char[buffSize];
++    ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_WIDTH, static_cast<int>(width));
++    ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_HEIGHT, static_cast<int>(height));
++    ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_WAIT_MAX_MS, AMVIDEOCAP_WAIT_MAX_MS);
++    ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_AT_FLAGS, CAP_FLAG_AT_CURRENT);
++    size = pread(captureFd, frame.get(), frameSize, 0);
++    if (size < 0 && errno == ENODATA)
++      break;
++    if (size == want)
++    {
++      // the conversion is still running when the read returns: the capture read again is whole
++      usleep(AMVIDEOCAP_SETTLE_US);
++      if (pread(captureFd, frame.get() + 1, frameSize - 1, 1) != want - 1)
++        size = -1;
++    }
++    if (size != want)
++      usleep(10000);
++  }
++  ioctl(captureFd, AMVIDEOCAP_IOW_SET_CANCEL_CAPTURE, 0);
++  close(captureFd);
++  if (size != want)
++    return false;
+ 
+-    int retry = 100;
+-    while (retry > 0 && readSize < 0)
++  for (unsigned int y = 0; y < height; ++y)
++  {
++    const uint8_t* in = frame.get() + y * stride;
++    for (unsigned int x = 0; x < width; ++x, bgra += 4, in += 3)
+     {
+-      if (videoBuffer != NULL)
+-      {
+-        // configure destination
+-        ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_WIDTH, iWidth);
+-        ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_HEIGHT, iHeight);
+-        ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_WAIT_MAX_MS, AMVIDEOCAP_WAIT_MAX_MS);
+-        ioctl(captureFd, AMVIDEOCAP_IOW_SET_WANTFRAME_AT_FLAGS, CAP_FLAG_AT_END);
+-
+-        readSize = pread(captureFd, videoBuffer, buffSize, 0);
+-
+-        if (errno == ENODATA)
+-          break;
+-      }
+-
+-      if (readSize == buffSize)
+-      {
+-        if (!bBlendToBuffer)
+-        {
+-          memset(buffer, 0xff, buffSize);
+-        }
+-
+-        for (int y = 0; y < iHeight; ++y)
+-        {
+-          unsigned char *videoPtr = videoBuffer + y * stride;
+-
+-          for (int x = 0; x < iWidth; ++x, buffer += 4, videoPtr += 3)
+-          {
+-            float alpha = buffer[3] / (float)255;
+-
+-            if (bBlendToBuffer)
+-            {
+-              //B
+-              buffer[0] = alpha * (float)buffer[0] + (1 - alpha) * (float)videoPtr[0];
+-              //G
+-              buffer[1] = alpha * (float)buffer[1] + (1 - alpha) * (float)videoPtr[1];
+-              //R
+-              buffer[2] = alpha * (float)buffer[2] + (1 - alpha) * (float)videoPtr[2];
+-              //A
+-              buffer[3] = 0xff;// we are solid now
+-            }
+-            else
+-            {
+-              memcpy(buffer, videoPtr, 3);
+-            }
+-          }
+-        }
+-      }
+-      else
+-      {
+-        usleep(10000);
+-        retry--;
+-      }
++      bgra[0] = in[0];
++      bgra[1] = in[1];
++      bgra[2] = in[2];
++      bgra[3] = 0xff;
+     }
+-    close(captureFd);
+-    delete [] videoBuffer;
+   }
++  return true;
+ }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h
+@@ -53,6 +53,9 @@
+   virtual bool PresentFrame(int index) override;
+   virtual void WakeVsyncPresent() override;
+   bool TakeClockSync(double refreshesPerFrame) override;
++  bool CaptureVideoFrame(const KODI::RENDERING::CAPTURE::CaptureSpec& spec,
++                         KODI::RENDERING::CAPTURE::CaptureResult& result) override;
++  bool CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result) override;
+ 
+   // Feature support
+   virtual bool Supports(ESCALINGMETHOD method) const override { return false; };
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp
+@@ -14,6 +14,8 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
++#include "rendering/capture/CaptureConvert.h"
++#include "rendering/capture/CaptureTypes.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/MediaSettings.h"
+ #include "utils/AMLUtils.h"
+@@ -23,6 +25,10 @@
+ #include "windowing/WinSystem.h"
+ #include "windowing/amlogic/WinSystemAmlogic.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <memory>
++
+ CRendererAML::CRendererAML()
+  : m_prevVPts(DVD_NOPTS_VALUE)
+  , m_bConfigured(false)
+@@ -188,6 +194,99 @@
+   }
+ }
+ 
++bool CRendererAML::CaptureVideoFrame(const KODI::RENDERING::CAPTURE::CaptureSpec& spec,
++                                     KODI::RENDERING::CAPTURE::CaptureResult& result)
++{
++  using namespace KODI::RENDERING::CAPTURE;
++
++  if (!m_bConfigured || spec.cadence != CaptureCadence::ONESHOT)
++    return false;
++
++  const unsigned int width =
++      spec.width ? spec.width : static_cast<unsigned int>(std::lround(m_destRect.Width()));
++  const unsigned int height =
++      spec.height ? spec.height : static_cast<unsigned int>(std::lround(m_destRect.Height()));
++  if (!width || !height)
++    return false;
++
++  auto pixels = std::make_unique<uint8_t[]>(static_cast<size_t>(width) * height * 4);
++  if (!CScreenshotAML::CaptureVideoFrame(width, height, pixels.get()))
++    return false;
++
++  result.pixels = std::make_shared<CHeapCapturePixels>(std::move(pixels));
++  result.width = width;
++  result.height = height;
++  result.stride = static_cast<int>(width * 4);
++  result.format = AV_PIX_FMT_BGRA;
++  result.color = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_RANGE_JPEG};
++  result.content = CaptureContent::VIDEO;
++  return true;
++}
++
++bool CRendererAML::CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result)
++{
++  using namespace KODI::RENDERING::CAPTURE;
++
++  if (!m_bConfigured)
++    return true;
++  if (!result.pixels || !result.width || !result.height)
++    return false;
++
++  // the GUI capture stands as it is where the video's place is not certain: a GUI
++  // drawn stacked for 3D, a video zoomed or cropped off the screen
++  const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const float sx = static_cast<float>(result.width) / gfx.GetWidth();
++  const float sy = static_cast<float>(result.height) / gfx.GetHeight();
++  if (std::abs(sx - sy) > 0.01F || m_destRect.x1 < 0 || m_destRect.y1 < 0 ||
++      m_destRect.x2 > gfx.GetWidth() || m_destRect.y2 > gfx.GetHeight())
++    return true;
++
++  const auto x0 = static_cast<unsigned int>(std::lround(m_destRect.x1 * sx));
++  const auto y0 = static_cast<unsigned int>(std::lround(m_destRect.y1 * sy));
++  const auto width = static_cast<unsigned int>(std::lround(m_destRect.x2 * sx)) - x0;
++  const auto height = static_cast<unsigned int>(std::lround(m_destRect.y2 * sy)) - y0;
++  if (!width || !height)
++    return true;
++
++  // this holds the player's state lock: a short wait, and the GUI alone when it fails
++  const auto video =
++      std::unique_ptr<uint8_t[]>(new uint8_t[static_cast<size_t>(width) * height * 4]);
++  if (!CScreenshotAML::CaptureVideoFrame(width, height, video.get(), 2))
++    return true;
++
++  auto pixels = std::make_unique<uint8_t[]>(static_cast<size_t>(result.width) * result.height * 4);
++  if (!CaptureCopyBGRA8(result, result.width, result.height, pixels.get()))
++    return false;
++
++  for (unsigned int y = y0; y < y0 + height; ++y)
++  {
++    for (unsigned int x = x0; x < x0 + width; ++x)
++    {
++      uint8_t* gui = pixels.get() + (static_cast<size_t>(y) * result.width + x) * 4;
++      const uint8_t* src = video.get() + (static_cast<size_t>(y - y0) * width + x - x0) * 4;
++      for (int channel = 0; channel < 3; ++channel)
++      {
++        // the GUI is premultiplied by its coverage
++        gui[channel] = static_cast<uint8_t>(
++            std::min(255U, gui[channel] + (src[channel] * (255U - gui[3]) + 127U) / 255U));
++      }
++    }
++  }
++  for (size_t i = 3; i < static_cast<size_t>(result.width) * result.height * 4; i += 4)
++    pixels[i] = 0xff;
++
++  result.pixels = std::make_shared<CHeapCapturePixels>(std::move(pixels));
++  result.stride = static_cast<int>(result.width * 4);
++  result.format = AV_PIX_FMT_BGRA;
++  result.color = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_RANGE_JPEG};
++  result.content = CaptureContent::COMPOSITE;
++  result.hasDisplayMetadata = false;
++  result.displayMetadata = {};
++  result.hasLightMetadata = false;
++  result.lightMetadata = {};
++  return true;
++}
++
+ bool CRendererAML::Supports(ERENDERFEATURE feature) const
+ {
+   if (feature == RENDERFEATURE_ZOOM ||

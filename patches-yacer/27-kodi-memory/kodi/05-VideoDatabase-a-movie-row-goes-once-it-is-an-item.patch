@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 20:19:56 -0500
+Subject: [PATCH] VideoDatabase: a movie row goes once it is an item
+
+GetMoviesByWhere turns each row of the query into a CVideoInfoTag and then
+a CFileItem. The rows stay in the dataset until it is closed after the last
+item, so the whole list is held twice at its peak: 67 MB of rows next to the
+items for 9068 movies.
+
+Add Dataset::release_record, which frees one row once the caller is done
+with it. The movie loop calls it right after reading the row into the tag;
+nothing reads that row again. The items built next reuse the memory the rows
+had, rather than being placed above them.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/xbmc/dbwrappers/dataset.h b/xbmc/dbwrappers/dataset.h
+index 48cb242..24b756e 100644
+--- a/xbmc/dbwrappers/dataset.h
++++ b/xbmc/dbwrappers/dataset.h
+@@ -404,6 +404,20 @@ public:
+   const result_set& get_result_set() const { return result; }
+   const sql_record* get_sql_record();
+ 
++  /*! \brief Free one row of the result once the caller is done with it.
++
++   For a caller that reads every row once, in its own order, through get_result_set(): a row it
++   has turned into something of its own is not kept beside it until close(). The row reads as
++   missing (nullptr) afterwards. */
++  void release_record(unsigned int row)
++  {
++    if (row < result.records.size())
++    {
++      delete result.records[row];
++      result.records[row] = nullptr;
++    }
++  }
++
+ private:
+   Dataset(const Dataset&) = delete;
+   Dataset& operator=(const Dataset&) = delete;
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index 8bfb90e..d8f6b42 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -8624,6 +8624,8 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
+       const dbiplus::sql_record* const record = data.at(targetRow);
+ 
+       CVideoInfoTag movie = GetDetailsForMovie(record, getDetails);
++      // the row is in the tag now; the items being built reuse its memory
++      m_pDS->release_record(targetRow);
+       if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+           g_passwordManager.bMasterUser ||
+           g_passwordManager.IsDatabasePathUnlocked(

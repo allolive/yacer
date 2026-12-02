@@ -1,0 +1,775 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:00:00 -0500
+Subject: [PATCH] hdmitx: frame-sequential 3D emulation, the switch, what can be
+ emulated and the virtual stereo flag
+
+The HDMI side of frame-packing emulation on a 2D display with game VRR
+(see the video sink's fs3d). New in amhdmitx0:
+- fs3d: off (the default: everything as before) or auto, emulate frame
+  packing where the sink has no HDMI 3D. Going off while emulating leaves at
+  once, with a mode set of DRM's own.
+- fs3d_cap: what emulation could give this sink, on or off, one line per
+  frame-packed mode, "<mode> <N> <base> <base Hz>"; empty when nothing.
+  support_3d stays the sink's own.
+- fs3d_state: "off", "on <f> <N x f> <base> <base Hz> <N> <scan us>" or
+  "refused <reason>" (no-base, lens-window, layout, dolby-vision, no-emulation).
+
+What can be emulated is today's rule: a sink with no HDMI 3D and game VRR,
+the 1080p frame-packed modes at 24, 25, 30, 50 and 60 Hz (and their
+1000/1001 rates) it lists, N the largest even multiple within 120 Hz (4
+for 24 to 30 fps, 2 for 50 and 60), on the sink's fast 1080p above 120 Hz
+where its VRR range reaches it, else 1080p120 (its 119.88 Hz twin for a
+1000/1001 film). A base whose scan-out leaves the glasses no time is
+refused. When Dolby Vision itself goes out (the caller says so), the base
+is the first that runs the film and carries it: today's, then 1080p120 (a
+CTA timing, which the standard tunnel needs), then 1080p60 with the film at
+N = 2 (Dolby Vision up to 60 Hz on any VSVDB); "refused dolby-vision" only
+when a base runs the film and none carries it. The arithmetic is the shared
+fs3d_logic.h.
+
+With fs3d at auto and something to emulate:
+- disp_cap_3d also lists those modes with FramePacking, so stock Kodi
+  offers its hardware-based mode for them;
+- "3dfp" sets no hardware 3D flag and sends no 3D VSIF: it is held as a
+  virtual stereo flag (virt_3d) for the mode set to serve, and stereo_mode
+  reads it, so a restarted Kodi still learns it is in frame packing. The
+  hardware flag_3dfp stays 0, so none of its doubling sites run. A sink that
+  takes frame packing itself is not emulated, and gets the stock path;
+- "3doff" drops the flag and, while emulating, asks DRM to leave with a
+  mode set of its own, also when no mode set from Kodi follows;
+- fs3d_hold (0/1, the client's): between two 3D films the client keeps
+  the emulated link, by its own rule. While it is 1 a "3doff" does not
+  leave; at 0 the emulation left in place for it leaves, unless 3D is
+  asked again. fs3d_state says "hold" while DRM holds a plain mode so.
+  Turning fs3d off and a DRM master gone clear it.
+
+hdmitx21 emulates (fs3d_capable) and gives DRM game VRR at a rate, and
+says whether that VRR still runs (fs3d_vrr_armed: a replug's output
+disable stops it and leaves vrr_mode as it was); hdmitx20 reports
+"refused no-emulation". The emulation sets the rate itself, so the
+amhdmitx0/vrr_rate attribute (02), which no client writes any more, goes;
+fs3d_cap is what a client probes for.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/drivers/media/vout/hdmitx21/hdmi_tx.h b/drivers/media/vout/hdmitx21/hdmi_tx.h
+index b5c5284..51c6296 100644
+--- a/drivers/media/vout/hdmitx21/hdmi_tx.h
++++ b/drivers/media/vout/hdmitx21/hdmi_tx.h
+@@ -458,6 +458,8 @@ void hdmitx_vrr_set_maxlncnt(u32 max_lcnt);
+ u32 hdmitx_vrr_get_maxlncnt(void);
+ int hdmitx_set_fr_hint(int duration, void *data);
+ int hdmitx_set_fr_hint_frac(int duration, bool frac);
++int hdmitx_fs3d_vrr(int rate, bool frac);
++bool hdmitx_fs3d_vrr_armed(int rate, bool frac);
+ void hdmitx_unregister_vrr(struct hdmitx_dev *hdev);
+ void hdmitx_register_vrr(struct hdmitx_dev *hdev);
+ ssize_t _vrr_cap_show(struct device *dev, struct device_attribute *attr,
+diff --git a/drivers/media/vout/hdmitx21/hdmi_tx_main.c b/drivers/media/vout/hdmitx21/hdmi_tx_main.c
+index cc5de85..e4951df 100644
+--- a/drivers/media/vout/hdmitx21/hdmi_tx_main.c
++++ b/drivers/media/vout/hdmitx21/hdmi_tx_main.c
+@@ -2066,15 +2066,12 @@ static ssize_t config_store(struct device *dev,
+ 			hdmi21_set_3d(hdev, T3D_SBS_HALF,
+ 				    sub_sample_mode);
+ 		} else if (strncmp(buf + 2, "fp", 2) == 0) {
+-			hdev->tx_comm.flag_3dtb = 0;
+-			hdev->tx_comm.flag_3dss = 0;
+-			hdev->tx_comm.flag_3dfp = 1;
+-			hdmi21_set_3d(hdev, T3D_FRAME_PACKING, 0);
++			/* emulated frame packing has no flag and no VSIF */
++			if (hdmitx_common_request_3d(&hdev->tx_comm, true))
++				hdmi21_set_3d(hdev, T3D_FRAME_PACKING, 0);
+ 		} else if (strncmp(buf + 2, "off", 3) == 0) {
+-			hdev->tx_comm.flag_3dfp = 0;
+-			hdev->tx_comm.flag_3dtb = 0;
+-			hdev->tx_comm.flag_3dss = 0;
+-			hdmi21_set_3d(hdev, T3D_DISABLE, 0);
++			if (hdmitx_common_request_3d(&hdev->tx_comm, false))
++				hdmi21_set_3d(hdev, T3D_DISABLE, 0);
+ 		}
+ 	} else if (strncmp(buf, "sdr_hdr_dov", 11) == 0) {
+ 		/*
+@@ -3843,28 +3840,6 @@ static DEVICE_ATTR_RW(config);
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ static DEVICE_ATTR_RO(vrr_cap);
+ static DEVICE_ATTR_RW(vrr_mode);
+-
+-/*
+- * vrr_rate: the game-VRR rate x100 on the current mode (9600 = 96 Hz), 0 to
+- * leave VRR; "9600 1" is 1000/1001 of it (95.904 Hz), for a base mode with no
+- * 1000/1001 twin of its own. /sys/class/display/fr_hint cannot carry it: with DRM in charge
+- * its vout server is a stub, and the decoders also send it frame durations
+- * in other units.
+- */
+-static ssize_t vrr_rate_store(struct device *dev,
+-			      struct device_attribute *attr,
+-			      const char *buf, size_t count)
+-{
+-	int rate, frac = 0, ret;
+-
+-	/* "<rate>", or "<rate> 1" for 1000/1001 of it on a mode without a twin */
+-	if (sscanf(buf, "%d %d", &rate, &frac) < 1 || rate < 0)
+-		return -EINVAL;
+-	ret = hdmitx_set_fr_hint_frac(rate, frac == 1);
+-	return ret < 0 ? ret : count;
+-}
+-
+-static DEVICE_ATTR_WO(vrr_rate);
+ #endif
+ static DEVICE_ATTR_RW(aud_mute);
+ static DEVICE_ATTR_RO(lipsync_cap);
+@@ -4933,6 +4908,9 @@ static int amhdmitx_probe(struct platform_device *pdev)
+ 
+ 	/*init txcommon*/
+ 	hdmitx_common_init(tx_comm, &hdev->tx_hw.base);
++	/* frame-sequential 3D can be emulated here (fs3d, off by default) */
++	tx_comm->fs3d_vrr = hdmitx_fs3d_vrr;
++	tx_comm->fs3d_vrr_armed = hdmitx_fs3d_vrr_armed;
+ 
+ 	ret = amhdmitx_get_dt_info(pdev, hdev);
+ 	/* if (ret) */
+@@ -4974,7 +4952,6 @@ static int amhdmitx_probe(struct platform_device *pdev)
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ 	ret = device_create_file(dev, &dev_attr_vrr_cap);
+ 	ret = device_create_file(dev, &dev_attr_vrr_mode);
+-	ret = device_create_file(dev, &dev_attr_vrr_rate);
+ #endif
+ 	ret = device_create_file(dev, &dev_attr_lipsync_cap);
+ 	ret = device_create_file(dev, &dev_attr_hdmi_hdr_status);
+@@ -5201,7 +5178,6 @@ static int amhdmitx_remove(struct platform_device *pdev)
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ 	device_remove_file(dev, &dev_attr_vrr_cap);
+ 	device_remove_file(dev, &dev_attr_vrr_mode);
+-	device_remove_file(dev, &dev_attr_vrr_rate);
+ 	device_remove_file(dev, &dev_attr_vrr_cap);
+ #endif
+ 	device_remove_file(dev, &dev_attr_ll_mode);
+diff --git a/drivers/media/vout/hdmitx21/hdmi_tx_vrr.c b/drivers/media/vout/hdmitx21/hdmi_tx_vrr.c
+index 436cf80..20e0e88 100644
+--- a/drivers/media/vout/hdmitx21/hdmi_tx_vrr.c
++++ b/drivers/media/vout/hdmitx21/hdmi_tx_vrr.c
+@@ -26,6 +26,7 @@
+ #include "hdmi_tx.h"
+ #include "hw/enc_clk_config.h"
+ #include "../hdmitx_common/hdmitx_check_valid.h"
++#include <linux/amlogic/media/video_sink/fs3d_logic.h>
+ 
+ /* BRR 720p60hz */
+ static const struct mvrr_const_val const_hdmi720p60_6000 = {
+@@ -1759,9 +1760,9 @@ void hdmitx_vrr_shutdown(void)
+ 
+ static int hdmitx_set_fr_hint_locked(int rate, void *data, bool frac);
+ 
+-/* the vrr_rate attribute: the rate, or 1000/1001 of it on a mode with no
+- * 1000/1001 twin. A rate it cannot take is refused before VRR is touched,
+- * so a refused write leaves VRR as it was.
++/* the rate, or 1000/1001 of it on a mode with no 1000/1001 twin. A rate
++ * the mode cannot take is refused before VRR is touched, so a refused rate
++ * leaves VRR as it was.
+  */
+ int hdmitx_set_fr_hint_frac(int rate, bool frac)
+ {
+@@ -1780,7 +1781,46 @@ int hdmitx_set_fr_hint_frac(int rate, bool frac)
+ 	return ret < 0 ? ret : 0;
+ }
+ 
+-/* reached from DRM (encoder enable) and from the vrr_rate attribute */
++/*
++ * Frame-sequential 3D emulation: game VRR at rate x100 (1000/1001 of it if
++ * frac) on the base mode just set, or rate 0 to leave it. From DRM, after the
++ * mode set returned.
++ */
++int hdmitx_fs3d_vrr(int rate, bool frac)
++{
++	struct hdmitx_dev *hdev = get_hdmitx21_device();
++	int ret;
++
++	if (!rate) {
++		/* the rate goes first: VRR takes it only in game VRR */
++		ret = hdmitx_set_fr_hint_frac(0, false);
++		hdev->tx_comm.vrr_mode = T_VRR_NONE;
++		return ret;
++	}
++	hdev->tx_comm.vrr_mode = T_VRR_GAME;
++	return hdmitx_set_fr_hint_frac(rate, frac);
++}
++
++/*
++ * Whether game VRR still runs as hdmitx_fs3d_vrr(rate, frac) set it: a
++ * plugout's output disable stops VRR and leaves vrr_mode as it was.
++ */
++bool hdmitx_fs3d_vrr_armed(int rate, bool frac)
++{
++	struct hdmitx_dev *hdev = get_hdmitx21_device();
++	struct vrr_conf_para conf;
++	bool frac_now;
++
++	mutex_lock(&fr_hint_mutex);
++	hdmitx_get_vrr_params(&conf);
++	conf.vrr_enabled = smp_load_acquire(&vrr_para.conf_params.vrr_enabled);
++	frac_now = game_vrr_frac;
++	mutex_unlock(&fr_hint_mutex);
++	return fs3d_vrr_armed(conf.vrr_enabled, hdev->tx_comm.vrr_mode == T_VRR_GAME &&
++			      conf.type == T_VRR_GAME, conf.duration, frac_now, rate, frac);
++}
++
++/* reached from DRM (encoder enable) */
+ int hdmitx_set_fr_hint(int rate, void *data)
+ {
+ 	struct hdmitx_dev *hdev = get_hdmitx21_device();
+diff --git a/drivers/media/vout/hdmitx_common/hdmitx_sysfs_common.c b/drivers/media/vout/hdmitx_common/hdmitx_sysfs_common.c
+index eb55482..00a11ab 100644
+--- a/drivers/media/vout/hdmitx_common/hdmitx_sysfs_common.c
++++ b/drivers/media/vout/hdmitx_common/hdmitx_sysfs_common.c
+@@ -14,6 +14,7 @@
+ #include "hdmitx_log.h"
+ #include "hdmitx_compliance.h"
+ #include "hdmitx_check_valid.h"
++#include <linux/amlogic/media/video_sink/fs3d.h>
+ 
+ /*!!Only one instance supported.*/
+ static struct hdmitx_common *global_tx_common;
+@@ -953,6 +954,9 @@ static ssize_t disp_cap_show(struct device *dev,
+ 
+ static DEVICE_ATTR_RO(disp_cap);
+ 
++/* frame-sequential 3D emulation, below */
++static int fs3d_disp_cap_3d(char *buf, int pos);
++
+ /**/
+ static int local_support_3dfp(enum hdmi_vic vic)
+ {
+@@ -1038,6 +1042,7 @@ static ssize_t disp_cap_3d_show(struct device *dev,
+ 	}
+ 
+ 	vfree(edid_vics);
++	pos += fs3d_disp_cap_3d(buf, pos);
+ 	return pos;
+ }
+ 
+@@ -1073,7 +1078,8 @@ static ssize_t stereo_mode_show(struct device *dev,
+ 	else if (global_tx_common->flag_3dss)
+ 		pos += snprintf(buf, PAGE_SIZE, "%d\n",
+ 			RENDER_STEREO_MODE_SPLIT_VERTICAL);
+-	else if (global_tx_common->flag_3dfp)
++	else if (global_tx_common->flag_3dfp || global_tx_common->virt_3d)
++		/* frame packing, also when it is emulated */
+ 		pos += snprintf(buf, PAGE_SIZE, "%d\n",
+ 			RENDER_STEREO_MODE_HARDWAREBASED);
+ 	else
+@@ -1491,6 +1497,408 @@ static ssize_t support_3d_show(struct device *dev,
+ 
+ static DEVICE_ATTR_RO(support_3d);
+ 
++/*
++ * Frame-sequential 3D emulation (fs3d). With fs3d at "auto" (the default is
++ * "off", which changes nothing), a 2D sink with game VRR is offered frame
++ * packing for 1080p: a frame-packed mode Kodi commits is then put out as a 2D
++ * 1080p base at N times the film rate, the eyes alternating per vsync (see
++ * <linux/amlogic/media/video_sink/fs3d.h>). support_3d stays the sink's; what
++ * can be emulated is in fs3d_cap.
++ */
++static const enum hdmi_vic fs3d_fp_vics[] = {
++	HDMI_32_1920x1080p24_16x9,
++	HDMI_33_1920x1080p25_16x9,
++	HDMI_34_1920x1080p30_16x9,
++	HDMI_31_1920x1080p50_16x9,
++	HDMI_16_1920x1080p60_16x9,
++};
++
++static bool fs3d_is_fp_vic(enum hdmi_vic vic)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(fs3d_fp_vics); i++)
++		if (fs3d_fp_vics[i] == vic)
++			return true;
++	return false;
++}
++
++/* the sink lists vic and the board takes it */
++static bool fs3d_sink_lists(struct hdmitx_common *tx, enum hdmi_vic vic)
++{
++	return hdmitx_edid_validate_mode(&tx->rxcap, vic) &&
++	       hdmitx_common_validate_vic(tx, vic) == 0;
++}
++
++static void fs3d_read_sink(struct hdmitx_common *tx, struct fs3d_sink *s)
++{
++	const struct hdmi_timing *t =
++		hdmitx_mode_vic_to_hdmi_timing(HDMIV_27_1920x1080p_fast);
++
++	s->has_3d = tx->rxcap.threeD_present;
++	s->vrr_min = tx->rxcap.vrr_min;
++	s->vrr_max = tx->rxcap.vrr_max;
++	s->fast_hz = 0;
++	if (t && t->v_active == FS3D_EYE_H && t->h_active == FS3D_EYE_W &&
++	    t->pi_mode && fs3d_sink_lists(tx, HDMIV_27_1920x1080p_fast))
++		s->fast_hz = DIV_ROUND_CLOSEST(t->v_freq, 1000);
++	s->has_1080p120 = fs3d_sink_lists(tx, HDMI_63_1920x1080p120_16x9);
++	s->has_1080p60 = fs3d_sink_lists(tx, HDMI_16_1920x1080p60_16x9);
++}
++
++static enum hdmi_vic fs3d_base_vic(enum fs3d_base_kind kind)
++{
++	switch (kind) {
++	case FS3D_BASE_FAST:
++		return HDMIV_27_1920x1080p_fast;
++	case FS3D_BASE_120:
++		return HDMI_63_1920x1080p120_16x9;
++	case FS3D_BASE_60:
++		return HDMI_16_1920x1080p60_16x9;
++	default:
++		return HDMI_0_UNKNOWN;
++	}
++}
++
++/* the film (nominal, frac) on one base: p filled, or why not */
++static enum fs3d_refusal fs3d_plan_base(const struct fs3d_sink *sink,
++					const struct fs3d_base *b,
++					u32 nominal, bool frac,
++					struct fs3d_params *p)
++{
++	const struct hdmi_timing *bt;
++	u64 period;
++
++	memset(p, 0, sizeof(*p));
++	p->base_hz = b->hz;
++	/* today's N, or another even N inside the sink's VRR range */
++	if (!fs3d_fit_rates(b->kind, nominal, frac, sink, p->base_hz, &p->rates))
++		return FS3D_REFUSED_NO_BASE;
++	p->base_vic = fs3d_base_vic(b->kind);
++	bt = hdmitx_mode_vic_to_hdmi_timing(p->base_vic);
++	if (!bt || !bt->pixel_freq || !bt->h_total)
++		return FS3D_REFUSED_NO_BASE;
++	strscpy(p->base_name, hdmitx_mode_get_timing_name(p->base_vic),
++		sizeof(p->base_name));
++	p->line_ns = DIV_ROUND_CLOSEST_ULL((u64)bt->h_total * 1000000ULL,
++					   bt->pixel_freq);
++	p->scan_us = div_u64(fs3d_scan_ns(bt->v_active, bt->h_total,
++					  bt->pixel_freq), 1000);
++	/* a rate game VRR would refuse is refused here, not after the mode set */
++	if (!fs3d_vrr_fits(&p->rates, bt->pixel_freq, bt->h_total, p->base_hz))
++		return FS3D_REFUSED_NO_BASE;
++	period = fs3d_period_ns(&p->rates);
++	if (fs3d_lens_window_ns(period, bt->v_active, bt->h_total,
++				bt->pixel_freq) <= 0)
++		return FS3D_REFUSED_LENS_WINDOW;
++	return FS3D_OK;
++}
++
++/*
++ * hdmitx_fs3d_plan() on a sink already read: the first base that runs the
++ * film and, when Dolby Vision goes out (need), carries it. Refused for the
++ * Dolby Vision only when a base would run the film but none carries it.
++ */
++static enum fs3d_refusal fs3d_plan_sink(struct hdmitx_common *tx,
++					const struct fs3d_sink *sink,
++					enum hdmi_vic vic, bool frac,
++					const struct fs3d_dv_need *need,
++					struct fs3d_params *p)
++{
++	const struct hdmi_timing *t = hdmitx_mode_vic_to_hdmi_timing(vic);
++	struct fs3d_base bases[FS3D_MAX_BASES];
++	enum fs3d_refusal why[FS3D_MAX_BASES];
++	bool runs[FS3D_MAX_BASES], dv_refused;
++	u32 nominal;
++	int i, n;
++
++	memset(p, 0, sizeof(*p));
++	if (!tx->fs3d_vrr)
++		return FS3D_REFUSED_NO_EMULATION;
++	if (!t || !fs3d_is_fp_vic(vic) || !fs3d_sink_lists(tx, vic))
++		return FS3D_REFUSED_LAYOUT;
++	nominal = DIV_ROUND_CLOSEST(t->v_freq, 1000);
++	/* only a rate with a 1000/1001 twin takes it */
++	frac = frac && hdmitx_mode_have_alternate_clock(t);
++	n = fs3d_bases(sink, need && need->out, bases);
++	if (!n)
++		return FS3D_REFUSED_NO_BASE;
++	for (i = 0; i < n; i++) {
++		why[i] = fs3d_plan_base(sink, &bases[i], nominal, frac, p);
++		runs[i] = why[i] == FS3D_OK;
++	}
++	i = fs3d_choose_base(bases, runs, n, need, &dv_refused);
++	if (i < 0) {
++		memset(p, 0, sizeof(*p));
++		/* today's base's reason, unless only the Dolby Vision kept it out */
++		return dv_refused ? FS3D_REFUSED_DV : why[0];
++	}
++	return fs3d_plan_base(sink, &bases[i], nominal, frac, p);
++}
++
++/*
++ * What emulating vic (frac: its 1000/1001 rate) programs on this sink, or why
++ * it cannot; need, when Dolby Vision goes out, chooses a base that carries
++ * it. The virtual mode's fields are DRM's to fill.
++ */
++enum fs3d_refusal hdmitx_fs3d_plan(struct hdmitx_common *tx, enum hdmi_vic vic,
++				   bool frac, const struct fs3d_dv_need *need,
++				   struct fs3d_params *p)
++{
++	struct fs3d_sink sink;
++
++	fs3d_read_sink(tx, &sink);
++	return fs3d_plan_sink(tx, &sink, vic, frac, need, p);
++}
++EXPORT_SYMBOL(hdmitx_fs3d_plan);
++
++/*
++ * Every frame-packed mode emulation can give this sink, the sink read once:
++ * fn(timing, params, ctx) for each; stops early when fn returns false.
++ * Returns how many there were.
++ */
++static int fs3d_for_each_emulable(struct hdmitx_common *tx,
++				  bool (*fn)(const struct hdmi_timing *t,
++					     const struct fs3d_params *p,
++					     void *ctx),
++				  void *ctx)
++{
++	const struct hdmi_timing *t;
++	struct fs3d_params p;
++	struct fs3d_sink sink;
++	int i, n = 0;
++
++	fs3d_read_sink(tx, &sink);
++	for (i = 0; i < ARRAY_SIZE(fs3d_fp_vics); i++) {
++		t = hdmitx_mode_vic_to_hdmi_timing(fs3d_fp_vics[i]);
++		if (!t || fs3d_plan_sink(tx, &sink, fs3d_fp_vics[i], false, NULL, &p))
++			continue;
++		n++;
++		if (fn && !fn(t, &p, ctx))
++			break;
++	}
++	return n;
++}
++
++/* fs3d is on and the sink has a frame-packed 1080p to emulate */
++static bool fs3d_stop_at_first(const struct hdmi_timing *t,
++			       const struct fs3d_params *p, void *ctx)
++{
++	return false;
++}
++
++bool hdmitx_fs3d_offered(struct hdmitx_common *tx)
++{
++	return tx->fs3d_mode == HDMITX_FS3D_AUTO &&
++	       fs3d_for_each_emulable(tx, fs3d_stop_at_first, NULL) > 0;
++}
++EXPORT_SYMBOL(hdmitx_fs3d_offered);
++
++/*
++ * Emulating, leave: DRM does it with a commit of its own, deferred when the
++ * client's own mode set is expected to do it first (after "3doff")
++ */
++static void hdmitx_fs3d_leave(struct hdmitx_common *tx, bool deferred)
++{
++	if (amvideo_fs3d_active() && tx->fs3d_leave)
++		tx->fs3d_leave(deferred);
++}
++
++/*
++ * A client's frame-packing request ("3dfp", fp) or its end ("3doff"). With
++ * something to emulate it is held as the virtual stereo flag for the mode set
++ * to serve: no hardware 3D flag and no 3D VSIF. Its end, while emulating,
++ * leaves with the client's next mode set, or by itself if none comes.
++ * Returns whether the chip programs hardware 3D (sends the VSIF), as it
++ * does without emulation.
++ */
++bool hdmitx_common_request_3d(struct hdmitx_common *tx, bool fp)
++{
++	bool held = tx->virt_3d;
++
++	tx->flag_3dtb = 0;
++	tx->flag_3dss = 0;
++	if (fp) {
++		tx->virt_3d = hdmitx_fs3d_offered(tx);
++		tx->flag_3dfp = !tx->virt_3d;
++		return tx->flag_3dfp;
++	}
++	tx->virt_3d = false;
++	tx->flag_3dfp = 0;
++	/* Kodi sets its 2D mode right after: that mode set leaves, once */
++	hdmitx_fs3d_leave(tx, true);
++	return !held;
++}
++EXPORT_SYMBOL(hdmitx_common_request_3d);
++
++static ssize_t fs3d_show(struct device *dev, struct device_attribute *attr,
++			 char *buf)
++{
++	return sysfs_emit(buf, "%s\n", global_tx_common->fs3d_mode ==
++			  HDMITX_FS3D_AUTO ? "auto" : "off");
++}
++
++/*
++ * off: stock behaviour; auto: emulate frame packing where the sink has none.
++ * Going off while emulating leaves at once, with a mode set of its own.
++ */
++static ssize_t fs3d_store(struct device *dev, struct device_attribute *attr,
++			  const char *buf, size_t count)
++{
++	struct hdmitx_common *tx = global_tx_common;
++	u32 mode;
++
++	if (sysfs_streq(buf, "auto") || sysfs_streq(buf, "1"))
++		mode = HDMITX_FS3D_AUTO;
++	else if (sysfs_streq(buf, "off") || sysfs_streq(buf, "0"))
++		mode = HDMITX_FS3D_OFF;
++	else
++		return -EINVAL;
++	WRITE_ONCE(tx->fs3d_mode, mode);
++	if (mode == HDMITX_FS3D_OFF) {
++		tx->virt_3d = false;
++		WRITE_ONCE(tx->fs3d_hold, false);
++		hdmitx_fs3d_leave(tx, false);
++		tx->fs3d_why = FS3D_OK;
++	}
++	return count;
++}
++
++static DEVICE_ATTR_RW(fs3d);
++
++static ssize_t fs3d_hold_show(struct device *dev, struct device_attribute *attr,
++			      char *buf)
++{
++	return sysfs_emit(buf, "%d\n", READ_ONCE(global_tx_common->fs3d_hold));
++}
++
++/*
++ * 1: between two 3D films (the client's rule), keep the emulated link through
++ * a plain mode of the same base and a "3doff". 0: the hold is over; emulation
++ * left in place for it leaves now, unless 3D is asked again.
++ */
++static ssize_t fs3d_hold_store(struct device *dev, struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct hdmitx_common *tx = global_tx_common;
++	bool hold;
++
++	if (kstrtobool(buf, &hold))
++		return -EINVAL;
++	WRITE_ONCE(tx->fs3d_hold, hold);
++	if (!hold && !tx->virt_3d)
++		hdmitx_fs3d_leave(tx, false);
++	return count;
++}
++
++static DEVICE_ATTR_RW(fs3d_hold);
++
++struct fs3d_buf {
++	char *buf;
++	int pos;
++};
++
++static bool fs3d_cap_line(const struct hdmi_timing *t,
++			  const struct fs3d_params *p, void *ctx)
++{
++	struct fs3d_buf *b = ctx;
++
++	b->pos += scnprintf(b->buf + b->pos, PAGE_SIZE - b->pos, "%s %u %s %u\n",
++			    hdmitx_mode_get_timing_name(t->vic), p->rates.n,
++			    p->base_name, p->base_hz);
++	return true;
++}
++
++/*
++ * One line per frame-packed mode the sink could be given by emulation, with
++ * fs3d on or off: "<mode> <N> <base> <base Hz>". Empty when there is none.
++ */
++static ssize_t fs3d_cap_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct fs3d_buf b = { buf, 0 };
++
++	fs3d_for_each_emulable(global_tx_common, fs3d_cap_line, &b);
++	return b.pos;
++}
++
++static DEVICE_ATTR_RO(fs3d_cap);
++
++static bool fs3d_disp_cap_line(const struct hdmi_timing *t,
++			       const struct fs3d_params *p, void *ctx)
++{
++	struct fs3d_buf *b = ctx;
++
++	b->pos += scnprintf(b->buf + b->pos, PAGE_SIZE - b->pos,
++			    "%s FramePacking\n",
++			    hdmitx_mode_get_timing_name(t->vic));
++	return true;
++}
++
++/* with fs3d on, the frame-packed 1080p modes emulation gives this sink */
++static int fs3d_disp_cap_3d(char *buf, int pos)
++{
++	struct fs3d_buf b = { buf, pos };
++
++	if (global_tx_common->fs3d_mode == HDMITX_FS3D_AUTO)
++		fs3d_for_each_emulable(global_tx_common, fs3d_disp_cap_line, &b);
++	return b.pos - pos;
++}
++
++static const char *fs3d_refusal_name(enum fs3d_refusal why)
++{
++	switch (why) {
++	case FS3D_REFUSED_NO_BASE:
++		return "no-base";
++	case FS3D_REFUSED_LENS_WINDOW:
++		return "lens-window";
++	case FS3D_REFUSED_LAYOUT:
++		return "layout";
++	case FS3D_REFUSED_DV:
++		return "dolby-vision";
++	case FS3D_REFUSED_NO_EMULATION:
++		return "no-emulation";
++	default:
++		return NULL;
++	}
++}
++
++/*
++ * off | on <f> <N x f> <base> <base Hz> <N> <scan us> | hold | refused <reason>
++ * f and N x f in Hz to the thousandth (23.976 95.904); scan, the base's time
++ * to put one eye out, for the glasses' window. hold: a plain mode keeps the
++ * emulated link between two 3D films (fs3d_hold).
++ */
++static ssize_t fs3d_state_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct hdmitx_common *tx = global_tx_common;
++	struct fs3d_snapshot s;
++	const char *why = NULL;
++	u32 f, nf;
++
++	amvideo_fs3d_snapshot(&s);
++	if (s.active && READ_ONCE(tx->fs3d_held))
++		return sysfs_emit(buf, "hold\n");
++	if (s.active) {
++		f = fs3d_milli_hz(s.params.rates.film_num, s.params.rates.film_den);
++		nf = fs3d_milli_hz((u64)s.params.rates.film_num * s.params.rates.n,
++				   s.params.rates.film_den);
++		return sysfs_emit(buf, "on %u.%03u %u.%03u %s %u %u %u\n",
++				  f / 1000, f % 1000, nf / 1000, nf % 1000,
++				  s.params.base_name, s.params.base_hz,
++				  s.params.rates.n, s.params.scan_us);
++	}
++	if (tx->fs3d_mode == HDMITX_FS3D_AUTO)
++		why = fs3d_refusal_name(tx->fs3d_vrr ? READ_ONCE(tx->fs3d_why) :
++					FS3D_REFUSED_NO_EMULATION);
++	if (why)
++		return sysfs_emit(buf, "refused %s\n", why);
++	return sysfs_emit(buf, "off\n");
++}
++
++static DEVICE_ATTR_RO(fs3d_state);
++
+ static ssize_t allm_mode_show(struct device *dev,
+ 			      struct device_attribute *attr, char *buf)
+ {
+@@ -1686,6 +2094,10 @@ int hdmitx_sysfs_common_create(struct device *dev,
+ 	ret = device_create_file(dev, &dev_attr_valid_mode);
+ 
+ 	ret = device_create_file(dev, &dev_attr_support_3d);
++	ret = device_create_file(dev, &dev_attr_fs3d);
++	ret = device_create_file(dev, &dev_attr_fs3d_cap);
++	ret = device_create_file(dev, &dev_attr_fs3d_state);
++	ret = device_create_file(dev, &dev_attr_fs3d_hold);
+ 	ret = device_create_file(dev, &dev_attr_allm_cap);
+ 	ret = device_create_file(dev, &dev_attr_contenttype_cap);
+ 	ret = device_create_file(dev, &dev_attr_hdr_cap);
+@@ -1735,6 +2147,10 @@ int hdmitx_sysfs_common_destroy(struct device *dev)
+ 	device_remove_file(dev, &dev_attr_valid_mode);
+ 
+ 	device_remove_file(dev, &dev_attr_support_3d);
++	device_remove_file(dev, &dev_attr_fs3d);
++	device_remove_file(dev, &dev_attr_fs3d_cap);
++	device_remove_file(dev, &dev_attr_fs3d_state);
++	device_remove_file(dev, &dev_attr_fs3d_hold);
+ 	device_remove_file(dev, &dev_attr_allm_cap);
+ 	device_remove_file(dev, &dev_attr_contenttype_cap);
+ 	device_remove_file(dev, &dev_attr_hdr_cap);
+diff --git a/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_common.h b/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_common.h
+index 60383b4..2103548 100644
+--- a/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_common.h
++++ b/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_common.h
+@@ -210,6 +210,31 @@ struct hdmitx_common {
+ 	u32 flag_3dtb;
+ 	u32 flag_3dss;
+ 
++	/*
++	 * Frame-sequential 3D emulation (fs3d.h): fs3d_mode is the switch
++	 * (HDMITX_FS3D_*); virt_3d holds a frame-packing request ("3dfp") that
++	 * emulation is to serve, with no hardware 3D flag and no 3D VSIF.
++	 * fs3d_leave is DRM's: leave emulation
++	 * with a mode set of its own, at once or (deferred, after "3doff")
++	 * only if the client's own mode set has not left it by then. fs3d_vrr is the HDMI driver's: game VRR
++	 * at a rate x100, 1000/1001 of it if frac, 0 to leave; set only by a
++	 * driver that emulates; fs3d_vrr_armed says whether it still runs so
++	 * (a TV's replug takes VRR down).
++	 * fs3d_hold is the client's (fs3d_hold): between two 3D films, a plain
++	 * mode of the same base keeps the emulated link (no re-sync), the GUI
++	 * the same in both eyes, and a "3doff" does not leave; clearing it
++	 * leaves unless 3D is asked again. fs3d_held: DRM holds the link so.
++	 */
++	u32 fs3d_mode;
++	u32 fs3d_why;	/* the last refusal (enum fs3d_refusal), for fs3d_state */
++	bool virt_3d;
++	bool fs3d_hold;
++	bool fs3d_held;
++	void (*fs3d_leave)(bool deferred);
++	int (*fs3d_vrr)(int rate, bool frac);
++	/* whether game VRR still runs as fs3d_vrr(rate, frac) set it */
++	bool (*fs3d_vrr_armed)(int rate, bool frac);
++
+ 	enum vrr_type vrr_mode; /* 1: GAME-VRR, 2: QMS-VRR,  0: default no-VRR */
+ };
+ 
+@@ -261,6 +286,31 @@ int hdmitx_common_notify_hpd_status(struct hdmitx_common *tx_comm, bool force_ue
+ /* mode = 0 , disable allm; mode 1: set allm; mode -1: */
+ int hdmitx_common_set_allm_mode(struct hdmitx_common *tx_comm, int mode);
+ 
++/* why a frame-packed mode is not emulated, as fs3d_state says it */
++enum fs3d_refusal {
++	FS3D_OK = 0,
++	FS3D_REFUSED_NO_BASE,		/* no base for this sink or rate */
++	FS3D_REFUSED_LENS_WINDOW,	/* the base leaves the glasses no time */
++	FS3D_REFUSED_LAYOUT,		/* not the frame-packed geometry */
++	FS3D_REFUSED_DV,		/* Dolby Vision goes out, the base cannot carry it */
++	FS3D_REFUSED_NO_EMULATION,	/* this HDMI driver does not emulate */
++};
++
++#define HDMITX_FS3D_OFF		0
++#define HDMITX_FS3D_AUTO	1
++struct fs3d_params;
++struct fs3d_dv_need;
++/*
++ * FS3D_OK when vic can be emulated, p filled; need (NULL: none) is the Dolby
++ * Vision the film sends, which the base must carry
++ */
++enum fs3d_refusal hdmitx_fs3d_plan(struct hdmitx_common *tx, enum hdmi_vic vic,
++				   bool frac, const struct fs3d_dv_need *need,
++				   struct fs3d_params *p);
++bool hdmitx_fs3d_offered(struct hdmitx_common *tx);
++/* "3dfp" (fp) or "3doff": true when the chip programs hardware 3D */
++bool hdmitx_common_request_3d(struct hdmitx_common *tx, bool fp);
++
+ /* avmute function with lock:
+  * do set mute when mute cmd from any path;
+  * do clear when all path have cleared avmute;
+diff --git a/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_mode.h b/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_mode.h
+index 56876f2..67b8ade 100644
+--- a/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_mode.h
++++ b/include/linux/amlogic/media/vout/hdmitx_common/hdmitx_mode.h
+@@ -344,6 +344,10 @@ struct parse_cr {
+  * for invalid vic, return NULL.
+  */
+ const struct hdmi_timing *hdmitx_mode_vic_to_hdmi_timing(enum hdmi_vic vic);
++/* the vic's mode name, short where it has one */
++const char *hdmitx_mode_get_timing_name(enum hdmi_vic vic);
++/* a CTA rate with a 1000/1001 twin (24, 30, 60 Hz and multiples) */
++bool hdmitx_mode_have_alternate_clock(const struct hdmi_timing *t);
+ /* always return valid struct hdmi_timing.
+  * when failed, return timing with invalid vic(0).
+  */

@@ -1,0 +1,233 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] AML: the sync engine's device is listed again when Virtual
+ Sound changes what it offers
+
+While Virtual Sound renders, the engine's device advertises the renderer's
+layouts (its channel maps, 2 to 8 channels, every IEC 61937 carrier rate)
+whatever the TV's ELD offers; with it off, the TV's again. With the TV off
+the AML card offers no channel maps, a stereo-only display offers stereo,
+and Kodi sent Virtual Sound a 2-channel downmix of a 5.1 or 7.1 film.
+
+Kodi lists a device's capabilities when it enumerates and opens its sink
+with what the device offered then, and keeps an idle sink open between
+films, so neither sees a change made after. The engine moves a count in its
+renderer page (/run/yse/renderer, a fifth word) when the advertised set
+changes for the renderer. CAESinkALSA watches it (5 times a second, a load
+from the mapped page) and asks ActiveAE for a device change, the path an
+HDMI hotplug takes through the ELD monitor: the devices are listed again
+and the sink reconfigured with what the device offers now. Never while a
+player plays at speed (the reopen is a gap): a change seen then waits for
+the pause or the stop. An engine that writes four words reads as no change.
+
+The watcher lives in the ALSA sink's AML block (Register starts it,
+Cleanup stops it): the sink is where the engine's device is known, and the
+engine's card has no control Kodi's ELD monitor could watch. The decision
+(when to reopen) is AMLSyncEngine's CCapsFollower.
+
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index 3e25d3a..33deec1 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -22,9 +22,18 @@
+ #include "utils/log.h"
+ 
+ #if defined(HAS_LIBAMCODEC)
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
+ #include "utils/AMLUtils.h"
+ #include "utils/AMLSyncEngine.h"
+ #include "platform/linux/SysfsPath.h"
++
++#include <chrono>
++#include <condition_variable>
++#include <memory>
++#include <mutex>
++#include <thread>
+ #endif
+ 
+ #include <algorithm>
+@@ -177,6 +186,64 @@ CAESinkALSA::~CAESinkALSA()
+   Deinitialize();
+ }
+ 
++#if defined(HAS_LIBAMCODEC)
++namespace
++{
++// Virtual Sound on or off: the sync engine's device advertises other
++// capabilities (the renderer's channel maps and layouts whatever the TV's ELD
++// offers, then the TV's again). Kodi listed them when it enumerated and opened
++// its sink with them, and keeps an idle sink open, so it lists the devices
++// again and reconfigures, as at an HDMI hotplug (the ELD monitor), once no
++// player plays. The engine moves a count in its renderer page; there is no
++// control on the engine's card to monitor, so the page is looked at here.
++class CEngineCapsWatcher
++{
++public:
++  CEngineCapsWatcher() : m_thread([this] { Run(); }) {}
++  ~CEngineCapsWatcher()
++  {
++    {
++      std::unique_lock lock(m_lock);
++      m_stop = true;
++    }
++    m_wake.notify_all();
++    m_thread.join();
++  }
++
++private:
++  void Run()
++  {
++    AMLSyncEngine::CCapsFollower follower;
++    std::unique_lock lock(m_lock);
++    while (!m_wake.wait_for(lock, std::chrono::milliseconds(200), [this] { return m_stop; }))
++    {
++      const unsigned int generation =
++          AMLSyncEngine::CRendererState::GetInstance().CapsGeneration();
++      const auto appPlayer =
++          CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++      const bool playing =
++          appPlayer && appPlayer->IsPlaying() && !appPlayer->IsPausedPlayback();
++      if (!follower.Due(generation, playing))
++        continue;
++      if (IAE* ae = CServiceBroker::GetActiveAE())
++      {
++        CLog::Log(LOGINFO, "CAESinkALSA - the sync engine's device advertises other "
++                           "capabilities (Virtual Sound on or off): listing the devices again");
++        ae->DeviceChange();
++      }
++    }
++  }
++
++  std::mutex m_lock;
++  std::condition_variable m_wake;
++  bool m_stop = false;
++  std::thread m_thread;
++};
++
++std::unique_ptr<CEngineCapsWatcher> engineCapsWatcher;
++} // namespace
++#endif
++
+ void CAESinkALSA::Register()
+ {
+   AE::AESinkRegEntry entry;
+@@ -196,6 +263,8 @@ void CAESinkALSA::Register()
+   };
+   entry.rendererGenerationFunc = []
+   { return AMLSyncEngine::CRendererState::GetInstance().Generation(); };
++  if (!engineCapsWatcher)
++    engineCapsWatcher = std::make_unique<CEngineCapsWatcher>();
+ #endif
+   AE::CAESinkFactory::RegisterSink(entry);
+ }
+@@ -2124,4 +2193,8 @@ void CAESinkALSA::Cleanup()
+   const auto controlMonitor = CServiceBroker::GetPlatform().GetService<CALSAHControlMonitor>();
+   controlMonitor->Clear();
+ #endif
++
++#if defined(HAS_LIBAMCODEC)
++  engineCapsWatcher.reset();
++#endif
+ }
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index d0df19a..8f6be9d 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -205,7 +205,10 @@ const RendererPage* CRendererState::Map()
+     return nullptr;
+   struct stat st = {};
+   void* map = MAP_FAILED;
+-  if (fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= sizeof(RendererPage))
++  // an engine before capsGeneration wrote four words: the fifth reads 0 in
++  // the mapped page until the file grows
++  if (fstat(fd, &st) == 0 &&
++      static_cast<size_t>(st.st_size) >= offsetof(RendererPage, capsGeneration))
+     map = mmap(nullptr, sizeof(RendererPage), PROT_READ, MAP_SHARED, fd, 0);
+   close(fd);
+   if (map == MAP_FAILED)
+@@ -228,6 +231,28 @@ unsigned int CRendererState::Generation()
+   return page ? __atomic_load_n(&page->generation, __ATOMIC_ACQUIRE) * 2u + 1u : 0u;
+ }
+ 
++unsigned int CRendererState::CapsGeneration()
++{
++  const RendererPage* page = Map();
++  return page ? __atomic_load_n(&page->capsGeneration, __ATOMIC_ACQUIRE) : 0u;
++}
++
++bool CCapsFollower::Due(unsigned int generation, bool playing)
++{
++  // the first look is where Kodi listed the devices from
++  if (!m_seen)
++    m_seen = generation;
++  if (generation != *m_seen)
++  {
++    m_seen = generation;
++    m_pending = true;
++  }
++  if (!m_pending || playing)
++    return false;
++  m_pending = false;
++  return true;
++}
++
+ bool CRendererState::Decodes(Codec codec)
+ {
+   const RendererPage* page = Map();
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index ef07010..26dd3ff 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -188,8 +188,12 @@ struct RendererPage
+   uint32_t proto;
+   uint32_t generation; //!< moves after every change of codecs (release)
+   uint32_t codecs; //!< 1 << Codec for each bitstream the renderer decodes
++  //! moves after the engine's device changed what it advertises for the
++  //! renderer (formats, rates, channels, channel maps: the renderer's while it
++  //! renders, the card's, from the TV's ELD, while it does not)
++  uint32_t capsGeneration;
+ };
+-static_assert(sizeof(RendererPage) == 16, "four 32-bit words");
++static_assert(sizeof(RendererPage) == 20, "five 32-bit words");
+ 
+ //! \brief Whether a codec is a bitstream (PCM is never "decoded" by anyone).
+ bool IsBitstream(Codec codec);
+@@ -211,6 +215,9 @@ public:
+   //! it costs a load once the page is mapped, and an open at most once a
+   //! second before.
+   unsigned int Generation();
++  //! \brief Moves whenever the engine's device advertises other capabilities
++  //! for the renderer (0 until the page is mapped).
++  unsigned int CapsGeneration();
+ 
+ private:
+   const RendererPage* Map();
+@@ -238,6 +245,25 @@ enum class Take
+   REFUSES = 2,
+ };
+ Take RendererTakes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type);
++
++//! \brief When the engine's device has to be listed again and reopened: its
++//! capabilities moved for the renderer (Virtual Sound on: the renderer's
++//! layouts whatever the TV offers; off: the TV's again). Kodi lists a device's
++//! capabilities and opens its sink with what the device offered then, and
++//! keeps an idle sink open: neither sees the move without a device change.
++//! Never while a player plays: the reopen is a gap. A move seen then waits for
++//! a pause or the stop (the add-on pauses around a switch mid-film).
++class CCapsFollower
++{
++public:
++  //! \brief generation: CapsGeneration() now; playing: a player plays, not paused.
++  //! True: list the devices again and reopen now.
++  bool Due(unsigned int generation, bool playing);
++
++private:
++  std::optional<unsigned int> m_seen;
++  bool m_pending = false;
++};
+ Take RendererTakes(const std::string& device, CAEStreamInfo::DataType type);
+ 
+ //! \brief The engine's clock trim on or off ("Audio PLL trimming",

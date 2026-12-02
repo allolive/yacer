@@ -1,0 +1,1609 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:00:00 -0500
+Subject: [PATCH] video sink: frame-sequential 3D emulation, one state and the
+ eye phase from time
+
+Frame packing can be emulated on a 2D display with game VRR: the output
+runs a 2D 1080p base at N times the film rate, the eyes alternate on every
+real vsync, and everything a client reads runs in the frame-packed mode's
+time base, one vsync per group of N at the group's first, left-eye vsync.
+Kodi then plays 3D as on a frame-packing TV, with stock code. This is the
+video layer's part, and the one state the GUI (DRM) and the HDMI output
+share. Nothing starts it here: until the HDMI output enters emulation
+(fs3d at "auto", off by default) the video layer runs as before.
+
+The state (fs3d.h) has one owner, the video layer, and one writer, a tick
+both vsync handlers call first; they share the vsync line in no fixed
+order, and the second call for one vsync changes nothing. The arithmetic is
+in fs3d_logic.h, pure, so the same file builds for host tests.
+
+The eye phase is from time, not from a counter: each handler gives the time
+its frame started (the interrupt's stamp less the lines the encoder is
+past), and the real vsyncs since the last tick are that interval over the
+programmed period, rounded. Only intervals are used, so a clock a few ppm
+apart never drifts it, and a merged or lost interrupt advances it by the
+vsyncs that went by. av_probe_vsync and vsync_count are not used: both
+are software counts that skip. A vsync whose handler never ran replays the
+RDMA table armed for the one before, so that vsync shows the same eye twice;
+nothing in software can prevent it without the handler.
+
+While emulating:
+- The eye is the output's: the vsync's place in its group, k & 1, with
+  fa_swap_eyes for a right-eye-first source. The client's frame-packing
+  request for MVC (ENABLE | FA, stock HARDWAREBASED) alternates the views,
+  side by side and top and bottom alternate their halves, and anything else
+  is one picture to both eyes; frame packing's two-picture layout is not
+  used. Alternation never stops, so the glasses stay locked through 2D
+  clips and gaps. The client's own type is kept and comes back on leaving.
+- The film's frame logic (frame drop, pts_process and the toggle) runs only
+  at a group's last vsync, so what it picks goes out by RDMA at the next
+  group's first: a frame never starts on a right eye, both eyes of a group
+  show one frame, and the clock and POLLOUT advance once per group.
+  vsync_pts_inc is the film's rate per group: one place sets it, and a VRR
+  rate or a mode change no longer overwrites it.
+- fa_sync gives the eye from the phase (L at a group's first vsync), and the
+  GUI is told the next vsync's eye, its halves swapped by osd_eye_invert
+  (new parameter), so the viewer's Invert swaps the GUI's eyes with the
+  video's.
+- The video axis a client gives in frame-packed space (the right eye 1125
+  lines below the left) becomes the window on the 1080-line output, the left
+  eye's region, narrowed by |fa_depth| so the eye fa_depth moves stays on
+  screen; a new fa_depth sets the window again.
+- av_probe gives the virtual count and line (one vsync per group), then the
+  real count and the place in the group.
+- Emulating frame packing, is_framepacking_support() reports none before
+  upstream's test (6a8cb7015: MVC, or a full SBS/TAB frame-packed output).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/drivers/media/video_sink/Makefile b/drivers/media/video_sink/Makefile
+index b1a63ce..1a7aaef 100644
+--- a/drivers/media/video_sink/Makefile
++++ b/drivers/media/video_sink/Makefile
+@@ -17,6 +17,7 @@ $(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEO) += video_sink/video_uevent.o
+ $(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEOCAPTURE) += video_sink/amvideocap.o
+ else
+ $(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEO) += video_sink/video.o
++$(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEO) += video_sink/fs3d.o
+ $(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEO) += video_sink/video_func.o
+ $(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEO) += video_sink/video_keeper.o
+ $(MEDIA_MODULE_NAME)-$(CONFIG_AMLOGIC_MEDIA_VIDEO) += video_sink/vpp.o
+diff --git a/drivers/media/video_sink/fs3d.c b/drivers/media/video_sink/fs3d.c
+new file mode 100644
+index 0000000..b83039d
+--- /dev/null
++++ b/drivers/media/video_sink/fs3d.c
+@@ -0,0 +1,197 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Frame-sequential 3D emulation (fs3d.h): the one state the video layer, the
++ * GUI (DRM) and the HDMI output share, and its only writer, the tick both
++ * vsync handlers call first. Off (the default) it is never started, and
++ * nothing here runs but the one test of fs3d_on.
++ *
++ * Here: the phase, the rates and the virtual timing. What the video layer
++ * does with them is in video.c (fs3d_video_follow), what the output does in
++ * hdmitx_common and DRM.
++ */
++
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/spinlock.h>
++#include <linux/timekeeping.h>
++#include <linux/amlogic/media/video_sink/fs3d.h>
++#include <linux/amlogic/media/vfm/vframe.h>
++#include "video_priv.h"
++
++bool fs3d_on;
++static DEFINE_SPINLOCK(fs3d_lock);
++static struct fs3d_params fs3d_par;
++static struct fs3d_phase fs3d_ph;
++/* the frame logic waits this vsync: decided once, by the tick */
++static bool fs3d_hold;
++
++/* under fs3d_lock: count the vsync whose frame started at t, and decide */
++static void fs3d_tick_locked(u64 t)
++{
++	fs3d_phase_tick(&fs3d_ph, t);
++	WRITE_ONCE(fs3d_hold, !fs3d_is_pick_vsync(&fs3d_ph));
++}
++
++/* the video vsync handler, with its own entry stamp and line */
++void fs3d_tick_at(u64 isr_ns, u32 line)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(fs3d_on))
++		return;
++	spin_lock_irqsave(&fs3d_lock, flags);
++	if (fs3d_on)
++		/* the frame's start: the stamp less the lines already out */
++		fs3d_tick_locked(isr_ns - (u64)line * fs3d_par.line_ns);
++	spin_unlock_irqrestore(&fs3d_lock, flags);
++}
++
++bool amvideo_fs3d_tick(struct fs3d_phase *out)
++{
++	u64 now = ktime_get_mono_fast_ns();
++	u32 line = get_cur_enc_line();
++	bool on;
++
++	if (!READ_ONCE(fs3d_on))
++		return false;
++	spin_lock(&fs3d_lock);	/* from the vsync interrupt */
++	on = fs3d_on;
++	if (on) {
++		fs3d_tick_locked(now - (u64)line * fs3d_par.line_ns);
++		*out = fs3d_ph;
++	}
++	spin_unlock(&fs3d_lock);
++	return on;
++}
++EXPORT_SYMBOL(amvideo_fs3d_tick);
++
++bool amvideo_fs3d_active(void)
++{
++	return READ_ONCE(fs3d_on);
++}
++EXPORT_SYMBOL(amvideo_fs3d_active);
++
++/*
++ * While emulating, the film's frame logic runs only at a group's last vsync,
++ * so the frame it picks goes out at the next group's first: a frame never
++ * starts on a right eye, and both eyes of a group show one frame. Entered
++ * and not yet ticked, it waits.
++ */
++bool fs3d_hold_frame(void)
++{
++	return READ_ONCE(fs3d_on) && READ_ONCE(fs3d_hold);
++}
++
++/*
++ * The frame logic runs (not held): how many groups beyond this one it
++ * missed, the pick vsyncs counted since it last ran less this one. 0 when
++ * not emulating.
++ */
++u32 fs3d_take_missed_groups(void)
++{
++	unsigned long flags;
++	u32 picks = 0;
++
++	if (!READ_ONCE(fs3d_on))
++		return 0;
++	spin_lock_irqsave(&fs3d_lock, flags);
++	if (fs3d_on) {
++		picks = fs3d_ph.picks;
++		fs3d_ph.picks = 0;
++	}
++	spin_unlock_irqrestore(&fs3d_lock, flags);
++	return picks > 1 ? picks - 1 : 0;
++}
++
++bool amvideo_fs3d_phase(struct fs3d_phase *out)
++{
++	unsigned long flags;
++	bool on;
++
++	/* off: no lock on the vsync handlers' path */
++	if (!READ_ONCE(fs3d_on))
++		return false;
++	spin_lock_irqsave(&fs3d_lock, flags);
++	on = fs3d_on && fs3d_ph.started;
++	if (on)
++		*out = fs3d_ph;
++	spin_unlock_irqrestore(&fs3d_lock, flags);
++	return on;
++}
++EXPORT_SYMBOL(amvideo_fs3d_phase);
++
++void amvideo_fs3d_snapshot(struct fs3d_snapshot *out)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(fs3d_on)) {
++		out->active = false;
++		return;
++	}
++	spin_lock_irqsave(&fs3d_lock, flags);
++	out->active = fs3d_on;
++	out->params = fs3d_par;
++	out->phase = fs3d_ph;
++	spin_unlock_irqrestore(&fs3d_lock, flags);
++}
++EXPORT_SYMBOL(amvideo_fs3d_snapshot);
++
++/* the virtual scanout position at now, from a snapshot */
++bool fs3d_snapshot_pos(const struct fs3d_snapshot *s, u64 now, int *vpos,
++		       int *hpos)
++{
++	if (!s->active || !s->phase.started)
++		return false;
++	fs3d_virtual_pos(&s->phase, now, s->params.vtotal_v, s->params.htotal_v,
++			 s->params.clock_v_khz, vpos, hpos);
++	return true;
++}
++
++bool amvideo_fs3d_scanout(int *vpos, int *hpos)
++{
++	struct fs3d_snapshot s;
++
++	amvideo_fs3d_snapshot(&s);
++	return fs3d_snapshot_pos(&s, ktime_get_mono_fast_ns(), vpos, hpos);
++}
++EXPORT_SYMBOL(amvideo_fs3d_scanout);
++
++/*
++ * Start emulating, the phase origin at the next real vsync. Already
++ * emulating (a new film rate on the same base), only the rates and the phase
++ * start again.
++ */
++void amvideo_fs3d_start(const struct fs3d_params *p)
++{
++	unsigned long flags;
++	bool was;
++
++	spin_lock_irqsave(&fs3d_lock, flags);
++	was = fs3d_on;
++	fs3d_par = *p;
++	fs3d_phase_init(&fs3d_ph, fs3d_period_ns(&p->rates), p->rates.n);
++	fs3d_hold = true;
++	WRITE_ONCE(fs3d_on, true);
++	spin_unlock_irqrestore(&fs3d_lock, flags);
++
++	fs3d_video_follow(&p->rates, was);
++	pr_info("fs3d: on, %u/%u fps x %u on %s\n", p->rates.film_num,
++		p->rates.film_den, p->rates.n, p->base_name);
++}
++EXPORT_SYMBOL(amvideo_fs3d_start);
++
++void amvideo_fs3d_stop(void)
++{
++	unsigned long flags;
++	bool was;
++
++	spin_lock_irqsave(&fs3d_lock, flags);
++	was = fs3d_on;
++	WRITE_ONCE(fs3d_on, false);
++	spin_unlock_irqrestore(&fs3d_lock, flags);
++	if (!was)
++		return;
++	fs3d_video_follow(NULL, true);
++	pr_info("fs3d: off\n");
++}
++EXPORT_SYMBOL(amvideo_fs3d_stop);
+diff --git a/drivers/media/video_sink/video.c b/drivers/media/video_sink/video.c
+index a9cfe12..6f232e2 100644
+--- a/drivers/media/video_sink/video.c
++++ b/drivers/media/video_sink/video.c
+@@ -136,6 +136,7 @@ MODULE_AMLOG(LOG_LEVEL_ERROR, 0, LOG_DEFAULT_LEVEL_DESC, LOG_MASK_DESC);
+ #include "vpp_pq.h"
+ #include "video_low_latency.h"
+ #include "video_func.h"
++#include <linux/amlogic/media/video_sink/fs3d.h>
+ 
+ #define DEBUG_TMP 0
+ #define DRIVER_NAME "amvideo"
+@@ -737,8 +738,35 @@ static DEFINE_SPINLOCK(process_3d_lock);
+ #endif
+ unsigned int force_3d_scaler = 3;
+ int last_mode_3d;
++/* frame-sequential 3D emulation, below */
++static bool fs3d_toggle(int *toggle);
++static u32 fs3d_user_type(u32 type);
+ #endif
+ 
++/*
++ * The video layer's timing, vsync_pts_inc: the rate the output last
++ * delivered (a mode set, or game VRR), or while emulating frame packing the
++ * film's, one frame-packed vsync per group. This is its one writer, under
++ * lock.
++ */
++static u32 vsync_rate_num, vsync_rate_den;
++static u32 fs3d_film_num, fs3d_film_den;
++
++static void vsync_pts_inc_set_locked(u32 num, u32 den)
++{
++	if (!num || !den)
++		return;
++	vsync_rate_num = num;
++	vsync_rate_den = den;
++	if (READ_ONCE(fs3d_on) && fs3d_film_num && fs3d_film_den) {
++		num = fs3d_film_num;
++		den = fs3d_film_den;
++	}
++	vsync_pts_inc = 90000 * den / num;
++	vsync_pts_inc_scale = den;
++	vsync_pts_inc_scale_base = num;
++}
++
+ static void update_process_hdmi_avsync_flag(bool flag);
+ static void hdmi_in_delay_maxmin_reset(void);
+ static int is_interlaced(struct vinfo_s *vinfo);
+@@ -1714,6 +1742,14 @@ int ext_frame_capture_poll(struct vframe_s *vf)
+ /* judge the out mode is 240:LBRBLRBR  or 120:LRLRLR */
+ static void judge_3d_fa_out_mode(void)
+ {
++	int toggle;
++
++	/* emulating: the eye is the output's, a vsync's place in its group */
++	if ((process_3d_type & MODE_3D_OUT_FA_MASK) &&
++	    pause_one_3d_fl_frame == 0 && fs3d_toggle(&toggle)) {
++		toggle_3d_fa_frame = toggle;
++		return;
++	}
+ 	if ((process_3d_type & MODE_3D_OUT_FA_MASK) &&
+ 	    pause_one_3d_fl_frame == 2) {
+ 		toggle_3d_fa_frame = OUT_FA_B_FRAME;
+@@ -3256,7 +3292,8 @@ void frame_drop_process(void)
+ 	}
+ }
+ 
+-void pts_process(void)
++/* the clock's advance, one vsync's (one group's while emulating) */
++static void pts_inc_one(void)
+ {
+ 	if (vsync_pts_inc_upint) {
+ 		if (vsync_pts_inc_adj) {
+@@ -3306,6 +3343,21 @@ void pts_process(void)
+ #endif
+ 		}
+ 	}
++}
++
++/*
++ * Emulating frame packing: the frame logic missed groups (a vsync lost at a
++ * group's last one); the clock advances by them too.
++ */
++void pts_process_catch_up(u32 groups)
++{
++	while (groups--)
++		pts_inc_one();
++}
++
++void pts_process(void)
++{
++	pts_inc_one();
+ 	if (omx_secret_mode) {
+ 		u32 system_time = timestamp_pcrscr_get();
+ 		int diff = 0;
+@@ -3798,6 +3850,9 @@ struct vframe_s *amvideo_toggle_frame(s32 *vd_path_id)
+ 	toggle_cnt = 0;
+ 
+ 	over_field = false;
++	/* emulating: the frame logic runs at a group's last vsync only */
++	if (fs3d_hold_frame())
++		goto SET_FILTER;
+ 	if (!cur_dispbuf[0] || cur_dispbuf[0] == &vf_local[0]) {
+ 		vf = amvideo_vf_peek();
+ 		if (vf) {
+@@ -5423,7 +5478,24 @@ static int fa_eye_view(int toggle)
+  */
+ #define FA_DEPTH_MAX 64
+ static int fa_depth;
+-module_param(fa_depth, int, 0664);
++static void fs3d_axis_apply(void);
++
++/* emulating, the window is narrowed here by the depth: set it again */
++static int fa_depth_set(const char *val, const struct kernel_param *kp)
++{
++	int ret = param_set_int(val, kp);
++
++	if (!ret && READ_ONCE(fs3d_on))
++		fs3d_axis_apply();
++	return ret;
++}
++
++static const struct kernel_param_ops fa_depth_ops = {
++	.set = fa_depth_set,
++	.get = param_get_int,
++};
++
++module_param_cb(fa_depth, &fa_depth_ops, &fa_depth, 0664);
+ MODULE_PARM_DESC(fa_depth, "frame-alternative 3D: pixels one eye is placed right of the other");
+ 
+ /* how far right the eye shown on a vsync with this toggle goes */
+@@ -5437,6 +5509,204 @@ u32 fa_depth_shift(int toggle)
+ 	eye = fa_eye_view(toggle);
+ 	return eye == (depth > 0) ? abs(depth) : 0;
+ }
++#endif
++
++#ifdef TV_3D_FUNCTION_OPEN
++/*
++ * Frame-sequential 3D emulation: what the video layer does with the shared
++ * state (fs3d.c). Off (the default) none of it runs.
++ */
++/* the 3D type the client set, before the emulation made it alternate */
++static u32 fs3d_client_type;
++/* the video axis the client set, in frame-packed space while emulating */
++static int fs3d_client_axis[4];
++static bool fs3d_client_axis_set;
++
++/*
++ * The GUI's halves swap eyes with the viewer's Invert, as the video's do: the
++ * upper (left) half goes to the eye given by the alternation XOR this.
++ */
++static bool osd_eye_invert;
++module_param(osd_eye_invert, bool, 0664);
++MODULE_PARM_DESC(osd_eye_invert, "frame-sequential 3D: the GUI's upper half on the right eye");
++
++/* the video vsync handler: its own stamp, taken at its entry */
++static void fs3d_tick_isr(void)
++{
++	fs3d_tick_at(av_probe_isr_ns, av_probe_isr_line);
++}
++
++/*
++ * The 3D type the video layer runs while emulating: the alternation is the
++ * output's. The client's frame-packing request for MVC (stock Kodi's
++ * HARDWAREBASED: ENABLE | FA) alternates the views; side by side and top and
++ * bottom alternate their halves; anything else is one picture to both eyes.
++ */
++/*
++ * Left without the client resetting its 3D state (the switch off mid-film, a
++ * leave commit of the driver's own): its frame-packing setup would show the
++ * frame-packed layout on a 2D output. Until the client sets a type (or an
++ * axis) again, the picture stays the left eye's, full screen.
++ */
++static bool fs3d_type_residual, fs3d_axis_residual;
++
++/* the client's frame-packing request for MVC (stock HARDWAREBASED) */
++static bool fs3d_is_fp_request(u32 type)
++{
++	return (type & MODE_3D_ENABLE) && (type & MODE_3D_FA) &&
++	       !(type & (MODE_3D_LR | MODE_3D_TB | MODE_3D_OUT_TB |
++			 MODE_3D_OUT_LR | MODE_3D_TO_2D_MASK));
++}
++
++/* one picture, no frame-packing layout: emulating, or left that way */
++bool fs3d_one_picture(void)
++{
++	return READ_ONCE(fs3d_on) || READ_ONCE(fs3d_type_residual);
++}
++
++static u32 fs3d_effective_type(u32 type)
++{
++	if (!READ_ONCE(fs3d_on)) {
++		if (READ_ONCE(fs3d_type_residual) && fs3d_is_fp_request(type))
++			return MODE_3D_ENABLE | MODE_3D_FA | MODE_3D_TO_2D_L;
++		return type;
++	}
++	if (!(type & MODE_3D_ENABLE) || (type & MODE_3D_OUT_FA_MASK))
++		return type;
++	if (type & MODE_3D_LR)
++		return MODE_3D_ENABLE | MODE_FORCE_3D_FA_LR | MODE_3D_OUT_FA_L_FIRST;
++	if (type & MODE_3D_TB)
++		return MODE_3D_ENABLE | MODE_FORCE_3D_FA_TB | MODE_3D_OUT_FA_L_FIRST;
++	if ((type & MODE_3D_FA) &&
++	    !(type & (MODE_3D_OUT_TB | MODE_3D_OUT_LR | MODE_3D_TO_2D_MASK)))
++		return type | MODE_3D_OUT_FA_L_FIRST;
++	return type;
++}
++
++/* a client's set: kept as given, run as the emulation makes it */
++static u32 fs3d_user_type(u32 type)
++{
++	WRITE_ONCE(fs3d_client_type, type);
++	WRITE_ONCE(fs3d_type_residual, false);
++	return fs3d_effective_type(type);
++}
++
++/*
++ * The one source of the eyes: emulating, the output's phase (the eye on
++ * screen from this vsync and at the next, 0 left); otherwise false, and the
++ * stock toggle decides.
++ */
++static bool fa_eye_source(int *shown, int *next)
++{
++	struct fs3d_phase p;
++
++	if (!amvideo_fs3d_phase(&p))
++		return false;
++	*shown = fs3d_eye(p.k);
++	*next = fs3d_eye((p.k + 1) % p.n);
++	return true;
++}
++
++/*
++ * The toggle for the vsync the registers written now go out at (the next,
++ * with RDMA): the view of that vsync's eye, the right-eye-first swap applied.
++ */
++static bool fs3d_toggle(int *toggle)
++{
++	int shown, next, view;
++
++	if (!fa_eye_source(&shown, &next))
++		return false;
++	view = (is_vsync_rdma_enable() ? next : shown) ^ READ_ONCE(fa_swap_eyes);
++	/* the A frame shows the right view (vd1's second picture) */
++	*toggle = view ? OUT_FA_A_FRAME : OUT_FA_B_FRAME;
++	return true;
++}
++
++/* emulating: the axis in frame-packed space becomes the eye's window */
++static void fs3d_axis_to_window(int *p)
++{
++	int eye[4];
++
++	fs3d_axis_to_eye(p, FS3D_EYE_H, FS3D_FP_BLANK, READ_ONCE(fa_depth), eye);
++	memcpy(p, eye, sizeof(eye));
++}
++
++/* from _set_video_window: the axis a client gives layer 0 */
++void fs3d_axis_store(struct disp_info_s *layer, int *p)
++{
++	if (layer != &glayer_info[0])
++		return;
++	memcpy(fs3d_client_axis, p, sizeof(fs3d_client_axis));
++	WRITE_ONCE(fs3d_client_axis_set, true);
++	WRITE_ONCE(fs3d_axis_residual, false);
++	if (READ_ONCE(fs3d_on))
++		fs3d_axis_to_window(p);
++}
++
++/* the client's axis again, in eye space while emulating */
++static void fs3d_axis_apply(void)
++{
++	int axis[4];
++
++	if (!READ_ONCE(fs3d_client_axis_set))
++		return;
++	memcpy(axis, fs3d_client_axis, sizeof(axis));
++	if (READ_ONCE(fs3d_on) || READ_ONCE(fs3d_axis_residual))
++		fs3d_axis_to_window(axis);
++	_set_video_window_raw(&glayer_info[0], axis);
++}
++
++static void fs3d_type_apply(void)
++{
++	unsigned long flags;
++	u32 type = READ_ONCE(fs3d_client_type);
++
++	spin_lock_irqsave(&process_3d_lock, flags);
++	process_3d_type = fs3d_effective_type(type);
++	if (mvc_flag)
++		process_3d_type |= MODE_3D_MVC;
++	spin_unlock_irqrestore(&process_3d_lock, flags);
++	if (!(process_3d_type & MODE_3D_OUT_FA_MASK))
++		fa_mvc_forget();
++	vd_layer[0].property_changed = true;
++}
++
++/*
++ * The emulation started (rates: the film's), restarted on a new rate (was),
++ * or stopped (rates NULL): the video layer's timing, and on a start or a
++ * stop its 3D type and window.
++ */
++void fs3d_video_follow(const struct fs3d_rates *rates, bool was)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&lock, flags);
++	if (rates) {
++		fs3d_film_num = rates->film_num;
++		fs3d_film_den = rates->film_den;
++	}
++	vsync_pts_inc_set_locked(vsync_rate_num, vsync_rate_den);
++	spin_unlock_irqrestore(&lock, flags);
++	if (rates && was)
++		return;
++	/* left: the client's frame-packing setup stays one picture until reset */
++	WRITE_ONCE(fs3d_type_residual,
++		   !rates && fs3d_is_fp_request(READ_ONCE(fs3d_client_type)));
++	WRITE_ONCE(fs3d_axis_residual,
++		   !rates && READ_ONCE(fs3d_client_axis_set));
++	fs3d_type_apply();
++	fs3d_axis_apply();
++}
++#else
++static void fs3d_tick_isr(void) {}
++
++void fs3d_axis_store(struct disp_info_s *layer, int *p)
++{
++}
++#endif
++
++#ifdef TV_3D_FUNCTION_OPEN
+ 
+ /*
+  * From the interrupt to the frame's first active line leaving the encoder: the
+@@ -5460,22 +5730,28 @@ static void fa_sync_publish(void)
+ #ifndef FIQ_VSYNC
+ 	void (*notify)(void);
+ #endif
+-	int chosen;
++	int chosen, shown;
+ 
+-	if (!(process_3d_type & MODE_3D_OUT_FA_MASK)) {
+-		fa_sync_eye = 2;
+-		return;
++	/* emulating: the glasses' eye is the vsync's place in its group,
++	 * whatever the picture (2D clips, menus, gaps included)
++	 */
++	if (!fa_eye_source(&shown, &chosen)) {
++		if (!(process_3d_type & MODE_3D_OUT_FA_MASK)) {
++			fa_sync_eye = 2;
++			return;
++		}
++		chosen = fa_eye_view(toggle_3d_fa_frame);
++		/* the toggle's registers go out by RDMA at the next vsync: on
++		 * screen from this one is the eye chosen at the last
++		 */
++		shown = is_vsync_rdma_enable() ? fa_sync_eye : chosen;
+ 	}
+-	chosen = fa_eye_view(toggle_3d_fa_frame);
+ 	raw_write_seqcount_begin(&fa_sync_seq);
+ 	fa_sync_vsync = av_probe_vsync;
+ 	/* the first line's time, moved onto the clock NTP does not slew */
+ 	fa_sync_ns = av_probe_isr_ns + fa_first_line_ns() +
+ 		     (ktime_get_raw_fast_ns() - ktime_get_mono_fast_ns());
+-	/* the toggle's registers go out by RDMA at the next vsync: on screen
+-	 * from this one is the eye chosen at the last
+-	 */
+-	fa_sync_shown = is_vsync_rdma_enable() ? fa_sync_eye : chosen;
++	fa_sync_shown = shown;
+ 	fa_sync_eye = chosen;
+ 	raw_write_seqcount_end(&fa_sync_seq);
+ #ifndef FIQ_VSYNC
+@@ -5524,12 +5800,16 @@ int amvideo_get_fa_eye(u32 *gen)
+ 	u32 vsync;
+ 	u64 ns;
+ 	int eye;
++	bool fs3d = READ_ONCE(fs3d_on);
+ 
+-	if (!(process_3d_type & MODE_3D_OUT_FA_MASK))
++	if (!fs3d && !(process_3d_type & MODE_3D_OUT_FA_MASK))
+ 		return -1;
+ 	fa_sync_read(&vsync, &ns, &eye, NULL);
+ 	if (gen)
+ 		*gen = vsync;
++	/* emulating: the GUI's halves follow the viewer's Invert */
++	if (fs3d && (eye == 0 || eye == 1))
++		eye ^= READ_ONCE(osd_eye_invert);
+ 	return eye;
+ }
+ #else
+@@ -5573,6 +5853,7 @@ static irqreturn_t vsync_isr_in(int irq, void *dev_id)
+ void vsync_fisr(void)
+ {
+ 	av_probe_stamp();
++	fs3d_tick_isr();
+ 	lowlatency_vsync_count++;
+ 	atomic_set(&video_inirq_flag, 1);
+ 	vsync_fisr_in();
+@@ -5584,6 +5865,7 @@ static irqreturn_t vsync_isr(int irq, void *dev_id)
+ 	irqreturn_t ret;
+ 
+ 	av_probe_stamp();
++	fs3d_tick_isr();
+ 	if (get_lowlatency_mode())
+ 		put_buffer_proc();
+ 	lowlatency_vsync_count++;
+@@ -6838,7 +7120,7 @@ static long amvideo_ioctl(struct file *file, unsigned int cmd, ulong arg)
+ #if defined(TV_3D_FUNCTION_OPEN) && defined(CONFIG_AMLOGIC_MEDIA_TVIN)
+ 			unsigned int set_3d =
+ 				VFRAME_EVENT_PROVIDER_SET_3D_VFRAME_INTERLEAVE;
+-			unsigned int type = (unsigned int)arg;
++			unsigned int type = fs3d_user_type((unsigned int)arg);
+ 			struct vframe_s *dispbuf = NULL;
+ 			unsigned long flags;
+ 			bool changed = false;
+@@ -8588,6 +8870,7 @@ static ssize_t threedim_mode_store(struct class *cla,
+ 	r = kstrtouint(buf, 0, &type);
+ 	if (r < 0)
+ 		return -EINVAL;
++	type = fs3d_user_type(type);
+ 
+ 	spin_lock_irqsave(&process_3d_lock, flags);
+ 	if (type != process_3d_type) {
+@@ -11134,6 +11417,23 @@ static ssize_t av_probe_show
+ 	      line - isr_line < field_lines / 2)))
+ 		vsync++;
+ 
++#ifdef TV_3D_FUNCTION_OPEN
++	{
++		struct fs3d_snapshot s;
++		int vpos, hpos;
++
++		/* emulating frame packing: the count and line of the virtual
++		 * mode, one vsync per group, then the real count and the place
++		 * in the group
++		 */
++		amvideo_fs3d_snapshot(&s);
++		if (fs3d_snapshot_pos(&s, mono, &vpos, &hpos))
++			return snprintf(buf, 128,
++				"mono %llu vsync %u line %d crc %x real %u k %u\n",
++				mono, s.phase.g, vpos, vpp_crc_result, vsync,
++				s.phase.k);
++	}
++#endif
+ 	return snprintf(buf, 128, "mono %llu vsync %u line %u crc %x\n",
+ 		mono, vsync, line, vpp_crc_result);
+ }
+@@ -14173,10 +14473,8 @@ int vout_notify_callback(struct notifier_block *block, unsigned long cmd,
+ 		spin_lock_irqsave(&lock, flags);
+ 		vinfo = info;
+ 		/* pre-calculate vsync_pts_inc in 90k unit */
+-		vsync_pts_inc = 90000 * vinfo->sync_duration_den /
+-				vinfo->sync_duration_num;
+-		vsync_pts_inc_scale = vinfo->sync_duration_den;
+-		vsync_pts_inc_scale_base = vinfo->sync_duration_num;
++		vsync_pts_inc_set_locked(vinfo->sync_duration_num,
++					 vinfo->sync_duration_den);
+ 		spin_unlock_irqrestore(&lock, flags);
+ 		if (vinfo->name)
+ 			strncpy(new_vmode, vinfo->name, sizeof(new_vmode) - 1);
+@@ -14216,9 +14514,10 @@ void amvideo_vout_rate_changed(u32 num, u32 den)
+ 	if (!num || !den)
+ 		return;
+ 	spin_lock_irqsave(&lock, flags);
+-	vsync_pts_inc = 90000 * den / num;
+-	vsync_pts_inc_scale = den;
+-	vsync_pts_inc_scale_base = num;
++	/* emulating frame packing the real rate is N times the film's, and
++	 * the video layer stays timed by the film's
++	 */
++	vsync_pts_inc_set_locked(num, den);
+ 	spin_unlock_irqrestore(&lock, flags);
+ }
+ EXPORT_SYMBOL(amvideo_vout_rate_changed);
+@@ -14239,10 +14538,8 @@ static void vout_hook(void)
+ 		return;
+ 
+ 	if (vinfo) {
+-		vsync_pts_inc = 90000 * vinfo->sync_duration_den /
+-			vinfo->sync_duration_num;
+-		vsync_pts_inc_scale = vinfo->sync_duration_den;
+-		vsync_pts_inc_scale_base = vinfo->sync_duration_num;
++		vsync_pts_inc_set_locked(vinfo->sync_duration_num,
++					 vinfo->sync_duration_den);
+ 		if (vinfo->name)
+ 			strncpy(old_vmode, vinfo->name, sizeof(old_vmode) - 1);
+ 		if (vinfo->name)
+diff --git a/drivers/media/video_sink/video_func.c b/drivers/media/video_sink/video_func.c
+index c673886..48e84d1 100644
+--- a/drivers/media/video_sink/video_func.c
++++ b/drivers/media/video_sink/video_func.c
+@@ -1081,7 +1081,14 @@ void _set_video_crop(struct disp_info_s *layer, int *p)
+ 	}
+ }
+ 
++/* a client's axis: emulating frame packing, it is in frame-packed space */
+ void _set_video_window(struct disp_info_s *layer, int *p)
++{
++	fs3d_axis_store(layer, p);
++	_set_video_window_raw(layer, p);
++}
++
++void _set_video_window_raw(struct disp_info_s *layer, int *p)
+ {
+ 	int w, h;
+ 	int *parsed = p;
+@@ -2814,7 +2821,11 @@ static int amvideo_early_proc(u8 layer_id)
+ 	hold_line = calc_hold_line();
+ 	do_frame_detect();
+ 
+-	frame_drop_process();
++	/* emulating frame packing: the frame logic, and the clock it advances,
++	 * run once per group, at its last vsync
++	 */
++	if (!fs3d_hold_frame())
++		frame_drop_process();
+ 
+ 	vf = video_vf_peek(0);
+ 
+@@ -2895,7 +2906,12 @@ static int amvideo_early_proc(u8 layer_id)
+ 		amdv_check_format(vf);
+ #endif
+ 
+-	pts_process();
++	if (!fs3d_hold_frame()) {
++		u32 missed = fs3d_take_missed_groups();
++
++		pts_process();
++		pts_process_catch_up(missed);
++	}
+ 	if (atomic_read(&video_unreg_flag))
+ 		return -1;
+ 
+diff --git a/drivers/media/video_sink/video_hw.c b/drivers/media/video_sink/video_hw.c
+index c68a0be..3558bf0 100644
+--- a/drivers/media/video_sink/video_hw.c
++++ b/drivers/media/video_sink/video_hw.c
+@@ -104,6 +104,7 @@
+ #ifdef CONFIG_AMLOGIC_MEDIA_FRC
+ #include <linux/amlogic/media/frc/frc_common.h>
+ #endif
++#include <linux/amlogic/media/video_sink/fs3d.h>
+ 
+ struct video_layer_s vd_layer[MAX_VD_LAYER];
+ struct disp_info_s glayer_info[MAX_VD_LAYER];
+@@ -10829,6 +10830,11 @@ static void is_framepacking_support(struct vframe_s *vf)
+ 	if (!vf)
+ 		return;
+ 
++	/* emulating frame packing (or left it): one picture */
++	if (fs3d_one_picture()) {
++		framepacking_support = 0;
++		return;
++	}
+ 	if ((vf->type & VIDTYPE_MVC) || is_3d_fp_output(process_3d_type)) {
+ 		framepacking_support = g_framepacking_support;
+ 	} else {
+diff --git a/drivers/media/video_sink/video_priv.h b/drivers/media/video_sink/video_priv.h
+index bf2c838..55a81a6 100644
+--- a/drivers/media/video_sink/video_priv.h
++++ b/drivers/media/video_sink/video_priv.h
+@@ -1030,6 +1030,20 @@ void adjust_vpp_filter_parm(struct vpp_frame_par_s *frame_par,
+ struct video_layer_s *get_vd_layer(u8 layer_id);
+ void _set_video_mirror(struct disp_info_s *layer, int mirror);
+ void _set_video_window(struct disp_info_s *layer, int *p);
++void _set_video_window_raw(struct disp_info_s *layer, int *p);
++/* frame-sequential 3D emulation: fs3d.c, and its video-layer side in video.c */
++extern bool fs3d_on;
++void fs3d_tick_at(u64 isr_ns, u32 line);
++bool fs3d_hold_frame(void);
++bool fs3d_one_picture(void);
++u32 fs3d_take_missed_groups(void);
++void pts_process_catch_up(u32 groups);
++void fs3d_axis_store(struct disp_info_s *layer, int *p);
++struct fs3d_rates;
++void fs3d_video_follow(const struct fs3d_rates *rates, bool was);
++struct fs3d_snapshot;
++bool fs3d_snapshot_pos(const struct fs3d_snapshot *s, u64 now, int *vpos,
++		       int *hpos);
+ void _set_video_crop(struct disp_info_s *layer, int *p);
+ struct mosaic_frame_s *get_mosaic_vframe_info(u32 slice);
+ void get_mosaic_axis(void);
+diff --git a/include/linux/amlogic/media/video_sink/fs3d.h b/include/linux/amlogic/media/video_sink/fs3d.h
+new file mode 100644
+index 0000000..5cb463e
+--- /dev/null
++++ b/include/linux/amlogic/media/video_sink/fs3d.h
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
++/*
++ * Frame-sequential 3D emulation: the one state the video layer, the GUI (DRM)
++ * and the HDMI output share. The video layer owns it (video.c); see
++ * fs3d_logic.h for what it computes.
++ */
++#ifndef _FS3D_H_
++#define _FS3D_H_
++
++#include <linux/types.h>
++#include <linux/amlogic/media/video_sink/fs3d_logic.h>
++
++/* what an entry programs, given by the HDMI side when the real mode is set */
++struct fs3d_params {
++	struct fs3d_rates rates;
++	u32 base_vic;
++	char base_name[32];
++	u32 base_hz;		/* the base's own rate, whole Hz as DRM names it */
++	u32 scan_us;		/* the base's time to scan one eye out */
++	u32 line_ns;		/* the base's line time */
++	/* the virtual (frame-packed) mode, as DRM's vblank helper sees it */
++	u32 vtotal_v;
++	u32 htotal_v;
++	u32 clock_v_khz;
++};
++
++/* a consistent copy for readers outside the vsync handlers */
++struct fs3d_snapshot {
++	bool active;
++	struct fs3d_params params;
++	struct fs3d_phase phase;
++};
++
++#ifdef CONFIG_AMLOGIC_MEDIA_VIDEO
++/* start emulating from the next real vsync; and stop */
++void amvideo_fs3d_start(const struct fs3d_params *p);
++void amvideo_fs3d_stop(void);
++bool amvideo_fs3d_active(void);
++/*
++ * Count the real vsync now being serviced, from the DRM vsync handler (the
++ * video one counts it too; the second call for one vsync changes nothing),
++ * and give the phase it leaves. False when not emulating.
++ */
++bool amvideo_fs3d_tick(struct fs3d_phase *out);
++/* the phase as of the last tick, once a vsync was counted; else false */
++bool amvideo_fs3d_phase(struct fs3d_phase *out);
++void amvideo_fs3d_snapshot(struct fs3d_snapshot *out);
++/* the virtual scanout position now (see fs3d_virtual_pos) */
++bool amvideo_fs3d_scanout(int *vpos, int *hpos);
++#else
++static inline void amvideo_fs3d_start(const struct fs3d_params *p) {}
++static inline void amvideo_fs3d_stop(void) {}
++static inline bool amvideo_fs3d_active(void) { return false; }
++static inline bool amvideo_fs3d_tick(struct fs3d_phase *out) { return false; }
++static inline bool amvideo_fs3d_phase(struct fs3d_phase *out) { return false; }
++static inline void amvideo_fs3d_snapshot(struct fs3d_snapshot *out)
++{
++	out->active = false;
++}
++static inline bool amvideo_fs3d_scanout(int *vpos, int *hpos) { return false; }
++#endif
++
++#endif
+diff --git a/include/linux/amlogic/media/video_sink/fs3d_logic.h b/include/linux/amlogic/media/video_sink/fs3d_logic.h
+new file mode 100644
+index 0000000..7dda9dd
+--- /dev/null
++++ b/include/linux/amlogic/media/video_sink/fs3d_logic.h
+@@ -0,0 +1,676 @@
++/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
++/*
++ * Frame-sequential 3D emulation: the arithmetic, apart from the drivers.
++ *
++ * A 2D sink with game VRR is made to show a frame-packed mode it does not
++ * take: the output runs a 2D 1080p base at N times the film rate f, the eyes
++ * alternate on every real vsync, and everything a client reads (DRM vblank
++ * count and time, scanout position, the video layer's timing) runs in the
++ * frame-packed mode's time base: one vsync per group of N real ones, at the
++ * group's first, left-eye, vsync.
++ *
++ * Everything here is pure: no register, no lock, no clock. The drivers feed
++ * it the numbers and keep its state where their locks protect it, and the
++ * same file builds on a host for the unit tests.
++ */
++#ifndef _FS3D_LOGIC_H_
++#define _FS3D_LOGIC_H_
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#include <linux/math64.h>
++#else
++#include <stdint.h>
++#include <stdbool.h>
++typedef uint32_t u32;
++typedef uint64_t u64;
++typedef int64_t s64;
++static inline u64 div_u64(u64 a, u32 b) { return a / b; }
++static inline u64 div64_u64(u64 a, u64 b) { return a / b; }
++static inline u64 div_u64_rem(u64 a, u32 b, u32 *rem)
++{
++	*rem = (u32)(a % b);
++	return a / b;
++}
++static inline u64 div64_u64_rem(u64 a, u64 b, u64 *rem)
++{
++	*rem = a % b;
++	return a / b;
++}
++#define DIV_ROUND_CLOSEST_ULL(x, d) (((x) + (d) / 2) / (d))
++#endif
++
++/* the frame-packed modes emulated: CTA 1080p at these nominal rates */
++#define FS3D_EYE_W	1920
++#define FS3D_EYE_H	1080
++/* frame packing's active space between the two eyes (CTA-861, 1080p) */
++#define FS3D_FP_BLANK	45
++#define FS3D_FP_HEIGHT	(2 * FS3D_EYE_H + FS3D_FP_BLANK)
++
++/* the highest real rate: more would shorten the time each eye is alone */
++#define FS3D_MAX_HZ	120
++
++/*
++ * N, the real vsyncs per film frame: the largest even N whose N x f stays
++ * within 120 Hz (24, 25, 30 fps: 4; 50, 60 fps: 2). 0 when there is none.
++ * The rate is the nominal one; a 1000/1001 film rate takes the same N.
++ */
++static inline u32 fs3d_multiple(u32 nominal_hz)
++{
++	u32 n;
++
++	if (!nominal_hz || nominal_hz > FS3D_MAX_HZ / 2)
++		return 0;
++	n = FS3D_MAX_HZ / nominal_hz;
++	n -= n % 2;
++	return n >= 2 ? n : 0;
++}
++
++/* the bases game VRR can run the 1080p on */
++enum fs3d_base_kind {
++	FS3D_BASE_NONE = 0,
++	FS3D_BASE_FAST,		/* the sink's own 1080p above 120 Hz */
++	FS3D_BASE_120,		/* 1080p120, its 119.88 Hz twin for 1000/1001 */
++	FS3D_BASE_60,		/* 1080p60, its 59.94 Hz twin: for Dolby Vision only */
++};
++
++/* what the sink offers, as the EDID parser and the VRR driver read it */
++struct fs3d_sink {
++	bool has_3d;		/* HDMI 3D present: frame packing is native */
++	u32 vrr_min;		/* game VRR range, Hz; 0 without game VRR */
++	u32 vrr_max;
++	u32 fast_hz;		/* the fast 1080p's rate as DRM names it, 0 if none */
++	bool has_1080p120;
++	bool has_1080p60;
++};
++
++/*
++ * The base for a sink, today's rule: no HDMI 3D, game VRR, and the fast 1080p
++ * where the VRR range reaches its rate, else 1080p120.
++ */
++static inline enum fs3d_base_kind fs3d_pick_base(const struct fs3d_sink *s)
++{
++	if (s->has_3d || !s->vrr_min)
++		return FS3D_BASE_NONE;
++	if (s->fast_hz > FS3D_MAX_HZ && s->vrr_max >= s->fast_hz)
++		return FS3D_BASE_FAST;
++	if (s->has_1080p120)
++		return FS3D_BASE_120;
++	return FS3D_BASE_NONE;
++}
++
++/* the rates one film rate makes on a base */
++struct fs3d_rates {
++	u32 n;			/* real vsyncs per film frame */
++	u32 vrr_rate;		/* the game-VRR rate x100, in the base's units */
++	bool vrr_frac;		/* VRR's own 1000/1001 (a base with no twin) */
++	bool base_frac;		/* the base's 1000/1001 twin (frac_rate_policy) */
++	u32 film_num;		/* the film rate f, num/den Hz; the real one is N x f */
++	u32 film_den;
++};
++
++/*
++ * nominal_hz and frac are the film's: 24 and true for 23.976. On 1080p120 a
++ * 1000/1001 film takes the 119.88 Hz twin, and the VRR rate is in its units
++ * (9600 is 95.904 Hz there); on a fast base there is no twin and VRR carries
++ * the 1000/1001 itself.
++ */
++/* the rates of a film rate at a given N (even, at least 2) */
++static inline bool fs3d_film_rates_n(enum fs3d_base_kind base, u32 nominal_hz,
++				     bool frac, u32 n, struct fs3d_rates *r)
++{
++	if (base == FS3D_BASE_NONE || !nominal_hz || n < 2 || n % 2)
++		return false;
++	r->n = n;
++	r->vrr_rate = n * nominal_hz * 100;
++	r->vrr_frac = base == FS3D_BASE_FAST && frac;
++	r->base_frac = base != FS3D_BASE_FAST && frac;
++	r->film_num = nominal_hz * 1000;
++	r->film_den = frac ? 1001 : 1000;
++	return true;
++}
++
++/* two emulations at the same rates: the same N, VRR rate and film rate */
++static inline bool fs3d_rates_equal(const struct fs3d_rates *a, const struct fs3d_rates *b)
++{
++	return a->n == b->n && a->vrr_rate == b->vrr_rate &&
++	       a->vrr_frac == b->vrr_frac && a->base_frac == b->base_frac &&
++	       a->film_num == b->film_num && a->film_den == b->film_den;
++}
++
++/*
++ * Game VRR on the HDMI side as an emulation at vrr_rate (x100, 1000/1001 of
++ * it if frac) has it: enabled, in game VRR, at that rate. A rate of 0 is no
++ * VRR at all.
++ */
++static inline bool fs3d_vrr_armed(bool enabled, bool game, int duration, bool frac_now,
++				  u32 vrr_rate, bool vrr_frac)
++{
++	if (!vrr_rate)
++		return !enabled;
++	return enabled && game && duration == (int)vrr_rate && frac_now == vrr_frac;
++}
++
++/*
++ * A commit of the emulated mode already running (the same base) changes
++ * nothing only while all it set up still runs: the video sink at the same
++ * rates, and the HDMI side's game VRR still armed at its rate. A TV powered
++ * off and on, or re-syncing, takes VRR down (the output disable) and leaves
++ * the video sink running: its commit enters again, VRR included.
++ */
++static inline bool fs3d_commit_unchanged(bool video_on, bool same_run, bool vrr_armed)
++{
++	return video_on && same_run && vrr_armed;
++}
++
++/*
++ * The picture on screen from a vsync, for a stamp of what the output really
++ * shows (pic_probe). Fed once per real vsync, after the frame logic ran or was
++ * skipped (a dropped pass, or a vsync inside an emulated group), with the pts
++ * of the frame the video layer holds now: what this vsync chose, and rdma: how
++ * this pass's register writes went out (true too for a pass that did not run,
++ * which wrote nothing). Queued to RDMA they go out at the next vsync, so on
++ * screen from this one is what the vsync before chose; written directly, what
++ * this one chose. Nothing chosen before (the
++ * first vsync, or after a stop) shows nothing: 0. Emulating, the frame logic
++ * runs at a group's last vsync only, so the picture changes at a group's first.
++ */
++struct fs3d_pic_track {
++	u32 chosen;
++	bool valid;
++};
++
++static inline u32 fs3d_pic_shown(struct fs3d_pic_track *t, bool rdma, u32 pts)
++{
++	u32 shown = !rdma ? pts : t->valid ? t->chosen : 0;
++
++	t->chosen = pts;
++	t->valid = pts != 0;
++	return shown;
++}
++
++/*
++ * Whether an emulated commit found seamless (the same base, the link kept)
++ * stays so once its colour is decided: not when the format (cs) or depth
++ * (cd) differs from what the link runs, as Dolby Vision's 12-bit 4:2:2 does
++ * from HDR10's 10-bit 4:4:4. The base is then set again, as a plain mode
++ * would be. A commit held between two 3D films keeps the link as it is: the
++ * next film's own commit decides.
++ */
++static inline bool fs3d_still_seamless(bool seamless, bool held, u32 cs_now, u32 cd_now,
++				       u32 cs, u32 cd)
++{
++	if (!seamless || held)
++		return seamless;
++	return cs == cs_now && cd == cd_now;
++}
++
++static inline bool fs3d_film_rates(enum fs3d_base_kind base, u32 nominal_hz,
++				   bool frac, struct fs3d_rates *r)
++{
++	return fs3d_film_rates_n(base, nominal_hz, frac, fs3d_multiple(nominal_hz), r);
++}
++
++/*
++ * Whether the real rate N x f lies in the sink's game-VRR range, on either
++ * base: game VRR outside it is a rate the sink never declared.
++ */
++static inline bool fs3d_in_vrr_range(const struct fs3d_sink *s,
++				     const struct fs3d_rates *r)
++{
++	u32 mhz;
++
++	if (!r->film_den)
++		return false;
++	mhz = (u32)div_u64((u64)r->film_num * r->n * 1000 + r->film_den / 2,
++			   r->film_den);
++	return mhz >= s->vrr_min * 1000 && mhz <= s->vrr_max * 1000;
++}
++
++/*
++ * The rates for a film on a sink with game VRR: today's N (fs3d_multiple)
++ * wherever the sink's range holds N x f, which any VRR sink reaching it
++ * does (a 48-144 Hz TV for every rate). A range starting above it takes a
++ * larger even N inside it, the base's rate not passed; one ending below it
++ * a smaller even N. Only when no even N fits is the film refused.
++ */
++static inline bool fs3d_fit_rates(enum fs3d_base_kind base, u32 nominal_hz,
++				  bool frac, const struct fs3d_sink *s,
++				  u32 base_hz, struct fs3d_rates *r)
++{
++	u32 today = fs3d_multiple(nominal_hz), n;
++
++	if (!today)
++		return false;
++	if (today * nominal_hz <= base_hz &&
++	    fs3d_film_rates_n(base, nominal_hz, frac, today, r) &&
++	    fs3d_in_vrr_range(s, r))
++		return true;
++	for (n = today + 2; n * nominal_hz <= base_hz; n += 2)
++		if (fs3d_film_rates_n(base, nominal_hz, frac, n, r) &&
++		    fs3d_in_vrr_range(s, r))
++			return true;
++	for (n = today - 2; n >= 2; n -= 2)
++		if (n * nominal_hz <= base_hz &&
++		    fs3d_film_rates_n(base, nominal_hz, frac, n, r) &&
++		    fs3d_in_vrr_range(s, r))
++			return true;
++	return false;
++}
++
++/* the most lines a frame the encoder counts (ENCP_VIDEO_MAX_LNCNT, 13 bits) */
++#define FS3D_VRR_MAX_LINES 8192
++
++/*
++ * Whether game VRR can run a base (pixel_khz, h_total, its rate in whole Hz)
++ * at the rates' VRR rate: no faster than the base, and a frame within the
++ * lines the encoder counts, as the VRR driver works them out (the clock
++ * over h_total x rate, 1001/1000 more for VRR's own 1000/1001).
++ */
++static inline bool fs3d_vrr_fits(const struct fs3d_rates *r, u32 pixel_khz,
++				 u32 h_total, u32 base_hz)
++{
++	u64 num = (u64)pixel_khz * 100000, den = (u64)h_total * r->vrr_rate;
++
++	if (!den || r->vrr_rate > base_hz * 100)
++		return false;
++	if (r->vrr_frac) {
++		num *= 1001;
++		den *= 1000;
++	}
++	return div64_u64(num + den - 1, den) <= FS3D_VRR_MAX_LINES;
++}
++
++/* one real vsync's period, ns, rounded: N x f */
++static inline u64 fs3d_period_ns(const struct fs3d_rates *r)
++{
++	u64 num = (u64)r->film_num * r->n;
++
++	if (!num)
++		return 0;
++	return div64_u64((u64)r->film_den * 1000000000ULL + num / 2, num);
++}
++
++/* the base's time to scan one eye out, ns */
++static inline u64 fs3d_scan_ns(u32 v_active, u32 h_total, u32 pixel_khz)
++{
++	if (!pixel_khz)
++		return 0;
++	return div_u64((u64)v_active * h_total * 1000000ULL, pixel_khz);
++}
++
++/* a rate num/den Hz in thousandths, rounded */
++static inline u32 fs3d_milli_hz(u64 num, u32 den)
++{
++	if (!den)
++		return 0;
++	return (u32)div_u64(num * 1000 + den / 2, den);
++}
++
++/*
++ * The lens window: the time a real frame shows one eye alone, after the base
++ * scanned it out, ns. <= 0 leaves the glasses no time: such a base is refused.
++ */
++static inline s64 fs3d_lens_window_ns(u64 period_ns, u32 v_active,
++				      u32 h_total, u32 pixel_khz)
++{
++	if (!pixel_khz)
++		return -1;
++	return (s64)period_ns - (s64)fs3d_scan_ns(v_active, h_total, pixel_khz);
++}
++
++/*
++ * The eye phase, from time. Each vsync handler gives the time its frame
++ * started (the interrupt's stamp less the lines the encoder is past it); the
++ * number of real vsyncs since the last call is that interval over the
++ * programmed period, rounded. Only intervals are used, so a clock that runs a
++ * few ppm apart from the encoder never drifts the count, and a merged or lost
++ * interrupt still advances it by the vsyncs that went by. A second call for
++ * the same vsync (the DRM and video handlers share it, in no fixed order)
++ * changes nothing.
++ */
++struct fs3d_phase {
++	u64 period_ns;		/* one real vsync */
++	u32 n;			/* real vsyncs per group, even */
++	bool started;
++	u64 t_prev;		/* the last counted vsync's frame start */
++	u32 k;			/* its place in the group, 0 the left eye's */
++	u32 g;			/* the group count */
++	u32 real;		/* real vsyncs counted */
++	/*
++	 * Groups' last vsyncs counted since the frame logic last ran: 1 at a
++	 * pick vsync, more when one was lost (an interrupt merged across it,
++	 * or its pass dropped), so the clock can catch the groups up.
++	 */
++	u32 picks;
++};
++
++static inline void fs3d_phase_init(struct fs3d_phase *p, u64 period_ns, u32 n)
++{
++	p->period_ns = period_ns;
++	p->n = n;
++	p->started = false;
++	p->t_prev = 0;
++	p->k = 0;
++	p->g = 0;
++	p->real = 0;
++	p->picks = 0;
++}
++
++/* 1 when t starts a vsync not yet counted, 0 when it is one already counted */
++static inline int fs3d_phase_tick(struct fs3d_phase *p, u64 t)
++{
++	u64 d, steps, at;
++
++	if (!p->period_ns || !p->n)
++		return 0;
++	if (!p->started) {
++		/* the phase origin: the first vsync seen is a group's first */
++		p->started = true;
++		p->t_prev = t;
++		return 1;
++	}
++	if (t <= p->t_prev)
++		return 0;
++	d = t - p->t_prev;
++	if (d < p->period_ns / 2)
++		return 0;
++	steps = div64_u64(d + p->period_ns / 2, p->period_ns);
++	at = p->k + steps;
++	/* the groups' last vsyncs in (k, k + steps] */
++	p->picks += (u32)div_u64(at + 1, p->n) - (p->k == p->n - 1);
++	p->g += (u32)div_u64_rem(at, p->n, &p->k);
++	p->real += (u32)steps;
++	p->t_prev = t;
++	return 1;
++}
++
++/* the frame start of the current group's first vsync */
++static inline u64 fs3d_group_start(const struct fs3d_phase *p)
++{
++	return p->t_prev - (u64)p->k * p->period_ns;
++}
++
++/* the eye of the vsync k of a group: 0 left */
++static inline u32 fs3d_eye(u32 k)
++{
++	return k & 1;
++}
++
++/* the film's frame logic runs at the last vsync of a group, so what it
++ * picks goes out by RDMA at the next group's first
++ */
++static inline bool fs3d_is_pick_vsync(const struct fs3d_phase *p)
++{
++	return p->started && p->k == p->n - 1;
++}
++
++static inline bool fs3d_is_group_start(const struct fs3d_phase *p)
++{
++	return p->started && p->k == 0;
++}
++
++/*
++ * The virtual scanout position at now: how far into the frame-packed frame
++ * the group is, in that mode's lines and pixels (vtotal_v, htotal_v at
++ * clock_khz), so DRM's vblank helper, which converts it back with the virtual
++ * mode's line time, lands on the group's first vsync. A group already started
++ * but not yet counted folds into the one before, as the hardware line counter
++ * does at a vsync not yet serviced.
++ */
++static inline void fs3d_virtual_pos(const struct fs3d_phase *p, u64 now,
++				    u32 vtotal_v, u32 htotal_v, u32 clock_khz,
++				    int *vpos, int *hpos)
++{
++	u64 g0 = fs3d_group_start(p), group = (u64)p->n * p->period_ns;
++	u64 elapsed = now > g0 ? now - g0 : 0, pixels;
++	u32 h;
++
++	if (!htotal_v) {
++		*vpos = 0;
++		*hpos = 0;
++		return;
++	}
++	if (group)
++		div64_u64_rem(elapsed, group, &elapsed);
++	pixels = div_u64(elapsed * clock_khz, 1000000);
++	*vpos = (int)div_u64_rem(pixels, htotal_v, &h);
++	*hpos = (int)h;
++	if (vtotal_v && *vpos >= (int)vtotal_v)
++		*vpos = vtotal_v - 1;
++}
++
++/*
++ * The video axis Kodi gives in frame-packed space (x0 y0 x1 y1, inclusive,
++ * the right eye 1125 lines below the left) as the window both eyes show on
++ * the 1080-line output: the part inside the left eye's region, else the part
++ * inside the right eye's, moved up. 3D depth narrows it by |depth|, so the
++ * eye moved by fa_depth stays on screen (Kodi did that itself in HFR VRR).
++ */
++static inline void fs3d_axis_to_eye(const int in[4], int eye_h, int blank,
++				    int depth, int out[4])
++{
++	int y0 = in[1], y1 = in[3];
++
++	/* the right eye's region (or the space between): moved up */
++	if (y0 >= eye_h) {
++		y0 = y0 >= eye_h + blank ? y0 - (eye_h + blank) : 0;
++		y1 -= eye_h + blank;
++	}
++	if (y1 > eye_h - 1)
++		y1 = eye_h - 1;
++	out[0] = in[0];
++	out[1] = y0;
++	out[2] = in[2] - (depth < 0 ? -depth : depth);
++	out[3] = y1;
++	if (out[2] < out[0])
++		out[2] = out[0];
++	if (out[3] < out[1])
++		out[3] = out[1];
++}
++
++/*
++ * The GUI plane, laid out for the frame-packed mode, on one eye of the 1080
++ * output. A plane over the whole frame-packed height whose source holds both
++ * eyes in the same layout (rows [0, e) and [e + b, 2e + b), scaled alike)
++ * scans out one eye's rows, fa set, the other eye shift rows below; any other
++ * plane is scaled into the eye as it stands, the same on both eyes.
++ */
++struct fs3d_plane {
++	u32 src_y, src_h;
++	u32 dst_y, dst_h;
++	u32 shift;		/* source rows from the first eye to the second */
++	bool fa;
++};
++
++static inline void fs3d_plane_to_eye(u32 src_y, u32 src_h, u32 crtc_y,
++				     u32 crtc_h, u32 eye_h, u32 blank,
++				     struct fs3d_plane *o)
++{
++	u32 h = 2 * eye_h + blank;
++
++	o->src_y = src_y;
++	o->src_h = src_h;
++	o->shift = 0;
++	o->fa = false;
++	if (crtc_y == 0 && crtc_h == h && src_h &&
++	    ((u64)src_h * eye_h) % h == 0 &&
++	    ((u64)src_h * (eye_h + blank)) % h == 0) {
++		o->src_h = (u32)div_u64((u64)src_h * eye_h, h);
++		o->shift = (u32)div_u64((u64)src_h * (eye_h + blank), h);
++		o->dst_y = 0;
++		o->dst_h = eye_h;
++		o->fa = true;
++		return;
++	}
++	o->dst_y = (u32)div_u64((u64)crtc_y * eye_h, h);
++	o->dst_h = (u32)div_u64((u64)crtc_h * eye_h, h);
++	if (!o->dst_h && crtc_h)
++		o->dst_h = 1;
++}
++
++/*
++ * The GUI's frame staged to the group start. A commit stages its RDMA table
++ * (pending); the vsync handler arms it at a group's last vsync, so it goes out
++ * at the next group's first, never while a commit is writing it. A commit that
++ * ends at the group's last vsync (fs3d_is_pick_vsync), or later, has missed
++ * that arming: it waits for the next real vsync before it lets DRM count the
++ * vblank it waits on.
++ */
++static inline bool fs3d_osd_may_arm(const struct fs3d_phase *p, bool pending,
++				    bool writing)
++{
++	return fs3d_is_pick_vsync(p) && pending && !writing;
++}
++
++/*
++ * The frame-packed geometry Kodi commits for a 2D mode (stock
++ * aml_set_drmDevice_active): the second eye below the first, a blank of the
++ * mode's vertical blanking between, twice the lines and the clock.
++ */
++static inline bool fs3d_is_fp_geometry(u32 vdisplay, u32 vtotal, u32 v_active,
++				       u32 v_total)
++{
++	return v_total > v_active &&
++	       vdisplay == 2 * v_active + (v_total - v_active) &&
++	       vtotal == 2 * v_total;
++}
++
++/*
++ * Dolby Vision under the emulation (the owner's decision, 2026-11-24): the
++ * Dolby Vision and HDR pipeline plays the film as it would on the output
++ * mode, its global settings deciding (tone mapping to SDR or HDR10
++ * included); the emulation adds nothing. It only refuses, with a reason a
++ * client can read, when what goes out is Dolby Vision itself (amdv's target
++ * is one of its two tunnels) and the sink cannot take that on the base.
++ * amdv's output modes (dolby_vision.h, checked where it is included).
++ */
++#define FS3D_AMDV_IPT		0
++#define FS3D_AMDV_IPT_TUNNEL	1
++
++/* the sink's Dolby Vision (VSVDB) as the HDMI side reads it */
++struct fs3d_dv_sink {
++	bool dv;		/* a valid Dolby Vision VSVDB */
++	bool ll;		/* it takes the low-latency tunnel */
++	bool std;		/* it takes the standard tunnel */
++	bool over_60;		/* Dolby Vision above 60 Hz (VSVDB v2 parity) */
++};
++
++/* Dolby Vision itself goes out: amdv enabled, its target a tunnel */
++static inline bool fs3d_dv_goes_out(bool enabled, u32 target)
++{
++	return enabled &&
++	       (target == FS3D_AMDV_IPT || target == FS3D_AMDV_IPT_TUNNEL);
++}
++
++/*
++ * The sink takes Dolby Vision on this base: the tunnel amdv uses (ll: low
++ * latency, else the standard one), at the base's rate, and the standard
++ * tunnel only on a CTA timing (it is signalled by the CTA VIC).
++ */
++static inline bool fs3d_dv_takes_base(const struct fs3d_dv_sink *sink, bool ll,
++				      u32 base_hz, bool base_vesa)
++{
++	if (!sink->dv || !(ll ? sink->ll : sink->std))
++		return false;
++	if (base_hz > 60 && !sink->over_60)
++		return false;
++	return ll || !base_vesa;
++}
++
++/*
++ * What the film asks of the base: Dolby Vision itself going out (out), on
++ * the low-latency tunnel or the standard one (ll), to this sink.
++ */
++struct fs3d_dv_need {
++	bool out;
++	bool ll;
++	struct fs3d_dv_sink sink;
++};
++
++/* a base the emulation can run on */
++struct fs3d_base {
++	enum fs3d_base_kind kind;
++	u32 hz;			/* its rate as DRM names it */
++	bool vesa;		/* a VESA timing, not a CTA VIC */
++};
++
++static inline bool fs3d_base_of(const struct fs3d_sink *s, enum fs3d_base_kind kind,
++				struct fs3d_base *b)
++{
++	b->kind = kind;
++	b->vesa = kind == FS3D_BASE_FAST;
++	switch (kind) {
++	case FS3D_BASE_FAST:
++		b->hz = s->fast_hz;
++		return s->fast_hz > FS3D_MAX_HZ && s->vrr_max >= s->fast_hz;
++	case FS3D_BASE_120:
++		b->hz = 120;
++		return s->has_1080p120;
++	case FS3D_BASE_60:
++		b->hz = 60;
++		return s->has_1080p60;
++	default:
++		b->hz = 0;
++		return false;
++	}
++}
++
++/*
++ * The bases to try, in order, at most FS3D_MAX_BASES. Without Dolby Vision
++ * going out, today's one only (fs3d_pick_base). With it, today's first and
++ * then every other the sink lists, fastest first: 1080p120 (a CTA timing,
++ * which the standard tunnel needs), then 1080p60 (Dolby Vision up to 60 Hz
++ * on any VSVDB, the film at N = 2). The caller takes the first whose rates
++ * fit and that carries the Dolby Vision (fs3d_dv_takes_base).
++ */
++#define FS3D_MAX_BASES 3
++static inline int fs3d_bases(const struct fs3d_sink *s, bool dv_out,
++			     struct fs3d_base out[FS3D_MAX_BASES])
++{
++	static const enum fs3d_base_kind order[] = {
++		FS3D_BASE_FAST, FS3D_BASE_120, FS3D_BASE_60,
++	};
++	enum fs3d_base_kind first = fs3d_pick_base(s);
++	unsigned int i;
++	int n = 0;
++
++	if (s->has_3d || !s->vrr_min)
++		return 0;
++	if (first != FS3D_BASE_NONE && fs3d_base_of(s, first, &out[n]))
++		n++;
++	if (!dv_out)
++		return n;
++	for (i = 0; i < sizeof(order) / sizeof(order[0]); i++)
++		if (order[i] != first && fs3d_base_of(s, order[i], &out[n]))
++			n++;
++	return n;
++}
++
++/*
++ * Of the n bases tried (fs3d_bases), the one to use: the first the film runs
++ * on (runs[i]) that also carries the Dolby Vision going out, if any. -1 when
++ * none; *dv_refused then says whether a base ran the film and only the Dolby
++ * Vision kept it out.
++ */
++static inline int fs3d_choose_base(const struct fs3d_base *b, const bool *runs,
++				   int n, const struct fs3d_dv_need *need,
++				   bool *dv_refused)
++{
++	int i;
++
++	*dv_refused = false;
++	for (i = 0; i < n; i++) {
++		if (!runs[i])
++			continue;
++		if (need && need->out &&
++		    !fs3d_dv_takes_base(&need->sink, need->ll, b[i].hz, b[i].vesa)) {
++			*dv_refused = true;
++			continue;
++		}
++		return i;
++	}
++	return -1;
++}
++
++#endif

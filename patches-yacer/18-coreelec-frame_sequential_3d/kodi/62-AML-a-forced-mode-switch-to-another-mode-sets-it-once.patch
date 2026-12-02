@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: a forced mode switch sets the mode once
+
+Box: a playlist going from a 3D film to a 4K HDR10 film set 2160p24 twice,
+87 ms apart, and the TV re-synced twice. Kodi made one call: leaving the
+drivers' 3D is a forced switch (18_60), and a forced switch commits the
+mode, then sets the connector's UPDATE property, which has the driver set
+the mode again. A plain 4K start from the menu is not forced and set it
+once.
+
+The same on one mode name: 23.976 HDR10 to 24 Dolby Vision on 2160p24 was
+set twice, 46 ms apart, with the same 297 MHz clock, 4:2:2 12-bit and VIC 93
+both times, the Dolby Vision VSIF dropped to SDR between them. The driver
+takes a FRAC_RATE_POLICY change as a mode change and sets the clock and the
+colour attributes in that commit.
+
+UPDATE is now sent only for a forced switch that changes neither the mode
+nor the 1000/1001 policy (an HDR or Dolby Vision change alone), where the
+commit sets nothing in the driver, and for every hotplug switch
+(AMLFs3d::UpdateAfterModeSet, tested). A hotplug's own record of the mode
+in use can be stale ("dummy_l" while the connector still reads
+disconnected, a TV that re-synced on its own), and re-reading the
+kernel's mode would not say whether the TV has the link: UPDATE then is
+what had the driver set it again, as before. Whether the mode changes is
+the commit's own test (aml_set_drmDevice_active reports it), not a
+second read of the mode name.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index 8576dca..3778273 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -591,7 +591,11 @@ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::strin
+   }
+ 
+   int fractional_rate = (res.fRefreshRate == floor(res.fRefreshRate)) ? 0 : 1;
+-  ret = aml_set_drmDevice_active(mode, fractional_rate, stereo_mode, _force_mode_switch, true);
++  const bool frac_changes =
++      aml_get_drmProperty("FRAC_RATE_POLICY", DRM_MODE_OBJECT_CONNECTOR) != fractional_rate;
++  bool mode_changes = false;
++  ret = aml_set_drmDevice_active(mode, fractional_rate, stereo_mode, _force_mode_switch, true,
++                                 &mode_changes);
+ 
+   if (ret && _hotplug_mode_switch)
+   {
+@@ -605,7 +609,8 @@ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::strin
+ 
+   if (ret)
+   {
+-    if (_force_mode_switch)
++    if (AMLFs3d::UpdateAfterModeSet(_force_mode_switch, _hotplug_mode_switch, mode_changes,
++                                    frac_changes))
+       set_drmProp(m_connector->connector_id, "UPDATE", DRM_MODE_OBJECT_CONNECTOR, 1, NULL);
+ 
+     aml_set_framebuffer_resolution(res.iWidth, res.iHeight, framebuffer_name);
+@@ -895,14 +900,16 @@ std::string CAMLDRMUtils::aml_get_drmDevice_preferred_mode()
+ }
+ 
+ bool CAMLDRMUtils::aml_set_drmDevice_active(std::string mode, int fractional_rate,
+-  const RenderStereoMode stereo_mode, bool force_mode_switch, bool active)
++  const RenderStereoMode stereo_mode, bool force_mode_switch, bool active, bool* other_mode)
+ {
+   std::unique_lock<CCriticalSection> lock(m_drmSection);
+   bool ret = false;
+   drmModeModeInfoPtr drmDevicemode = NULL;
+   drmModeModeInfo syntheticMode = {};
+-  const bool mode_switch_required =
+-      force_mode_switch || !StringUtils::EqualsNoCase(aml_get_drmDevice_mode(), mode);
++  const bool mode_differs = !StringUtils::EqualsNoCase(aml_get_drmDevice_mode(), mode);
++  if (other_mode)
++    *other_mode = mode_differs;
++  const bool mode_switch_required = force_mode_switch || mode_differs;
+ 
+   if (mode_switch_required)
+   {
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index 60f96c4..c990f79 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -113,8 +113,10 @@ public:
+   void aml_set_drmProperty(std::string name, unsigned int obj_type, std::string value);
+   int aml_get_drmDevice_modes_count(drmModeConnection *connection);
+   std::string aml_get_drmDevice_preferred_mode();
++  //! other_mode, if given: whether the mode asked for is another than the one in use
+   bool aml_set_drmDevice_active(std::string mode, int fractional_rate,
+-    const RenderStereoMode stereo_mode, bool force_mode_switch, bool active);
++    const RenderStereoMode stereo_mode, bool force_mode_switch, bool active,
++    bool* other_mode = nullptr);
+   bool aml_get_drmDevice_connected() const { return m_connection == DRM_MODE_CONNECTED; }
+   void FlipPage(uint32_t fb_id);
+ 
+diff --git a/xbmc/windowing/amlogic/AMLFs3d.h b/xbmc/windowing/amlogic/AMLFs3d.h
+index dde775c..4664ec5 100644
+--- a/xbmc/windowing/amlogic/AMLFs3d.h
++++ b/xbmc/windowing/amlogic/AMLFs3d.h
+@@ -151,6 +151,22 @@ inline bool StereoDoubledOn2D(bool hardwareBased, bool framePacked, int height,
+   return hardwareBased && !framePacked && height == screenHeight * 2 + blanking;
+ }
+ 
++//! A forced mode switch asks the driver to set the mode again (the connector's
++//! UPDATE property) for what the mode name alone does not carry. Where the
++//! commit itself was a full mode set, UPDATE sets the same mode a second time
++//! and the TV re-syncs twice. The commit is one where it sets another mode (a
++//! 3D film's exit to a 2D film's 4K mode), or another 1000/1001 policy on the
++//! same mode: the driver takes a FRAC_RATE_POLICY change as a mode change, and
++//! sets the clock and the colour attributes (Dolby Vision's 4:2:2 12-bit) in
++//! it (box: 23.976 HDR10 to 24 Dolby Vision on 2160p24, two identical
++//! 297 MHz mode sets). Only a forced switch that changes neither is UPDATE's,
++//! and every hotplug switch: Kodi's record of the mode in use is not the
++//! output's after a TV re-synced, so the link is always set again then.
++inline bool UpdateAfterModeSet(bool forced, bool hotplug, bool modeChanged, bool fracChanged)
++{
++  return forced && (hotplug || (!modeChanged && !fracChanged));
++}
++
+ //! A GUI surface's size
+ struct Size
+ {

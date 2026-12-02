@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 15:00:00 -0500
+Subject: [PATCH] DemuxDualLayer: a paired unit's data comes from the packet store
+
+Joining a Dolby Vision base and enhancement layer into one unit replaced
+the base layer's data with a buffer of its own from malloc. Packet data
+now comes from the packet store while a demuxer is open and is freed
+through it: the joined buffer is taken and the old one given back the
+same way, so the unit lives where the rest of the queue does and its
+data is not handed to the wrong allocator when it is freed.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDualLayer.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDualLayer.cpp
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDualLayer.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDualLayer.cpp
+@@ -10,7 +10,6 @@
+ #include "DVDDemux.h"
+ #include "DVDDemuxUtils.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+-#include "utils/MemUtils.h"
+ #include "utils/log.h"
+ 
+ extern "C"
+@@ -49,8 +48,7 @@ bool HasEnhancementLayer(const std::map<int, CDemuxStream*>& streams)
+ bool Join(DemuxPacket& packet, const DemuxPacket& tail, int gap)
+ {
+   const int size = packet.iSize + gap + tail.iSize;
+-  auto* data =
+-      static_cast<uint8_t*>(KODI::MEMORY::AlignedMalloc(size + AV_INPUT_BUFFER_PADDING_SIZE, 16));
++  uint8_t* data = CDVDDemuxUtils::AllocatePacketData(size + AV_INPUT_BUFFER_PADDING_SIZE);
+   if (!data)
+     return false;
+ 
+@@ -58,7 +56,7 @@ bool Join(DemuxPacket& packet, const DemuxPacket& tail, int gap)
+   std::memset(data + packet.iSize, 0, gap);
+   std::memcpy(data + packet.iSize + gap, tail.pData, tail.iSize);
+   std::memset(data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+-  KODI::MEMORY::AlignedFree(packet.pData);
++  CDVDDemuxUtils::FreePacketData(packet.pData);
+   packet.pData = data;
+   return true;
+ }

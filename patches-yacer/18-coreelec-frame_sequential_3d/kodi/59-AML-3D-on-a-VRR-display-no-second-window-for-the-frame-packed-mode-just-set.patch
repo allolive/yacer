@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, no second window for the
+ frame-packed mode just set
+
+On the box a 3D film's start set its mode twice: once at entry, and again
+2.5 s later when the renderer asked for the same frame-packed resolution
+once the film's rate was known. 18_53 compares the mode in use as frame
+packing while the drivers emulate, but the mode reads back from the
+drivers at its 2D height (1080), against the frame-packed resolution's
+2205, so the window was made again and the mode committed again.
+
+While the drivers emulate a frame-packed mode of the same screen size, the
+mode in use is compared at the frame-packed resolution's size too, so the
+renderer's request finds it already set.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index b2228fd..0892f23 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -153,6 +153,14 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+   {
+     current_resolution.dwFlags |= D3DPRESENTFLAG_MODE3DFP;
+     current_resolution.iBlanking = res.iBlanking;
++    // and of its frame-packed size: the mode reads back as its 2D height
++    if ((res.dwFlags & D3DPRESENTFLAG_MODE3DFP) &&
++        res.iScreenWidth == current_resolution.iScreenWidth &&
++        res.iScreenHeight == current_resolution.iScreenHeight)
++    {
++      current_resolution.iWidth = res.iWidth;
++      current_resolution.iHeight = res.iHeight;
++    }
+   }
+ 
+   const std::string new_hdrStr = CStreamDetails::HdrTypeToString(hdrType);

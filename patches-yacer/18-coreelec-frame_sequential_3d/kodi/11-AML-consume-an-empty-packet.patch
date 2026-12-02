@@ -16,8 +16,9 @@ returned error" without end. Mid-film the same packet would freeze the
 picture.
 
 An empty packet is now consumed, as the FFmpeg codec does
-(CDVDVideoCodecFFmpeg::AddData). Since 18_01 every 3D Blu-ray goes through
-the MVC demuxer on a display that can show it, 2D playback included.
+(CDVDVideoCodecFFmpeg::AddData). Every 3D Blu-ray goes through the MVC
+demuxer on a display that can show it (HDMI 3D, or 3D on a VRR display),
+2D playback included.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---

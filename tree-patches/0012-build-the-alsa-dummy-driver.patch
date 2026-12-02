@@ -1,0 +1,27 @@
+Build the ALSA dummy driver
+
+snd-dummy, as a module: the yacer sync engine loads it with id=YSE as the
+card its ALSA device is named after (cards.Dummy), and never opens its
+PCMs. It needs only SND_PCM, which is built in. (The loopback, snd-aloop,
+is no longer built: Virtual Sound reads Kodi's stream from the engine.)
+
+SND_DRIVERS only gates the generic drivers; the others it uncovers stay off.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+--- a/projects/Amlogic-ce/devices/Amlogic-no/linux/linux.aarch64.conf
++++ b/projects/Amlogic-ce/devices/Amlogic-no/linux/linux.aarch64.conf
+@@ -4535,7 +4535,12 @@
+ CONFIG_SND_CTL_FAST_LOOKUP=y
+ # CONFIG_SND_DEBUG is not set
+ # CONFIG_SND_SEQUENCER is not set
+-# CONFIG_SND_DRIVERS is not set
++CONFIG_SND_DRIVERS=y
++CONFIG_SND_DUMMY=m
++# CONFIG_SND_ALOOP is not set
++# CONFIG_SND_MTPAV is not set
++# CONFIG_SND_SERIAL_U16550 is not set
++# CONFIG_SND_MPU401 is not set
+ # CONFIG_SND_PCI is not set
+ 
+ #

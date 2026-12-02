@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 +0100
+Subject: [PATCH] AESinkALSA: the sync engine's renderer decodes while it renders
+
+While Virtual Sound renders behind the sync engine it decodes TrueHD, E-AC-3,
+AC-3 and the DTS family itself and needs them as bitstreams (objects, the
+full stream), whatever Kodi's passthrough settings say: those describe what
+the receiver gets, and stay as the user set them. With Virtual Sound off they
+are obeyed exactly as before. A bitstream it does not decode reaches it as
+PCM while it renders (Kodi decodes it), as Virtual Sound has always taken
+those formats.
+
+The engine publishes what its renderer decodes in /run/yse/renderer (bits over
+IEC958_mode_codec, 0 while nothing renders, a generation after each change),
+which Kodi maps read-only. The ALSA sink answers CAESinkFactory's renderer
+questions from it for devices on CARD=YSE. Reading it per decoded frame costs
+a load once mapped, and an open at most once a second before.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index 7823d30..0a37775 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -183,6 +183,19 @@ void CAESinkALSA::Register()
+   entry.createFunc = CAESinkALSA::Create;
+   entry.enumerateFunc = CAESinkALSA::EnumerateDevicesEx;
+   entry.cleanupFunc = CAESinkALSA::Cleanup;
++#if defined(HAS_LIBAMCODEC)
++  // the sync engine's device takes what its renderer decodes (Virtual Sound)
++  static_assert(static_cast<int>(AMLSyncEngine::Take::NONE) == static_cast<int>(AE::RendererTake::NONE) &&
++                static_cast<int>(AMLSyncEngine::Take::DECODES) == static_cast<int>(AE::RendererTake::DECODES) &&
++                static_cast<int>(AMLSyncEngine::Take::REFUSES) == static_cast<int>(AE::RendererTake::REFUSES));
++  entry.rendererDecodesFunc = [](const std::string& device, const AEAudioFormat& format)
++  {
++    return static_cast<AE::RendererTake>(
++        AMLSyncEngine::RendererTakes(device, format.m_streamInfo.m_type));
++  };
++  entry.rendererGenerationFunc = []
++  { return AMLSyncEngine::CRendererState::GetInstance().Generation(); };
++#endif
+   AE::CAESinkFactory::RegisterSink(entry);
+ }
+ 
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 99546b7..2d2116f 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -12,6 +12,7 @@
+ #include <cerrno>
+ #include <cmath>
+ #include <cstring>
++#include <ctime>
+ 
+ #include <fcntl.h>
+ #include <sys/mman.h>
+@@ -110,6 +111,113 @@ uint32_t DisplayModeId(int width, int height, float refreshRate, uint32_t flags)
+   return h ? h : 1;
+ }
+ 
++bool IsBitstream(Codec codec)
++{
++  switch (codec)
++  {
++    case CODEC_DOLBY_DIGITAL:
++    case CODEC_DTS:
++    case CODEC_DD_PLUS:
++    case CODEC_DTS_HD:
++    case CODEC_TRUEHD:
++    case CODEC_DTS_HD_MA:
++      return true;
++    default:
++      return false;
++  }
++}
++
++CRendererState& CRendererState::GetInstance()
++{
++  static CRendererState state;
++  return state;
++}
++
++CRendererState::~CRendererState()
++{
++  if (const RendererPage* page = m_page.load())
++    munmap(const_cast<RendererPage*>(page), sizeof(RendererPage));
++}
++
++const RendererPage* CRendererState::Map()
++{
++  if (const RendererPage* page = m_page.load(std::memory_order_acquire))
++    return page;
++  std::unique_lock lock(m_mapLock, std::try_to_lock);
++  if (!lock.owns_lock())
++    return nullptr;
++  if (const RendererPage* page = m_page.load(std::memory_order_acquire))
++    return page;
++  struct timespec now;
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  const int64_t nowNs = int64_t{now.tv_sec} * 1000000000 + now.tv_nsec;
++  if (nowNs < m_nextTryNs)
++    return nullptr;
++  m_nextTryNs = nowNs + 1000000000;
++  const int fd = open(m_path.c_str(), O_RDONLY | O_CLOEXEC);
++  if (fd < 0)
++    return nullptr;
++  struct stat st = {};
++  void* map = MAP_FAILED;
++  if (fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= sizeof(RendererPage))
++    map = mmap(nullptr, sizeof(RendererPage), PROT_READ, MAP_SHARED, fd, 0);
++  close(fd);
++  if (map == MAP_FAILED)
++    return nullptr;
++  const auto* page = static_cast<const RendererPage*>(map);
++  if (__atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) != RENDERER_MAGIC || page->proto != PROTO)
++  {
++    munmap(map, sizeof(RendererPage));
++    return nullptr;
++  }
++  m_page.store(page, std::memory_order_release);
++  CLog::Log(LOGINFO, "AMLSyncEngine: renderer state {} mapped", m_path);
++  return page;
++}
++
++unsigned int CRendererState::Generation()
++{
++  const RendererPage* page = Map();
++  // the page appearing is a change too: 0 is never a mapped page's answer
++  return page ? __atomic_load_n(&page->generation, __ATOMIC_ACQUIRE) * 2u + 1u : 0u;
++}
++
++bool CRendererState::Decodes(Codec codec)
++{
++  const RendererPage* page = Map();
++  if (!page || !IsBitstream(codec))
++    return false;
++  return (__atomic_load_n(&page->codecs, __ATOMIC_ACQUIRE) >> codec) & 1u;
++}
++
++bool CRendererState::Renders()
++{
++  const RendererPage* page = Map();
++  return page && __atomic_load_n(&page->codecs, __ATOMIC_ACQUIRE) != 0;
++}
++
++Take RendererTakes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type)
++{
++  if (!IsEngineDevice(device) || !state.Renders())
++    return Take::NONE;
++  return state.Decodes(CodecFor(type, true, 0)) ? Take::DECODES : Take::REFUSES;
++}
++
++Take RendererTakes(const std::string& device, CAEStreamInfo::DataType type)
++{
++  return RendererTakes(CRendererState::GetInstance(), device, type);
++}
++
++bool RendererDecodes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type)
++{
++  return IsEngineDevice(device) && state.Decodes(CodecFor(type, true, 0));
++}
++
++bool RendererDecodes(const std::string& device, CAEStreamInfo::DataType type)
++{
++  return RendererDecodes(CRendererState::GetInstance(), device, type);
++}
++
+ CPageWriter& CPageWriter::GetInstance()
+ {
+   static CPageWriter writer;
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index f1ac96c..6fe4ae4 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -15,6 +15,7 @@
+ #include <mutex>
+ #include <optional>
+ #include <string>
++#include <utility>
+ 
+ //! \brief What Kodi tells the sync engine: an ALSA card, "YSE", whose one
+ //! device carries every output mode (PCM, bitstream, Virtual Sound) to the AML
+@@ -136,6 +137,73 @@ std::optional<double> DeltaNs(const Picture& p);
+ //! \brief An id per display mode (the engine keeps δ per mode).
+ uint32_t DisplayModeId(int width, int height, float refreshRate, uint32_t flags);
+ 
++//! \brief What the renderer behind the engine (Virtual Sound) decodes now: the
++//! engine writes it, Kodi reads it. Kodi's passthrough settings describe what
++//! a receiver is sent; while Virtual Sound renders, it takes these bitstreams
++//! whatever they say, and with it off they are obeyed as they stand.
++//! A page the engine creates and never removes, mapped read-only here: bits
++//! over Codec, 0 while nothing renders; the generation is written after them.
++constexpr const char* RENDERER_PATH = "/run/yse/renderer";
++constexpr uint32_t RENDERER_MAGIC = 0x31525359; // "YSR1"
++
++struct RendererPage
++{
++  uint32_t magic;
++  uint32_t proto;
++  uint32_t generation; //!< moves after every change of codecs (release)
++  uint32_t codecs; //!< 1 << Codec for each bitstream the renderer decodes
++};
++static_assert(sizeof(RendererPage) == 16, "four 32-bit words");
++
++//! \brief Whether a codec is a bitstream (PCM is never "decoded" by anyone).
++bool IsBitstream(Codec codec);
++
++class CRendererState
++{
++public:
++  static CRendererState& GetInstance();
++  explicit CRendererState(std::string path = RENDERER_PATH) : m_path(std::move(path)) {}
++  ~CRendererState();
++  CRendererState(const CRendererState&) = delete;
++  CRendererState& operator=(const CRendererState&) = delete;
++
++  //! \brief Whether the renderer decodes this bitstream now.
++  bool Decodes(Codec codec);
++  //! \brief Whether a renderer renders now (it decodes anything at all).
++  bool Renders();
++  //! \brief Moves whenever that changes; read on every decoded audio frame, so
++  //! it costs a load once the page is mapped, and an open at most once a
++  //! second before.
++  unsigned int Generation();
++
++private:
++  const RendererPage* Map();
++
++  const std::string m_path;
++  std::atomic<const RendererPage*> m_page{nullptr};
++  std::mutex m_mapLock;
++  int64_t m_nextTryNs = 0;
++};
++
++//! \brief The ALSA sink's answer to CAESinkFactory::RendererDecodes: the
++//! engine's device, and a bitstream its renderer decodes now.
++bool RendererDecodes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type);
++bool RendererDecodes(const std::string& device, CAEStreamInfo::DataType type);
++//! \brief What the engine's device does with a bitstream now: nothing renders
++//! (Kodi's passthrough settings decide), the renderer decodes it (passed
++//! through whatever they say), or it renders and does not decode it (Kodi
++//! decodes it and the renderer takes the PCM, as Virtual Sound has always
++//! taken the formats it does not decode). CAESinkFactory's RendererTake,
++//! value for value.
++enum class Take
++{
++  NONE = 0,
++  DECODES = 1,
++  REFUSES = 2,
++};
++Take RendererTakes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type);
++Take RendererTakes(const std::string& device, CAEStreamInfo::DataType type);
++
+ class CPageWriter
+ {
+ public:

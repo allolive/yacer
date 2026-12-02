@@ -1,0 +1,136 @@
+#!/bin/sh
+# yse-kodi-devices: once per profile, Kodi's audio and passthrough devices
+# move to the sync engine's device: from the AML card's own devices (Kodi's
+# "ALSA:@" included, ALSA's default before it was the engine's: the AML
+# card), from the Virtual Sound loopback,
+# or from Kodi's default. The devices the CoreELEC settings add-on keeps move
+# the same way: at every Kodi start it sets Kodi's device to the one it
+# remembers (<default_audio_device>), taken from its own option when the user
+# chose one (<restore_audio_device>). The engine's device is written as its
+# id alone: Kodi's name for it changes (it is the AML card's while the core
+# is down), and a stored name that no longer matches takes Kodi to its
+# default device. Only those values; no other setting is touched. Done once: a device chosen
+# afterwards (the AML card again, say) stays. Before Kodi starts, so Kodi
+# reads the result.
+#
+# "yse-kodi-devices trim", once on its own marker (yse-trim-setting.service,
+# before the engine's core and Kodi): "Audio PLL trimming"
+# (coreelec.amlogic.audiopll) turned off before the update stays off. An
+# image without the setting had Kodi drop it from guisettings.xml at its
+# first save; the copy the device step made before that
+# (guisettings.xml.yse-bak) still holds it. Off, it goes back into
+# guisettings.xml for Kodi, and into the engine's flag, which the core reads
+# at its start. YSE_TRIM is for tests.
+#
+# "yse-kodi-devices name", once on its own marker, after the device step:
+# ALSA's default is the engine's device now ("Default (YSE, HDMI)"), and the
+# AML card's analog output is listed by its own name ("AML-AUGESOUND, PCM",
+# sysdefault:CARD=AMLAUGESOUND), no longer as Kodi's "Default
+# (AML-AUGESOUND Analog)" ("ALSA:@"). A main device still on that one was
+# chosen after the device step (which moved it to the engine): it stays on
+# the analog output, as its id alone, which Kodi names as it lists it at its
+# start. The same for the devices the CoreELEC settings add-on keeps. The
+# engine's own device needs nothing: Kodi finds it by its id at its start
+# and stores it under its new name ("YSE, HDMI", one line) itself.
+U=${YSE_USERDATA:-/storage/.kodi/userdata}
+G=$U/guisettings.xml
+CE=$U/addon_data/service.coreelec.settings/oe_settings.xml
+DONE=$U/.yse-devices
+TRIMDONE=$U/.yse-trim-setting
+TRIM=${YSE_TRIM:-/storage/.config/yse-trim}
+NAMEDONE=$U/.yse-device-name
+YSE="ALSA:hdmi:CARD=YSE,DEV=0"
+ANALOG="ALSA:sysdefault:CARD=AMLAUGESOUND"
+PLL=coreelec.amlogic.audiopll
+
+if [ "$1" = trim ]; then
+  [ -f "$TRIMDONE" ] && exit 0
+  # Kodi's file first (it keeps the setting now), else the copy from before
+  line=$(grep -m1 "id=\"$PLL\"" "$G" 2>/dev/null)
+  [ -n "$line" ] || line=$(grep -m1 "id=\"$PLL\"" "$G.yse-bak" 2>/dev/null)
+  case "$line" in
+    *">false</setting>"*)
+      mkdir -p "${TRIM%/*}"
+      echo off > "$TRIM"
+      [ -f "$G" ] && ! grep -q "id=\"$PLL\"" "$G" &&
+        sed -i "s|<settings version=\"2\">|&\n    <setting id=\"$PLL\">false</setting>|" "$G"
+      echo "yse: Audio PLL trimming stays off, as it was set before the update" ;;
+  esac
+  touch "$TRIMDONE"
+  exit 0
+fi
+
+if [ "$1" = name ]; then
+  [ -f "$NAMEDONE" ] && exit 0
+  # Kodi's old default, "ALSA:@" with or without its label
+  if [ -f "$G" ] && grep -q '<setting id="audiooutput.audiodevice">ALSA:@\(|[^<]*\)\{0,1\}</setting>' "$G"; then
+    sed -i "s#<setting id=\"audiooutput.audiodevice\">ALSA:@\(|[^<]*\)\{0,1\}</setting>#<setting id=\"audiooutput.audiodevice\">$ANALOG</setting>#" "$G"
+    echo "yse: Kodi's audio device stays on the AML card's analog output, now listed as itself"
+  fi
+  if [ -f "$CE" ]; then
+    for tag in default_audio_device restore_audio_device; do
+      if grep -q "<$tag>ALSA:@\(|[^<]*\)\{0,1\}</$tag>" "$CE"; then
+        sed -i "s#<$tag>ALSA:@\(|[^<]*\)\{0,1\}</$tag>#<$tag>$ANALOG</$tag>#" "$CE"
+        echo "yse: CoreELEC's $tag stays on the AML card's analog output"
+      fi
+    done
+  fi
+  touch "$NAMEDONE"
+  exit 0
+fi
+
+[ -f "$DONE" ] && exit 0
+
+# a device that is the AML card's own, Kodi's "ALSA:@" (the AML card before
+# ALSA's default was the engine's), the loopback, or nothing chosen: the
+# engine's from now on
+moves() {
+  case "$1" in
+    ""|ALSA:@|"ALSA:@|"*|*CARD=AMLAUGESOUND*|*CARD=Loopback*) return 0 ;;
+  esac
+  return 1
+}
+
+if [ -f "$CE" ]; then
+  [ -f "$CE.yse-bak" ] || cp "$CE" "$CE.yse-bak"
+  remembered=$(sed -n 's|.*<default_audio_device>\([^<]*\)</default_audio_device>.*|\1|p' "$CE" | head -n1)
+  if grep -q "<default_audio_device>" "$CE" && moves "$remembered"; then
+    sed -i "s|<default_audio_device>[^<]*</default_audio_device>|<default_audio_device>$YSE</default_audio_device>|" "$CE"
+    echo "yse: CoreELEC's remembered audio device is the sync engine's (was '$remembered')"
+  fi
+  # its option: only a device the user chose that is the AML card's or the
+  # loopback (left empty, "Auto-detect", it stays so: the remembered one counts)
+  chosen=$(sed -n 's|.*<restore_audio_device>\([^<]*\)</restore_audio_device>.*|\1|p' "$CE" | head -n1)
+  if [ -n "$chosen" ] && moves "$chosen"; then
+    sed -i "s|<restore_audio_device>[^<]*</restore_audio_device>|<restore_audio_device>$YSE</restore_audio_device>|" "$CE"
+    echo "yse: CoreELEC's chosen restore device is the sync engine's (was '$chosen')"
+  fi
+fi
+
+if [ ! -f "$G" ]; then
+  # a fresh profile: the image's own defaults name the device
+  touch "$DONE"
+  exit 0
+fi
+cp "$G" "$G.yse-bak"
+for id in audiooutput.audiodevice audiooutput.passthroughdevice; do
+  line=$(grep -m1 "id=\"$id\"" "$G")
+  value=$(echo "$line" | sed -n 's|.*>\([^<]*\)</setting>.*|\1|p')
+  case "$line" in
+    "")
+      # not in the file: Kodi's default; written out
+      sed -i "s|<settings version=\"2\">|&\n    <setting id=\"$id\">$YSE</setting>|" "$G" ;;
+    *'default="true"'*|*"/>"*)
+      sed -i "s|<setting id=\"$id\"[^>]*/>|<setting id=\"$id\">$YSE</setting>|; s|<setting id=\"$id\"[^>]*>[^<]*</setting>|<setting id=\"$id\">$YSE</setting>|" "$G" ;;
+    *)
+      if moves "$value"; then
+        sed -i "s|<setting id=\"$id\"[^>]*>[^<]*</setting>|<setting id=\"$id\">$YSE</setting>|" "$G"
+      fi ;;
+  esac
+done
+if grep -q "id=\"audiooutput.audiodevice\">$YSE<" "$G" && grep -q "id=\"audiooutput.passthroughdevice\">$YSE<" "$G"; then
+  echo "yse: Kodi's audio and passthrough devices are the sync engine's"
+else
+  echo "yse: Kodi's devices kept as the user chose them: $(grep -E 'audiooutput\.(audio|passthrough)device' "$G" | tr -s ' ')"
+fi
+touch "$DONE"

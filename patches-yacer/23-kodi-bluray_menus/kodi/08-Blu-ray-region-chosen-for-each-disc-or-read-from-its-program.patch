@@ -37,11 +37,11 @@ file comes from the 3D depth patches of this tree, which put it there.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index fcee2652a2..e484e4d04c 100644
+index 4766d9a..7aaa286 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -22781,6 +22781,25 @@ msgctxt "#60130"
- msgid "3D subtitle depth"
+@@ -22797,6 +22797,25 @@ msgctxt "#36511"
+ msgid "Checkerboard"
  msgstr ""
  
 +#. Line of a Blu-ray's playback choices that picks the region the disc plays as; {0:s} is the region
@@ -63,11 +63,11 @@ index fcee2652a2..e484e4d04c 100644
 +msgid "Blu-ray region"
 +msgstr ""
 +
- #. Notification when Active 3D starts: the film's frame rate, the refresh it plays at and the base mode's
- #: xbmc/windowing/amlogic/AMLDisplay.cpp
- msgctxt "#60113"
+ #empty strings from id 36512 to 36519
+ #end of reserved strings for 3d modes
+ 
 diff --git a/xbmc/ContextMenuManager.cpp b/xbmc/ContextMenuManager.cpp
-index 14555ee39c..bbfa4c2a9a 100644
+index 14555ee..bbfa4c2 100644
 --- a/xbmc/ContextMenuManager.cpp
 +++ b/xbmc/ContextMenuManager.cpp
 @@ -97,6 +97,7 @@ void CContextMenuManager::Init()
@@ -79,7 +79,7 @@ index 14555ee39c..bbfa4c2a9a 100644
        std::make_shared<CONTEXTMENU::CEjectDisk>(),
        std::make_shared<CONTEXTMENU::CEjectDrive>(),
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
-index 358197dcd5..00da800f08 100644
+index c55c919..69a63fe 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 @@ -26,6 +26,7 @@
@@ -98,7 +98,7 @@ index 358197dcd5..00da800f08 100644
  #include <vector>
  
  #include <libbluray/bluray-version.h>
-@@ -317,6 +319,8 @@ bool CDVDInputStreamBluray::Open()
+@@ -322,6 +324,8 @@ bool CDVDInputStreamBluray::Open()
      return false;
    }
  
@@ -107,7 +107,7 @@ index 358197dcd5..00da800f08 100644
    if (disc_info->bluray_detected)
    {
  #if (BLURAY_VERSION > BLURAY_VERSION_CODE(1,0,0))
-@@ -2009,6 +2013,126 @@ int CDVDInputStreamBluray::BaseClip() const
+@@ -2054,6 +2058,126 @@ int CDVDInputStreamBluray::BaseClip() const
    return m_clip && m_titleInfo ? static_cast<int>(m_clip - m_titleInfo->clips) : -1;
  }
  
@@ -235,10 +235,10 @@ index 358197dcd5..00da800f08 100644
  {
    int region = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_BLURAY_PLAYERREGION);
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
-index e884f40a53..928aaa3223 100644
+index af35431..5cc9740 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
-@@ -306,6 +306,8 @@ protected:
+@@ -309,6 +309,8 @@ protected:
    private:
      bool OpenStream(CFileItem &item);
      void SetupPlayerSettings();
@@ -248,7 +248,7 @@ index e884f40a53..928aaa3223 100644
      void FreeClipInfo();
      void HoldClipStart(const uint8_t* buf, int size);
 diff --git a/xbmc/filesystem/DiscDirectoryHelper.cpp b/xbmc/filesystem/DiscDirectoryHelper.cpp
-index aa6e48991a..09146a0511 100644
+index aa6e489..09146a0 100644
 --- a/xbmc/filesystem/DiscDirectoryHelper.cpp
 +++ b/xbmc/filesystem/DiscDirectoryHelper.cpp
 @@ -26,6 +26,7 @@
@@ -296,7 +296,7 @@ index aa6e48991a..09146a0511 100644
            break;
 diff --git a/xbmc/video/BlurayRegion.cpp b/xbmc/video/BlurayRegion.cpp
 new file mode 100644
-index 0000000000..37fa0c7633
+index 0000000..37fa0c7
 --- /dev/null
 +++ b/xbmc/video/BlurayRegion.cpp
 @@ -0,0 +1,100 @@
@@ -402,7 +402,7 @@ index 0000000000..37fa0c7633
 +}
 diff --git a/xbmc/video/BlurayRegion.h b/xbmc/video/BlurayRegion.h
 new file mode 100644
-index 0000000000..0553e1e558
+index 0000000..0553e1e
 --- /dev/null
 +++ b/xbmc/video/BlurayRegion.h
 @@ -0,0 +1,35 @@
@@ -442,7 +442,7 @@ index 0000000000..0553e1e558
 +  static bool Pick(const std::string& disc);
 +};
 diff --git a/xbmc/video/CMakeLists.txt b/xbmc/video/CMakeLists.txt
-index 3561c5fe67..a17e404135 100644
+index 8b85216..8a637a2 100644
 --- a/xbmc/video/CMakeLists.txt
 +++ b/xbmc/video/CMakeLists.txt
 @@ -1,4 +1,5 @@
@@ -451,7 +451,7 @@ index 3561c5fe67..a17e404135 100644
              ContextMenus.cpp
              FilenameAttributes.cpp
              FilmFile.cpp
-@@ -27,6 +28,7 @@ set(SOURCES Bookmark.cpp
+@@ -26,6 +27,7 @@ set(SOURCES Bookmark.cpp
              ViewModeSettings.cpp)
  
  set(HEADERS Bookmark.h
@@ -460,7 +460,7 @@ index 3561c5fe67..a17e404135 100644
              Episode.h
              FilenameAttributes.h
 diff --git a/xbmc/video/ContextMenus.cpp b/xbmc/video/ContextMenus.cpp
-index 29700d8a47..3f1cbde829 100644
+index 29700d8..3f1cbde 100644
 --- a/xbmc/video/ContextMenus.cpp
 +++ b/xbmc/video/ContextMenus.cpp
 @@ -23,6 +23,7 @@
@@ -494,7 +494,7 @@ index 29700d8a47..3f1cbde829 100644
  {
    if (item.IsDeleted()) // e.g. trashed pvr recording
 diff --git a/xbmc/video/ContextMenus.h b/xbmc/video/ContextMenus.h
-index a042de13df..9572d3012a 100644
+index a042de1..9572d30 100644
 --- a/xbmc/video/ContextMenus.h
 +++ b/xbmc/video/ContextMenus.h
 @@ -71,6 +71,14 @@ struct CVideoRemoveResumePoint : CStaticContextMenuAction

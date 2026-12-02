@@ -1,0 +1,82 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ALSA: dummy: name and pcm_name module parameters
+
+The sync engine's card is an snd-dummy (id YSE). Its one device the player
+lists is the engine's ALSA plugin, which reports no card, so a player such
+as Kodi names it from alsa-lib's device hint: "<card name>, <PCM name>",
+here "Dummy, Dummy PCM", the names this driver hard-codes. The id option
+only sets the card's id.
+
+name sets the card's short name and pcm_name its PCMs' names, per card;
+unset, they stay "Dummy" and "Dummy PCM". The driver name stays "Dummy",
+which alsa-lib's card configuration (cards/Dummy.conf) is keyed by.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/sound/drivers/dummy.c
++++ b/sound/drivers/dummy.c
+@@ -54,6 +54,8 @@
+ static bool hrtimer = 1;
+ #endif
+ static bool fake_buffer = 1;
++static char *name[SNDRV_CARDS];
++static char *pcm_name[SNDRV_CARDS];
+ 
+ module_param_array(index, int, NULL, 0444);
+ MODULE_PARM_DESC(index, "Index value for dummy soundcard.");
+@@ -69,6 +71,10 @@
+ MODULE_PARM_DESC(pcm_substreams, "PCM substreams # (1-128) for dummy driver.");
+ //module_param_array(midi_devs, int, NULL, 0444);
+ //MODULE_PARM_DESC(midi_devs, "MIDI devices # (0-2) for dummy driver.");
++module_param_array(name, charp, NULL, 0444);
++MODULE_PARM_DESC(name, "Name for dummy soundcard (default \"Dummy\").");
++module_param_array(pcm_name, charp, NULL, 0444);
++MODULE_PARM_DESC(pcm_name, "Name of its PCM devices (default \"Dummy PCM\").");
+ module_param(fake_buffer, bool, 0444);
+ MODULE_PARM_DESC(fake_buffer, "Fake buffer allocations.");
+ #ifdef CONFIG_HIGH_RES_TIMERS
+@@ -666,13 +672,13 @@
+ };
+ 
+ static int snd_card_dummy_pcm(struct snd_dummy *dummy, int device,
+-			      int substreams)
++			      int substreams, const char *pname)
+ {
+ 	struct snd_pcm *pcm;
+ 	const struct snd_pcm_ops *ops;
+ 	int err;
+ 
+-	err = snd_pcm_new(dummy->card, "Dummy PCM", device,
++	err = snd_pcm_new(dummy->card, pname, device,
+ 			       substreams, substreams, &pcm);
+ 	if (err < 0)
+ 		return err;
+@@ -685,7 +691,7 @@
+ 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, ops);
+ 	pcm->private_data = dummy;
+ 	pcm->info_flags = 0;
+-	strcpy(pcm->name, "Dummy PCM");
++	strscpy(pcm->name, pname, sizeof(pcm->name));
+ 	if (!fake_buffer) {
+ 		snd_pcm_set_managed_buffer_all(pcm,
+ 			SNDRV_DMA_TYPE_CONTINUOUS,
+@@ -1045,7 +1051,8 @@
+ 			pcm_substreams[dev] = 1;
+ 		if (pcm_substreams[dev] > MAX_PCM_SUBSTREAMS)
+ 			pcm_substreams[dev] = MAX_PCM_SUBSTREAMS;
+-		err = snd_card_dummy_pcm(dummy, idx, pcm_substreams[dev]);
++		err = snd_card_dummy_pcm(dummy, idx, pcm_substreams[dev],
++					 pcm_name[dev] && *pcm_name[dev] ? pcm_name[dev] : "Dummy PCM");
+ 		if (err < 0)
+ 			return err;
+ 	}
+@@ -1080,7 +1087,8 @@
+ 	if (err < 0)
+ 		return err;
+ 	strcpy(card->driver, "Dummy");
+-	strcpy(card->shortname, "Dummy");
++	strscpy(card->shortname, name[dev] && *name[dev] ? name[dev] : "Dummy",
++		sizeof(card->shortname));
+ 	sprintf(card->longname, "Dummy %i", dev + 1);
+ 
+ 	dummy_proc_init(dummy);

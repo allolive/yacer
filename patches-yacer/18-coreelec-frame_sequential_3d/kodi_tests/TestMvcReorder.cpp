@@ -55,12 +55,14 @@ struct VideoPicture
     pts = DVD_NOPTS_VALUE;
     iFlags = 0;
     m_3dSubtitleDepth.reset();
+    m_3dMenuDepth = 0;
   }
 
   CVideoBuffer* videoBuffer = nullptr;
   double pts{DVD_NOPTS_VALUE};
   unsigned int iFlags{0};
   std::optional<int> m_3dSubtitleDepth;
+  int m_3dMenuDepth{0};
 };
 
 class CDVDVideoCodec

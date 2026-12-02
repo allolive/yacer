@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: the engine's renderer file is read at its own version
+
+/run/yse/renderer carries its own version (yse_shm.h YSE_RENDERER_PROTO,
+1: "the player reads this file: its own version, not YSE_PROTO"), but
+CRendererState::Map checked it against PROTO, the player page's version.
+Both were 1 when 05 added the check; 15 moved the page to 2 and 16 to 3, and
+since then the file never mapped: Kodi never saw a codec the renderer
+decodes (05), nor a move of what the engine's device advertises (17), and
+retried the open once a second for ever. On the box (batch 2) four Virtual
+Sound switches mid-film moved the engine's count from 3 to 7 and Kodi never
+listed its devices again; "renderer state ... mapped" was never logged.
+
+The file is checked against RENDERER_PROTO, the engine's value. The test's
+engine side writes the engine's literal value, not Kodi's constant, so the
+two cannot drift together again.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -214,7 +214,8 @@
+   if (map == MAP_FAILED)
+     return nullptr;
+   const auto* page = static_cast<const RendererPage*>(map);
+-  if (__atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) != RENDERER_MAGIC || page->proto != PROTO)
++  if (__atomic_load_n(&page->magic, __ATOMIC_ACQUIRE) != RENDERER_MAGIC ||
++      page->proto != RENDERER_PROTO)
+   {
+     munmap(map, sizeof(RendererPage));
+     return nullptr;
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -181,6 +181,9 @@
+ //! over Codec, 0 while nothing renders; the generation is written after them.
+ constexpr const char* RENDERER_PATH = "/run/yse/renderer";
+ constexpr uint32_t RENDERER_MAGIC = 0x31525359; // "YSR1"
++//! the renderer file's own version (yse_shm.h YSE_RENDERER_PROTO), not the
++//! player page's PROTO: the two move apart
++constexpr uint32_t RENDERER_PROTO = 1;
+ 
+ struct RendererPage
+ {

@@ -17,3 +17,10 @@ makeinstall_target() {
   mkdir -p ${INSTALL}/usr/share/kodi/addons
   cp -a ${PKG_BUILD} ${INSTALL}/usr/share/kodi/addons/${PKG_NAME}
 }
+
+post_makeinstall_target() {
+  # Kodi's old 3D glasses delay, copied once before Kodi drops it
+  mkdir -p ${INSTALL}/usr/lib/kodi ${INSTALL}/usr/lib/systemd/system/kodi.service.d
+  cp ${PKG_DIR}/scripts/fs3d-delay-copy ${INSTALL}/usr/lib/kodi
+  cp ${PKG_DIR}/system.d/kodi.service.d/fs3d-delay-copy.conf ${INSTALL}/usr/lib/systemd/system/kodi.service.d
+}

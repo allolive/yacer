@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 22:00:00 -0500
+Subject: [PATCH] ActiveAE: a caps change reopens the sink only when what it
+ opened needs it
+
+Virtual Sound off while an AC-3 film played (box, batch 4, Kodi set to
+2.0): Kodi opened its sink again for the decoded stream (2.0, S24NE4,
+48 kHz), the add-on paused for the engine's caps count, and in that pause
+29_17's device change reopened it a second time, to the same format.
+ActiveAE's reconfigure flushes each stream's buffers: about a second of
+audio the player had already handed over (its pts 39.14 to 40.17 with
+the clock at 38.94, debug log of 2026-11-27 20:56). The stream stayed in
+the sync state it had, the pause that reached ActiveAE after the reopen
+held the new sink, and the resume went on "in step": the sound from
+40.17 against a picture at 38.97, 1.2 s ahead, 18 to 25 times "large
+audio sync error" of 1.1 to 1.2 s, then ActiveAE inserted 1.0 s and
+0.2 s of silence to bring it back. Heard: at the resume the sound jumps
+a second ahead of the picture for a second, then a second of silence.
+It showed when the second reopen ended inside the pause (2 of 3 Offs in
+batch 4, both Offs with Kodi's debug log on); a reopen that ended at the
+resume (batch 3b, its drain 1 s) let the resume's own resync run.
+
+Two changes:
+
+- The engine's caps change is a message of its own (IAE::DeviceCapsChange,
+  a device change where an engine has no handler). ActiveAE lists the
+  devices again, so the next open takes the new capabilities, and reopens
+  the sink open now only when what it opened needs them
+  (AMLSyncEngine::CapsReopenNeeded): the device is no longer listed, the
+  sink got less than it asked for (fewer channels than asked, another
+  rate: what 29_17 is for, a 5.1 film sent as a downmix the TV's ELD
+  made), or the device no longer offers its channels, rate and sample
+  format, or its bitstream and carrier (a bitstream is opened as the
+  16-bit PCM carrying it: what was asked says which it is). A sink with
+  no stream reopens as before. The hotplug's device change is untouched.
+- Whatever reconfigures the sink, a stream whose buffers were flushed with
+  it is put on the clock again (SYNC_START, as after a display reset):
+  it is not left in sync against samples that are gone.
+
+A reopen that is needed still loses what the stream had queued; with the
+second change the resume is silent for that long, in step with the
+picture, instead of a second ahead and then muted.
+
+Shared code: the reconfigure and its flush are ActiveAE's (the decision is
+in AMLSyncEngineCaps.h; the sink lends what a device was listed with,
+CActiveAESink::DeviceInfo); the watcher asks for the caps change in the
+ALSA sink's AML block.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index dad9d72..c39afbf 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -23,6 +23,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/AMLSyncEngine.h"
++#include "utils/AMLSyncEngineCaps.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+@@ -538,6 +539,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           case CActiveAEControlProtocol::DEVICECHANGE:
+           case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
++          case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+             LoadSettings();
+             if (!m_settings.device.empty() && CAESinkFactory::HasSinks())
+             {
+@@ -559,6 +561,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           case CActiveAEControlProtocol::DEVICECHANGE:
+           case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
++          case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+             if (m_extTimeout != 0ms)
+             {
+               m_sink.EnumerateSinkList(true, "");
+@@ -759,6 +762,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+           HandleDeviceCountChange(reinterpret_cast<const char*>(msg->data), false);
+           return;
++        case CActiveAEControlProtocol::DEVICECAPSCHANGE:
++          HandleEngineCapsChange();
++          return;
+         case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           HandleDeviceCountChange("", true);
+           return;
+@@ -987,6 +993,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
+             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
+             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE);
++            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECAPSCHANGE);
+             m_sink.EnumerateSinkList(true, "");
+             LoadSettings();
+             ValidateOutputDevices(false);
+@@ -1026,6 +1033,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+         case CActiveAEControlProtocol::DEVICECHANGE:
+         case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
++        case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+           return;
+         default:
+           break;
+@@ -1521,6 +1529,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+       {
+         resampleRatio = (*it)->m_processingBuffers->GetRR();
+         (*it)->m_processingBuffers->Flush();
++        // What it had queued went with the flush: the stream is put on the clock again from its
++        // next sample, not left in sync against samples that are gone (a reopen while it is
++        // held in a pause: the resume would go on a second ahead of the picture, then be
++        // muted back). As after a display reset.
++        if ((*it)->m_pClock)
++          (*it)->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
+         m_discardBufferPools.push_back((*it)->m_processingBuffers->GetResampleBuffers());
+         m_discardBufferPools.push_back((*it)->m_processingBuffers->GetAtempoBuffers());
+         (*it)->m_processingBuffers.reset();
+@@ -3182,6 +3196,49 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+   }
+ }
+ 
++void CActiveAE::HandleEngineCapsChange()
++{
++  // The sync engine's device advertises other capabilities (29_17): listed again, for the next open.
++  // The sink open now reopens only when what it opened needs them: a reconfigure throws away what the
++  // stream had queued (its buffers flushed with the engine), so one that would open the same is not
++  // made. A device change, which reopens whatever it finds, is the hotplug's.
++  m_sink.EnumerateSinkList(true, "");
++  if (!m_streams.empty())
++  {
++    CAEDeviceInfo info;
++    const std::string& device =
++        m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW ? m_settings.passthroughdevice
++                                                       : m_settings.device;
++    const bool listed = m_sink.DeviceInfo(device, info);
++    if (!AMLSyncEngine::CapsReopenNeeded(m_sinkRequestFormat, m_sinkFormat,
++                                         listed ? &info : nullptr))
++    {
++      CLog::Log(LOGINFO,
++                "CActiveAE - the sync engine's device was listed again; the sink keeps what it "
++                "opened ({} channels, {} Hz, {}): it still offers it",
++                m_sinkFormat.m_channelLayout.Count(), m_sinkFormat.m_sampleRate,
++                CAEUtil::DataFormatToStr(m_sinkFormat.m_dataFormat));
++      return;
++    }
++  }
++  UnconfigureSink();
++  LoadSettings();
++  ValidateOutputDevices(false);
++  m_extErrorRetries = 0;
++  m_extError = false;
++  Configure();
++  if (!m_extError)
++  {
++    m_state = AE_TOP_CONFIGURED_PLAY;
++    m_extTimeout = 0ms;
++  }
++  else
++  {
++    m_state = AE_TOP_ERROR;
++    m_extTimeout = 500ms;
++  }
++}
++
+ void CActiveAE::Start()
+ {
+   Create();
+@@ -3494,6 +3551,11 @@ void CActiveAE::DeviceChange()
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
+ }
+ 
++void CActiveAE::DeviceCapsChange()
++{
++  m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECAPSCHANGE);
++}
++
+ void CActiveAE::DefaultDeviceChange()
+ {
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 5ade6bc..f33c025 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -82,6 +82,7 @@ public:
+     DEVICECHANGE,
+     DEFAULTDEVICECHANGE,
+     DEVICECOUNTCHANGE,
++    DEVICECAPSCHANGE,
+     MUTE,
+     VOLUME,
+     PAUSESTREAM,
+@@ -277,6 +278,7 @@ public:
+   bool IsSettingVisible(const std::string &settingId) override;
+   void KeepConfiguration(unsigned int millis) override;
+   void DeviceChange() override;
++  void DeviceCapsChange() override;
+   void DefaultDeviceChange() override;
+   void DeviceCountChange(const std::string& driver) override;
+   bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) override;
+@@ -323,6 +325,7 @@ protected:
+   void LoadSettings(AEAudioFormat *format = NULL);
+   void ValidateOutputDevices(bool saveChanges);
+   void HandleDeviceCountChange(const std::string& driver, bool defaultDeviceChanged);
++  void HandleEngineCapsChange();
+   bool NeedReconfigureBuffers();
+   bool NeedReconfigureSink();
+   void ApplySettingsToFormat(AEAudioFormat& format,
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 3c9f048..72e16e5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -98,6 +98,25 @@ bool CActiveAESink::HasPassthroughDevice()
+   return false;
+ }
+ 
++bool CActiveAESink::DeviceInfo(const std::string& device, CAEDeviceInfo& info) const
++{
++  const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
++  for (const auto& sink : m_sinkInfoList)
++  {
++    if (sink.m_sinkName != dev.driver)
++      continue;
++    for (const auto& listed : sink.m_deviceInfoList)
++    {
++      if (listed.m_deviceName == dev.name)
++      {
++        info = listed;
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
+ bool CActiveAESink::SupportsFormat(const std::string &device, AEAudioFormat &format)
+ {
+   const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index f82805c..c983c9f 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -108,6 +108,8 @@ public:
+   AEDeviceType GetDeviceType(const std::string &device);
+   bool HasPassthroughDevice();
+   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
++  //! What the device was listed with (false: not listed).
++  bool DeviceInfo(const std::string& device, CAEDeviceInfo& info) const;
+   bool DeviceExist(std::string driver, const std::string& device);
+   bool NeedIecPack() const { return m_needIecPack; }
+   CSinkControlProtocol m_controlPort;
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index a90ff4a..6ec4b04 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -271,6 +271,12 @@ public:
+    */
+   virtual void DeviceChange() {}
+ 
++  /*!
++   * \brief The sync engine's device advertises other capabilities: list the devices again and
++   * reconfigure only where what is open needs them (an engine without it: DeviceChange)
++   */
++  virtual void DeviceCapsChange() { DeviceChange(); }
++
+   /*!
+    * \brief Notify AE that the system default output device changed
+    */
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index b2e0f9a..62d97e3 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -228,8 +228,9 @@ private:
+       if (IAE* ae = CServiceBroker::GetActiveAE())
+       {
+         CLog::Log(LOGINFO, "CAESinkALSA - the sync engine's device advertises other "
+-                           "capabilities (Virtual Sound on or off): listing the devices again");
+-        ae->DeviceChange();
++                           "capabilities (Virtual Sound on or off): listing the devices again "
++                           "(the sink reopens only if what it opened needs them)");
++        ae->DeviceCapsChange();
+       }
+     }
+   }
+diff --git a/xbmc/utils/AMLSyncEngineCaps.h b/xbmc/utils/AMLSyncEngineCaps.h
+new file mode 100644
+index 0000000..73c14be
+--- /dev/null
++++ b/xbmc/utils/AMLSyncEngineCaps.h
+@@ -0,0 +1,55 @@
++/*
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++// When the sync engine's device advertised other capabilities (Virtual Sound
++// on or off, AMLSyncEngine::CCapsFollower) and the devices were listed again:
++// whether the sink open on it has to reopen. Header only: ActiveAE decides with
++// it, and the tests take it without the engine.
++
++#include "cores/AudioEngine/Utils/AEAudioFormat.h"
++#include "cores/AudioEngine/Utils/AEDeviceInfo.h"
++
++#include <algorithm>
++
++namespace AMLSyncEngine
++{
++
++//! \brief The sink open on the engine's device reopens only when what it opened needs the device's
++//! new capabilities: the device is not listed now; the sink did not get what it asked for (fewer
++//! channels or another rate: what the new capabilities may give); or the device no longer offers
++//! what it opened (its channels, rate and sample format, or its bitstream and its carrier's rate and
++//! channel count).
++//! Otherwise a reopen would open the same and throw away what the stream had queued (the engine's
++//! reconfigure flushes it): nothing is reopened, the new list serves the next open.
++//! \param requested what the sink was asked for (after the settings), \param opened what it opened,
++//! \param now the device's capabilities as listed again (nullptr: not listed).
++inline bool CapsReopenNeeded(const AEAudioFormat& requested,
++                             const AEAudioFormat& opened,
++                             const CAEDeviceInfo* now)
++{
++  if (!now)
++    return true;
++  const auto offers = [](const auto& list, const auto& v)
++  { return std::find(list.begin(), list.end(), v) != list.end(); };
++  // a bitstream is opened as the 16-bit PCM that carries it (CAESinkALSA::Initialize): what was asked
++  // says which it is. Its carrier's channels are AE_CH_RAW, one per slot (GetChannelLayoutRaw), which
++  // no device lists (they print as FL, FR, ...): the device offers the carrier when it has as many
++  // channels
++  if (requested.m_dataFormat == AE_FMT_RAW)
++    return !offers(now->m_dataFormats, AE_FMT_RAW) ||
++           !offers(now->m_streamTypes, requested.m_streamInfo.m_type) ||
++           !offers(now->m_sampleRates, opened.m_sampleRate) ||
++           now->m_channels.Count() < opened.m_channelLayout.Count();
++  // the sample format asked for is the engine's float, which a device answers with its own: only
++  // the one opened has to stay offered
++  return !opened.m_channelLayout.ContainsChannels(requested.m_channelLayout) ||
++         opened.m_sampleRate != requested.m_sampleRate ||
++         !now->m_channels.ContainsChannels(opened.m_channelLayout) ||
++         !offers(now->m_sampleRates, opened.m_sampleRate) ||
++         !offers(now->m_dataFormats, opened.m_dataFormat);
++}
++
++} // namespace AMLSyncEngine

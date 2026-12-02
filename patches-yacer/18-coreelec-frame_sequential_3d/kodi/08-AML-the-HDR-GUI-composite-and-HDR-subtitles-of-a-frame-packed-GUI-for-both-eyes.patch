@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: the HDR GUI composite and HDR subtitles of a
+ frame-packed GUI for both eyes
+
+In the hardware-based 3D mode Kodi draws the GUI once per eye, the left
+above the right, in a surface of twice the height plus the blanking. With
+the HDR GUI composite, the composite drew that FBO through one eye's
+viewport and the clear covered only that eye's scissor, so the frame was
+squeezed into the upper eye; and the HDR subtitles were drawn once, with
+no eye.
+
+- The clear and the composite now cover the whole surface (AML window
+  system): the viewport and the scissor are set for it and put back.
+- In the hardware-based mode the render manager draws the HDR subtitles
+  for each eye, as the GUI is drawn.
+- Subtitles drawn once for both eyes (no eye view set: the HDR subtitles
+  in the other stereo modes) take no 3D depth, rather than the right eye's
+  for both, as before this step.
+
+Shared code: the render manager's HDR subtitle pass, the only place it is
+made, and the depth's early return in GetStereoscopicDepth (on upstream's
+form of it since 1c628974d3: no eye view, no depth). This is a fix
+for any frame-packed output, a 3D TV's as the drivers' emulation of it (it
+was part of 18_08, HFR VRR's GUI per eye, where the per-eye pass ran in
+HFR VRR only).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+index d258c7a..d795fdc 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+@@ -805,8 +805,10 @@ int GetStereoscopicDepth(int subtitleDepth)
+ {
+   int depth = 0;
+ 
++  // none on a 2D display, nor for subtitles drawn once for both eyes
+   if (CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::MONO &&
+-      CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF)
++      CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF &&
++      CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView() != RenderStereoView::OFF)
+   {
+     depth  = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_SUBTITLES_STEREOSCOPICDEPTH);
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 10fa5f3..572ed48 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -791,7 +791,19 @@ void CRenderManager::Render(bool clear, DWORD flags, DWORD alpha, bool gui)
+     CRect src, dst, view;
+     m_pRenderer->GetVideoRect(src, dst, view);
+     m_overlays.SetVideoRect(src, dst, view);
+-    m_overlays.RenderHDROverlays(GuiSource());
++    // a frame-packed GUI is drawn per eye, one above the other: these too
++    CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++    if (gfx.GetStereoMode() == RenderStereoMode::HARDWAREBASED)
++    {
++      std::unique_lock gfxLock(gfx);
++      gfx.SetStereoView(RenderStereoView::LEFT);
++      m_overlays.RenderHDROverlays(GuiSource());
++      gfx.SetStereoView(RenderStereoView::RIGHT);
++      m_overlays.RenderHDROverlays(GuiSource());
++      gfx.SetStereoView(RenderStereoView::OFF);
++    }
++    else
++      m_overlays.RenderHDROverlays(GuiSource());
+   }
+ 
+   if (gui)
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index aa2e1ed..374120d 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -632,9 +632,12 @@ void CWinSystemAmlogicGLESContext::EndGuiComposite()
+   // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
+   // never called. Without this clear, letterbox areas retain stale content
+   // from the swap chain when the display resolution doesn't change between
+-  // GUI and video playback.
++  // GUI and video playback. The whole surface: a frame-packed GUI is left
++  // with the scissor on one eye.
++  glDisable(GL_SCISSOR_TEST);
+   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+   glClear(GL_COLOR_BUFFER_BIT);
++  glEnable(GL_SCISSOR_TEST);
+ }
+ 
+ // CompositeGui is the last GL operation in the frame (called just before EndRender).
+@@ -660,6 +663,13 @@ void CWinSystemAmlogicGLESContext::CompositeGui()
+     return;
+   }
+ 
++  // the whole surface, both eyes of a frame-packed GUI included: the
++  // viewport is left on one eye's
++  GLint viewport[4];
++  glGetIntegerv(GL_VIEWPORT, viewport);
++  glViewport(0, 0, m_guiFboWidth, m_guiFboHeight);
++  glDisable(GL_SCISSOR_TEST);
++
+   glActiveTexture(GL_TEXTURE0);
+   glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
+ 
+@@ -696,6 +706,9 @@ void CWinSystemAmlogicGLESContext::CompositeGui()
+   glDisableVertexAttribArray(texLoc);
+ 
+   m_compositeShader->Disable();
++
++  glEnable(GL_SCISSOR_TEST);
++  glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+ }
+ 
+ EGLDisplay CWinSystemAmlogicGLESContext::GetEGLDisplay() const

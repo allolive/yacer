@@ -6,10 +6,11 @@ Subject: [PATCH] settings: gather our settings under System > Yacer
 Move every setting this build adds into one category below CoreELEC's,
 in the order they matter most to whoever opens it:
 
-- Video: HDR10+ to Dolby Vision (20_01), from System > CoreELEC
-- Audio: Audio PLL trimming (11_10) and dialogue normalisation defeat (20_02),
-  from System > CoreELEC, whose Passthrough Audio group was ours and goes
-  with them
+- Video: HDR10+ to Dolby Vision (20_01) and 3D on a VRR display (18_52),
+  from System > CoreELEC
+- Audio: Audio PLL trimming (29_07) and dialogue normalisation defeat
+  (20_02), from System > CoreELEC, whose Passthrough Audio group was ours
+  and goes with them
 - AI: the provider, its address, key and model, and the test (07_02,
   07_07), from Player > Subtitles
 - Subtitles: Brightness (05_02), AI translate subtitles
@@ -26,11 +27,11 @@ their own settings.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index d643630c48..7378d8d870 100644
+index 38870ee42a..b41d7844d1 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -9191,12 +9191,6 @@ msgctxt "#60021"
- msgid "Holds the sound on the picture by nudging the speed of the audio clock, instead of skipping or repeating to correct the drift. On S905X5 boxes it holds decoded sound too; on older ones only passthrough. Some receivers and TVs cannot follow a moving clock: if the sound crackles, clicks or drops out, turn this off."
+@@ -9179,12 +9179,6 @@ msgctxt "#14427"
+ msgid "Player-Led"
  msgstr ""
  
 -#. Group label for the CoreELEC passthrough audio settings
@@ -42,7 +43,7 @@ index d643630c48..7378d8d870 100644
  #. Setting: how long playback waits after the display changes mode
  #: system/settings/settings.xml
  msgctxt "#60120"
-@@ -25649,6 +25643,24 @@ msgctxt "#60003"
+@@ -25644,6 +25638,24 @@ msgctxt "#60003"
  msgid "{0:d} nits"
  msgstr ""
  
@@ -68,7 +69,7 @@ index d643630c48..7378d8d870 100644
  #: system/settings/settings.xml
  msgctxt "#60010"
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index e3d7de17b6..a850cfeb06 100755
+index dd161232dc..d61e2b3425 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
 @@ -912,108 +912,6 @@
@@ -180,67 +181,87 @@ index e3d7de17b6..a850cfeb06 100755
          <setting id="subtitles.overridestyles" type="integer" label="39154" help="39155">
            <level>3</level>
            <default>0</default> <!-- OverrideStyles::DISABLED -->
-@@ -4294,26 +4192,6 @@
+@@ -4214,14 +4112,6 @@
+       </group>
+     </category>
+     <category id="coreelec" label="14400" help="14401">
+-      <group id="3" label="131">
+-        <setting id="coreelec.amlogic.framesequential3d" type="boolean" label="60150" help="60151">
+-          <requirement>HAVE_AMCODEC</requirement>
+-          <level>1</level>
+-          <default>false</default>
+-          <control type="toggle" />
+-        </setting>
+-      </group>
+       <group id="1" label="131">
+         <setting id="coreelec.amlogic.noisereduction" type="boolean" label="14402" help="14403">
+           <requirement>HAVE_AMCODEC</requirement>
+@@ -4327,6 +4217,31 @@
              <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
            </dependencies>
          </setting>
--        <setting id="coreelec.amlogic.hdr10plus2dv" type="integer" label="60042" help="60043">
++        <setting id="coreelec.amlogic.dolbyvisionled"  type="integer" label="14424" help="14425">
++          <requirement>HAVE_AMCODEC</requirement>
++          <default>0</default>
++          <constraints>
++            <options>dv_led_modes</options>
++          </constraints>
++          <dependencies>
++            <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
++          </dependencies>
++          <control type="spinner" format="string" />
++        </setting>
++        <setting id="videoplayer.dovizerolevel5" type="boolean" label="39209" help="39210">
++          <requirement>HAVE_AMCODEC</requirement>
++          <dependencies>
++            <dependency type="visible" setting="coreelec.amlogic.dolbyvisionled" operator="is">0</dependency>
++            <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
++          </dependencies>
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++      </group>
++    </category>
++    <category id="yacer" label="60007" help="60008">
++      <group id="3" label="291">
+         <setting id="coreelec.amlogic.hdr10plus2dv" type="integer" label="60042" help="60043">
+           <requirement>HAVE_AMCODEC</requirement>
+           <default>0</default>
+@@ -4347,29 +4262,14 @@
+             <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
+           </dependencies>
+         </setting>
+-        <setting id="coreelec.amlogic.dolbyvisionled"  type="integer" label="14424" help="14425">
 -          <requirement>HAVE_AMCODEC</requirement>
 -          <default>0</default>
 -          <constraints>
--            <options>
--              <option label="351">0</option>
--              <option label="60040">1</option>
--              <option label="60041">2</option>
--            </options>
+-            <options>dv_led_modes</options>
 -          </constraints>
--          <control type="list" format="string" />
 -          <dependencies>
--            <dependency type="enable" setting="coreelec.amlogic.sdr2hdr" operator="is">false</dependency>
--            <dependency type="enable" setting="coreelec.amlogic.hdr2sdr" operator="is">false</dependency>
--            <dependency type="enable" setting="coreelec.amlogic.hdr2dv" operator="is">false</dependency>
--            <dependency type="enable" setting="coreelec.amlogic.dv2sdr" operator="is">false</dependency>
--            <dependency type="enable" setting="coreelec.amlogic.dv2hdr" operator="is">false</dependency>
 -            <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
 -          </dependencies>
+-          <control type="spinner" format="string" />
 -        </setting>
-         <setting id="coreelec.amlogic.dolbyvisionled"  type="integer" label="14424" help="14425">
+-        <setting id="videoplayer.dovizerolevel5" type="boolean" label="39209" help="39210">
++        <setting id="coreelec.amlogic.framesequential3d" type="boolean" label="60150" help="60151">
            <requirement>HAVE_AMCODEC</requirement>
-           <default>0</default>
-@@ -4336,7 +4214,31 @@
+-          <dependencies>
+-            <dependency type="visible" setting="coreelec.amlogic.dolbyvisionled" operator="is">0</dependency>
+-            <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
+-          </dependencies>
+-          <level>2</level>
++          <level>1</level>
+           <default>false</default>
            <control type="toggle" />
          </setting>
        </group>
 -      <group id="2" label="60025">
-+    </category>
-+    <category id="yacer" label="60007" help="60008">
-+      <group id="3" label="291">
-+        <setting id="coreelec.amlogic.hdr10plus2dv" type="integer" label="60042" help="60043">
-+          <requirement>HAVE_AMCODEC</requirement>
-+          <default>0</default>
-+          <constraints>
-+            <options>
-+              <option label="351">0</option>
-+              <option label="60040">1</option>
-+              <option label="60041">2</option>
-+            </options>
-+          </constraints>
-+          <control type="list" format="string" />
-+          <dependencies>
-+            <dependency type="enable" setting="coreelec.amlogic.sdr2hdr" operator="is">false</dependency>
-+            <dependency type="enable" setting="coreelec.amlogic.hdr2sdr" operator="is">false</dependency>
-+            <dependency type="enable" setting="coreelec.amlogic.hdr2dv" operator="is">false</dependency>
-+            <dependency type="enable" setting="coreelec.amlogic.dv2sdr" operator="is">false</dependency>
-+            <dependency type="enable" setting="coreelec.amlogic.dv2hdr" operator="is">false</dependency>
-+            <dependency type="enable" setting="coreelec.amlogic.disabledolbyvision" operator="is">false</dependency>
-+          </dependencies>
-+        </setting>
-+      </group>
 +      <group id="2" label="292">
          <setting id="coreelec.amlogic.displayrelock" type="integer" label="60120" help="60121">
            <requirement>HAVE_AMCODEC</requirement>
            <level>2</level>
-@@ -4367,7 +4269,7 @@
+@@ -4394,7 +4294,7 @@
              <delimiter>,</delimiter>
              <minimumitems>0</minimumitems>
            </constraints>
@@ -249,7 +270,7 @@ index e3d7de17b6..a850cfeb06 100755
            <dependencies>
              <dependency type="enable" setting="audiooutput.passthrough" operator="is">true</dependency>
            </dependencies>
-@@ -4376,6 +4278,112 @@
+@@ -4403,6 +4303,112 @@
            </control>
          </setting>
        </group>

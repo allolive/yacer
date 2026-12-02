@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, the frame-packed mode at the film's
+ rate from the mode list
+
+18_53 re-picks the film's frame-packed mode when the hardware-based mode
+runs on a resolution that is not frame packed (refresh-rate switching off,
+a 4K desktop). It asked ChooseBestResolution, which reads the whitelist:
+
+- a user whitelist is made of the modes the settings list shows, and the
+  frame-packed modes are seldom ticked: no match, and the stacked frame
+  showed as top and bottom on the 2D mode;
+- with no whitelist, the default list keeps only modes at least as wide as
+  the desktop: on a 4K desktop every 1080p frame-packed mode is left out,
+  and every 3D film had no frame-packed mode at all.
+
+The re-pick now takes the frame-packed mode at the film's rate straight
+from the mode list, the one nearest the video's size
+(AMLFs3d::PickFramePacked, tested), as Active 3D followed the film's rate
+whatever the whitelist. The film's rate comes from the stream's hints
+when the player has not published one yet. Where the list has none, the
+film plays in 2D (Kodi's monoscopic mode) instead of hardware based on a
+2D mode.
+
+AML code only, gated on the drivers' emulation as all of the re-pick is:
+Kodi's whitelist search (shared Resolution.cpp) is unchanged, so a real
+3D TV keeps stock Kodi's choice.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index b9089b7..eab4b67 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -18,6 +18,9 @@
+ #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
+ #include "ServiceBroker.h"
++#include "guilib/WindowIDs.h"
++#include "input/actions/ActionIDs.h"
++#include "input/actions/Action.h"
+ #include "settings/AdvancedSettings.h"
+ #include "settings/DisplaySettings.h"
+ #include "settings/MediaSettings.h"
+@@ -29,6 +32,7 @@
+ #include "utils/StreamDetails.h"
+ #include "utils/StringUtils.h"
+ #include "utils/TimeUtils.h"
++#include "windowing/amlogic/AMLFs3d.h"
+ #include "windowing/amlogic/WinSystemAmlogic.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+@@ -4127,11 +4131,35 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+     {
+       m_fpRepicked = true;
+       float fps = CServiceBroker::GetDataCacheCore().GetVideoFps();
++      if (fps <= 0 && m_hints.fpsrate > 0 && m_hints.fpsscale > 0)
++        fps = static_cast<float>(m_hints.fpsrate) / m_hints.fpsscale;
+       if (fps <= 0)
+         fps = 24.0f;
+-      const RESOLUTION res =
+-          CResolutionUtils::ChooseBestResolution(fps, m_hints.width, m_hints.height, true);
+-      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SETVIDEORESOLUTION, res, 0);
++      // the film's frame-packed mode straight from the mode list, as Active 3D
++      // followed the film's rate whatever the whitelist (AMLFs3d::PickFramePacked)
++      const auto& display = CDisplaySettings::GetInstance();
++      std::vector<AMLFs3d::ListedMode> modes;
++      for (size_t r = RES_CUSTOM; r < display.ResolutionInfoSize(); ++r)
++      {
++        const RESOLUTION_INFO& info = display.GetResolutionInfo(static_cast<RESOLUTION>(r));
++        modes.push_back({info.iScreenWidth, info.iScreenHeight, info.fRefreshRate,
++                         (info.dwFlags & D3DPRESENTFLAG_MODE3DFP) != 0,
++                         (info.dwFlags & D3DPRESENTFLAG_INTERLACED) != 0});
++      }
++      const int picked = AMLFs3d::PickFramePacked(modes, fps, m_hints.width, m_hints.height);
++      if (picked >= 0)
++        CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SETVIDEORESOLUTION,
++                                                   RES_CUSTOM + picked, 0);
++      else
++      {
++        // hardware-based on a 2D mode shows the stacked frame as top and
++        // bottom: play the film in 2D instead
++        CLog::Log(LOGERROR, "CAMLCodec: no frame-packed mode for {:.3f} fps, 3D plays as 2D",
++                  fps);
++        CServiceBroker::GetAppMessenger()->PostMsg(
++            TMSG_GUI_ACTION, WINDOW_INVALID, -1,
++            static_cast<void*>(new CAction(ACTION_STEREOMODE_SET, "monoscopic")));
++      }
+     }
+   }
+   else
+diff --git a/xbmc/windowing/amlogic/AMLFs3d.h b/xbmc/windowing/amlogic/AMLFs3d.h
+index 0239915..08fae57 100644
+--- a/xbmc/windowing/amlogic/AMLFs3d.h
++++ b/xbmc/windowing/amlogic/AMLFs3d.h
+@@ -23,9 +23,12 @@
+ #include "rendering/RenderSystemTypes.h"
+ 
+ #include <chrono>
++#include <cmath>
++#include <cstdlib>
+ #include <optional>
+ #include <string>
+ #include <string_view>
++#include <vector>
+ 
+ namespace AMLFs3d
+ {
+@@ -151,4 +154,39 @@ inline bool KeepHold(bool playing,
+   return playing && sinceDecoder < 5s && (!sinceMono || *sinceMono < 1500ms);
+ }
+ 
++//! A listed mode, as the frame-packed re-pick sees it
++struct ListedMode
++{
++  int screenWidth = 0;
++  int screenHeight = 0;
++  float refreshRate = 0.0f;
++  bool framePacked = false;
++  bool interlaced = false;
++};
++
++//! Hardware based on a mode that is not frame packed (refresh-rate switching
++//! off, a 4K desktop, a whitelist of 2D modes): the frame-packed mode at the
++//! film's rate, straight from the mode list, the one nearest the video's
++//! size; -1 when there is none. Neither the whitelist nor its default list
++//! applies: the default list keeps only modes at least the desktop's width,
++//! which on a 4K desktop leaves out every 1080p frame-packed mode.
++inline int PickFramePacked(const std::vector<ListedMode>& modes, float fps, int width, int height)
++{
++  int best = -1;
++  int bestPenalty = 0;
++  for (size_t i = 0; i < modes.size(); ++i)
++  {
++    const ListedMode& m = modes[i];
++    if (!m.framePacked || m.interlaced || std::fabs(m.refreshRate - fps) > 0.01f)
++      continue;
++    const int penalty = std::abs(m.screenWidth - width) + std::abs(m.screenHeight - height);
++    if (best < 0 || penalty < bestPenalty)
++    {
++      best = static_cast<int>(i);
++      bestPenalty = penalty;
++    }
++  }
++  return best;
++}
++
+ } // namespace AMLFs3d

@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] Subtitles: a film's own 3D depth offset an add-on can set
+
+The 3D add-on (service.shutter3d.allolive) keeps a subtitle depth per
+film. It needs a value Kodi adds without touching the viewer's own
+setting: subtitles.stereoscopicdepthoffset, an integer from -20 to 20,
+hidden (level 4). It is added to the disc's depth or to the configured
+one, whichever applies, and read at every draw, so the add-on moves a
+subtitle on screen at once; a disc menu does not take it (06).
+
+The offset belongs to one film: at Kodi's start the AML window system
+resets it to 0, so a film stopped by a crash, or an add-on disabled
+since, leaves none on later films (the add-on resets it at its own
+start too).
+
+Shared code, and why it cannot be AML code: a Kodi setting needs its
+settings.xml entry, and the configured depth it adds to is read in
+GetStereoscopicDepth; the name and the reading are in
+OverlayStereoDepth.*.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index 687a665..937c981 100755
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -1040,6 +1040,16 @@
+           </constraints>
+           <control type="spinner" format="integer" delayed="true"/>
+         </setting>
++        <setting id="subtitles.stereoscopicdepthoffset" type="integer" label="36545">
++          <level>4</level>
++          <default>0</default>
++          <constraints>
++            <minimum>-20</minimum>
++            <step>1</step>
++            <maximum>20</maximum>
++          </constraints>
++          <control type="spinner" format="integer"/>
++        </setting>
+         <setting id="subtitles.charset" type="string" label="735" help="36189">
+           <level>1</level>
+           <default>DEFAULT</default>
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+index f6a0c59..da7b483 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayRendererUtil.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "OverlayRendererUtil.h"
++#include "OverlayStereoDepth.h"
+ 
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlayImage.h"
+@@ -837,7 +838,8 @@ int GetStereoscopicDepth(std::optional<int> subtitleDepth)
+       CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode() != RenderStereoMode::OFF &&
+       CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView() != RenderStereoView::OFF)
+   {
+-    depth  = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_SUBTITLES_STEREOSCOPICDEPTH);
++    depth  = CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(CSettings::SETTING_SUBTITLES_STEREOSCOPICDEPTH) +
++             FilmSubtitleDepthOffset();
+ 
+     const RenderStereoMode stereoMode =
+         CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoMode();
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
+index 2966d25..a3d4a95 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
+@@ -8,7 +8,10 @@
+ 
+ #include "OverlayStereoDepth.h"
+ 
++#include "ServiceBroker.h"
+ #include "cores/VideoPlayer/DVDCodecs/Overlay/DVDOverlay.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
+ 
+ namespace OVERLAY
+ {
+@@ -24,7 +27,19 @@ CDepthLatches<CDVDOverlay>& Latches()
+ std::optional<int> SubtitleDrawDepth(const std::shared_ptr<CDVDOverlay>& overlay,
+                                      std::optional<int> pictureDepth)
+ {
+-  return Latches().Take(overlay, pictureDepth);
++  std::optional<int> depth = Latches().Take(overlay, pictureDepth);
++  // the disc's depth is held, the film's offset follows the add-on at once
++  if (depth)
++    *depth += FilmSubtitleDepthOffset();
++  return depth;
++}
++
++int FilmSubtitleDepthOffset()
++{
++  const auto& settings = CServiceBroker::GetSettingsComponent();
++  return settings && settings->GetSettings()
++             ? settings->GetSettings()->GetInt(SETTING_SUBTITLES_STEREOSCOPICDEPTHOFFSET)
++             : 0;
+ }
+ 
+ void SubtitleNotDrawn(const std::shared_ptr<CDVDOverlay>& overlay)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h
+index e38c475..1d9ba9e 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h
+@@ -18,6 +18,14 @@ class CDVDOverlay;
+ namespace OVERLAY
+ {
+ 
++//! a film's own subtitle depth, which an add-on sets (internal: never shown), added to the
++//! disc's depth or to the configured one, whichever applies
++inline constexpr auto SETTING_SUBTITLES_STEREOSCOPICDEPTHOFFSET =
++    "subtitles.stereoscopicdepthoffset";
++
++//! the film's own subtitle depth offset
++int FilmSubtitleDepthOffset();
++
+ /*!
+  * A subtitle's 3D depth from the disc - an offset sequence, which moves frame by frame -
+  * taken when the subtitle is first drawn and held until it goes: a subtitle on screen never
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 2d0d30a..1ad7f28 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -26,6 +26,7 @@
+ #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h"
+ #include "cores/VideoPlayer/VideoRenderers/LinuxRendererGLES.h"
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h"
++#include "cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/Resolution.h"
+ #include "platform/linux/powermanagement/LinuxPowerSyscall.h"
+@@ -574,6 +575,14 @@ bool CWinSystemAmlogic::InitWindowSystem()
+   // 3D on a VRR display: the drivers are told before any capability is read
+   Fs3dMigrate(*settings);
+   Fs3dApplyControl();
++
++  // a film's own subtitle depth offset belongs to that film: the add-on that
++  // set it may be gone, or Kodi stopped during the film, so none outlives Kodi
++  if (const int offset = settings->GetInt(OVERLAY::SETTING_SUBTITLES_STEREOSCOPICDEPTHOFFSET))
++  {
++    CLog::Log(LOGINFO, "CWinSystemAmlogic: a film's subtitle depth offset of {} is reset", offset);
++    settings->SetInt(OVERLAY::SETTING_SUBTITLES_STEREOSCOPICDEPTHOFFSET, 0);
++  }
+   settings->GetSettingsManager()->RegisterCallback(
+       &fs3dControlCallback, {CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D});
+ 

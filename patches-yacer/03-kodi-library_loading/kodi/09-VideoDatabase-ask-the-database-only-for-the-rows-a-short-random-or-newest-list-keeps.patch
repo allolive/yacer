@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 13 Nov 2026 08:40:00 -0500
+Subject: [PATCH] VideoDatabase: ask the database only for the rows a short
+ random or newest-first list keeps
+
+A smart playlist with a limit and an order - the home screen's lists of
+random, unwatched and recently added movies and episodes, fifteen rows each -
+read every row of movie_view or episode_view with all its columns, sorted
+them here and kept fifteen. Only an unsorted list put its limit in the SQL.
+With some nine thousand movies, one such list is about 75 MB of result rows
+and strings, made and dropped by whichever job thread runs it, and the home
+screen runs several of them after every stop of playback.
+
+Two orders the database can do itself now keep their rows there:
+
+- random: ORDER BY RANDOM() (RAND() on MySQL, as PrepareSQL already
+  translates) with the limit; a uniform draw, as the sort here was;
+- newest first: the rows added no earlier than the last row the list can
+  keep, ties included, which the sort here then orders and cuts exactly as
+  it did all rows. When that last row has no date, every row is read.
+
+The row count is still taken first, so the list's "total" stays the number
+of rows that match, and a list that matches no more rows than it keeps is
+read as before. Every other order is unchanged.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index fb2311d..8bfb90e 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -8503,6 +8503,39 @@ bool CVideoDatabase::GetMoviesBySet(const std::string& baseDir, CFileItemList& i
+   return GetMoviesByWhere(videoUrl.ToString(), filter, items, SortDescription(), VideoDbDetailsAll);
+ }
+ 
++namespace
++{
++// A list that keeps only its first rows in a random or newest-first order (the home screen's
++// lists) needs only those rows from the database. Read whole, a library of thousands of movies
++// is a few hundred megabytes of rows and strings for the fifteen it keeps, made and dropped by
++// whichever job thread asks, every time the home screen refreshes.
++bool KeepsFirstRows(const CDatabase::Filter& filter,
++                    const SortDescription& sorting,
++                    const SortDescription& applied)
++{
++  return filter.limit.empty() && filter.order.empty() && filter.group.empty() &&
++         applied.sortBy == sorting.sortBy && applied.sortOrder == sorting.sortOrder &&
++         applied.limitStart == sorting.limitStart && applied.limitEnd == sorting.limitEnd &&
++         sorting.limitStart == 0 && sorting.limitEnd > 0 &&
++         (sorting.sortBy == SortBy::RANDOM ||
++          (sorting.sortBy == SortBy::DATE_ADDED && sorting.sortOrder == SortOrder::DESCENDING));
++}
++
++// The newest rows: those added no earlier than the last that can be kept, every row tied with
++// it included, so that the sort here orders and cuts them exactly as it did all rows. A list
++// whose last kept row has no date takes every row.
++std::string NewestRows(const std::string& column,
++                       const std::string& view,
++                       const std::string& extra,
++                       int count)
++{
++  const std::string last{"(SELECT " + column + " FROM " + view + " " + extra + " ORDER BY " +
++                         column + " DESC" + DatabaseUtils::BuildLimitClause(count, count - 1) +
++                         ")"};
++  return "(" + column + " >= " + last + " OR " + last + " IS NULL)";
++}
++} // unnamed namespace
++
+ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filter &filter, CFileItemList& items, const SortDescription &sortDescription /* = SortDescription() */, int getDetails /* = VideoDbDetailsNone */)
+ {
+   try
+@@ -8543,6 +8576,26 @@ bool CVideoDatabase::GetMoviesByWhere(const std::string& strBaseDir, const Filte
+       total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
+       strSQLExtra += DatabaseUtils::BuildLimitClause(sorting.limitEnd, sorting.limitStart);
+     }
++    else if (KeepsFirstRows(extFilter, sorting, sortDescription))
++    {
++      total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
++      if (total > sorting.limitEnd)
++      {
++        if (sorting.sortBy == SortBy::RANDOM)
++          strSQLExtra += PrepareSQL(" ORDER BY RANDOM()") +
++                         DatabaseUtils::BuildLimitClause(sorting.limitEnd);
++        else
++        {
++          Filter kept{extFilter};
++          kept.AppendWhere(NewestRows(
++              DatabaseUtils::GetField(Field::DATE_ADDED, MediaTypeMovie, DatabaseQueryPart::WHERE),
++              "movie_view", strSQLExtra, sorting.limitEnd));
++          strSQLExtra.clear();
++          if (!CDatabase::BuildSQL(strSQLExtra, kept, strSQLExtra))
++            return false;
++        }
++      }
++    }
+ 
+     strSQL = PrepareSQL(strSQL, !extFilter.fields.empty() ? extFilter.fields.c_str() : "*") + strSQLExtra;
+ 
+@@ -8832,6 +8885,26 @@ bool CVideoDatabase::GetEpisodesByWhere(const std::string& strBaseDir, const Fil
+       total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
+       strSQLExtra += DatabaseUtils::BuildLimitClause(sorting.limitEnd, sorting.limitStart);
+     }
++    else if (KeepsFirstRows(extFilter, sorting, sortDescription))
++    {
++      total = GetSingleValueInt(PrepareSQL(strSQL, "COUNT(1)") + strSQLExtra, *m_pDS);
++      if (total > sorting.limitEnd)
++      {
++        if (sorting.sortBy == SortBy::RANDOM)
++          strSQLExtra += PrepareSQL(" ORDER BY RANDOM()") +
++                         DatabaseUtils::BuildLimitClause(sorting.limitEnd);
++        else
++        {
++          Filter kept{extFilter};
++          kept.AppendWhere(NewestRows(
++              DatabaseUtils::GetField(Field::DATE_ADDED, MediaTypeEpisode, DatabaseQueryPart::WHERE),
++              "episode_view", strSQLExtra, sorting.limitEnd));
++          strSQLExtra.clear();
++          if (!CDatabase::BuildSQL(strSQLExtra, kept, strSQLExtra))
++            return false;
++        }
++      }
++    }
+ 
+     strSQL = PrepareSQL(strSQL, !extFilter.fields.empty() ? extFilter.fields.c_str() : "*") + strSQLExtra;
+ 

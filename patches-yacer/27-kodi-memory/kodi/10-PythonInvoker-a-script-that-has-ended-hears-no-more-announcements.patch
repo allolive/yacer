@@ -1,0 +1,89 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 08:30:00 -0500
+Subject: [PATCH] PythonInvoker: a script that has ended hears no more announcements
+
+A Monitor or a Player hears Kodi's announcements as calls queued for the
+thread of the script that made it (RetardedAsyncCallbackHandler), and that
+thread runs them when it waits in waitForAbort or sleep. XBPython removes an
+object from its lists only when the object is destroyed. An object the
+script leaves alive at its end (Kodi logs "left several classes in memory")
+therefore goes on hearing every announcement, and each one queues a call
+that no thread will ever run.
+
+The queue is one for every add-on. MakePendingCalls walks the whole of it
+whenever any Python thread waits, ten times a second in waitForAbort, under
+the queue's lock, and starts again from the front after each call it runs.
+Only clearPendingCalls takes the dead calls out, and it runs when another
+script ends. A service add-on updated in place leaves its Monitor behind.
+On the box, after such updates and a night of playback in which no script
+ended, Kodi took 75 % of a core at idle instead of 20 %: the Python threads
+of all add-ons together 50 % instead of 2 %, kodi.bin's own thread unchanged,
+and every add-on's service thread, not only the updated one's, averaged 4
+to 5 % over that session against 0.03 to 0.3 % at idle after a restart.
+
+When the script has ended, onExecutionDone now takes its Monitors and
+Players off XBPython's lists before the interpreter goes, and clears the
+calls queued for it since executeScript cleared them. An object destroyed
+later unregisters again, which finds nothing. Nothing of a script that has
+ended could run a call anyway: its thread is gone.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/xbmc/interfaces/python/PythonInvoker.cpp b/xbmc/interfaces/python/PythonInvoker.cpp
+index 5c982a1..9738f3b 100644
+--- a/xbmc/interfaces/python/PythonInvoker.cpp
++++ b/xbmc/interfaces/python/PythonInvoker.cpp
+@@ -22,6 +22,8 @@
+ #include "filesystem/SpecialProtocol.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
++#include "interfaces/legacy/Monitor.h"
++#include "interfaces/legacy/Player.h"
+ #include "interfaces/python/PyContext.h"
+ #include "interfaces/python/PythonToCppException.h"
+ #include "interfaces/python/pythreadstate.h"
+@@ -84,6 +86,31 @@ static const std::string getListOfAddonClassesAsString(
+   return message;
+ }
+ 
++// A Monitor or a Player hears Kodi's announcements as calls queued for the thread of the
++// script that made it, run when that thread waits (waitForAbort, sleep). Once the script has
++// ended no thread of it runs them, but an object it leaves alive stays registered with
++// XBPython until it is destroyed, and each announcement then queues a call nobody makes.
++// That queue is one for all add-ons, walked whole whenever any Python thread waits, and only
++// another script's end empties it. So the script's objects hear nothing once it has ended.
++static void unregisterCallbacks(
++    XBMCAddon::AddonClass::Ref<XBMCAddon::Python::PythonLanguageHook>& languageHook)
++{
++  std::vector<XBMCAddon::AddonClass*> objects;
++  {
++    std::unique_lock l(*(languageHook.get()));
++    const std::set<XBMCAddon::AddonClass*>& acs = languageHook->GetRegisteredAddonClasses();
++    objects.assign(acs.begin(), acs.end());
++  }
++  // the hook holds a reference to each until Python frees it, which needs the GIL held here
++  for (XBMCAddon::AddonClass* object : objects)
++  {
++    if (auto* monitor = dynamic_cast<XBMCAddon::xbmc::Monitor*>(object))
++      languageHook->UnregisterMonitorCallback(monitor);
++    else if (auto* player = dynamic_cast<XBMCAddon::xbmc::Player*>(object))
++      languageHook->UnregisterPlayerCallback(player);
++  }
++}
++
+ CPythonInvoker::CPythonInvoker(ILanguageInvocationHandler* invocationHandler)
+   : ILanguageInvoker(invocationHandler),
+     m_threadState(NULL)
+@@ -607,6 +634,11 @@ void CPythonInvoker::onExecutionDone()
+ 
+     onDeinitialization();
+ 
++    // the script has ended: nothing more is queued for its objects, and what was queued since
++    // executeScript cleared its calls goes too
++    unregisterCallbacks(m_languageHook);
++    XBMCAddon::RetardedAsyncCallbackHandler::clearPendingCalls(m_threadState);
++
+     // Clear any lingering Python error state early, so it cannot affect
+     // the garbage collection or module dictionary clearing below.
+     PyErr_Clear();

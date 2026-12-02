@@ -13,7 +13,7 @@ the clock to catch up: two repeated frames at every start.
 
 Answer with the count last measured at the same refresh rate, or before
 any has been the count measured at such rates - two refreshes at film
-and TV rates, three at the HFR rates 3D plays at - so the schedule is the
+and TV rates, three at high frame rates (over 75 Hz) - so the schedule is the
 measured one from the first frame and the measurement confirms it
 instead of moving it.
 The clock alignment done before the audio is put on the clock reads the
@@ -24,7 +24,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
-@@ -94,11 +94,11 @@
+@@ -94,11 +94,11 @@ void CAMLGenlock::Update(double displayFps,
    const bool needsAlign = requested != m_alignDone;
  
    // Nothing to aim with until the pipeline has been measured: until then
@@ -43,7 +43,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
    // Whole-number ratios only, so pulldown, where there is no fixed phase, is
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-@@ -416,6 +416,7 @@
+@@ -374,6 +374,7 @@ void CAMLLatency::Poll()
    {
      m_period = period;
      CAMLLatencyStore::GetInstance().Forget();
@@ -51,7 +51,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
      m_lastN = 0;
      Rearm();
    }
-@@ -480,6 +481,7 @@
+@@ -438,6 +439,7 @@ void CAMLLatency::Poll()
          if (!m_settled && (m_lastN == 0 || n < m_lastN) && m_agreed >= AGREE_BEFORE_PUBLISHING)
          {
            CAMLLatencyStore::GetInstance().Set(static_cast<float>(n * 1000.0 / rate));
@@ -61,19 +61,19 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
            m_lastN = n;
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
-@@ -7,9 +7,11 @@
+@@ -7,8 +7,11 @@
  
  #pragma once
  
 +#include <array>
  #include <atomic>
  #include <cstdint>
- #include <optional>
++#include <optional>
 +#include <utility>
  
  class CDVDClock;
  
-@@ -30,10 +32,46 @@
+@@ -29,10 +32,46 @@ public:
      return store;
    }
  
@@ -93,7 +93,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 +
 +  //! \brief Until it is measured, the pipeline is taken to cost what it last
 +  //! measured at this rate, else what it measures at such rates: two
-+  //! refreshes at film and TV rates, three at the HFR rates 3D plays at. The
++  //! refreshes at film and TV rates, three at high frame rates (over 75 Hz). The
 +  //! buffer-count estimate is four with the default three buffers, so the
 +  //! renderer scheduled a start two refreshes early and repeated two frames
 +  //! when the measurement landed. Both are called from the polling thread only.
@@ -123,7 +123,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
    void Forget()
    {
      m_latencyMs.store(-1.0f, std::memory_order_relaxed);
-@@ -49,6 +87,11 @@
+@@ -48,6 +87,11 @@ private:
    CAMLLatencyStore() = default;
    std::atomic<float> m_latencyMs{-1.0f};
    std::atomic<float> m_alignmentMs{0.0f};
@@ -137,7 +137,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  //! \brief Counts the refreshes between handing a frame over and it appearing.
 --- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-@@ -735,13 +735,14 @@
+@@ -735,13 +735,14 @@ float CWinSystemAmlogic::SampleFrameLatency()
  
  DEBUG_INFO_RENDER CWinSystemAmlogic::GetDebugInfo()
  {

@@ -1,0 +1,15 @@
+[Unit]
+Description=yacer sync engine: Kodi's audio devices on the engine, once
+Before=kodi.service
+# after an older Virtual Sound add-on's boot check, which may still write its loopback
+After=virtualsound-boot.service
+
+# each step runs once, on its own marker (.yse-devices, .yse-device-name),
+# the device step first
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/yse/yse-kodi-devices
+ExecStart=/usr/lib/yse/yse-kodi-devices name
+
+[Install]
+WantedBy=kodi.service

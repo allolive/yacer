@@ -1,0 +1,13 @@
+[Unit]
+Description=yacer sync engine: Audio PLL trimming carried over from before the update, once
+# the core reads the flag this may write at its start; Kodi and the device
+# step read and write guisettings.xml after it
+Before=yse-core.service kodi.service yse-kodi-devices.service
+ConditionPathExists=!/storage/.kodi/userdata/.yse-trim-setting
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/yse/yse-kodi-devices trim
+
+[Install]
+WantedBy=kodi.service

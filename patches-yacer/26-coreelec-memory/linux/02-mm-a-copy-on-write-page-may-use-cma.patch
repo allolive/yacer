@@ -1,0 +1,39 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] mm: a copy-on-write page may use CMA
+
+wp_page_copy() allocates with __GFP_NO_CMA (both the zero-page and the
+copy branch), so every copy-on-write page is anonymous memory in the
+regular area, unreclaimable without swap. Such a page migrates like any
+anonymous page first touched in do_anonymous_page(), which may use CMA;
+no reason is recorded for the difference. Allocate as upstream does.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3219,25 +3219,13 @@
+ 	}
+ 
+ 	if (is_zero_pfn(pte_pfn(vmf->orig_pte))) {
+-	#ifdef CONFIG_AMLOGIC_CMA
+-		gfp_t tmp_flag = GFP_HIGHUSER_MOVABLE |
+-				 __GFP_NO_CMA | __GFP_ZERO;
+-
+-		new_page = alloc_page_vma(tmp_flag, vma, vmaddr);
+-	#else
+ 		new_page = alloc_zeroed_user_highpage_movable(vma,
+ 							      vmf->address);
+-	#endif
+ 		if (!new_page)
+ 			goto out;
+ 	} else {
+-	#ifdef CONFIG_AMLOGIC_CMA
+-		new_page = alloc_page_vma(GFP_HIGHUSER_MOVABLE | __GFP_NO_CMA,
+-					  vma, vmf->address);
+-	#else
+ 		new_page = alloc_page_vma(GFP_HIGHUSER_MOVABLE, vma,
+ 				vmf->address);
+-	#endif
+ 		if (!new_page)
+ 			goto out;
+ 

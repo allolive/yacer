@@ -13,7 +13,7 @@ does not spoil the rest of the file.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
-index 43755df..9691729 100644
+index 1dc7695..8174d9d 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
 @@ -14,6 +14,7 @@
@@ -87,7 +87,7 @@ index 43755df..9691729 100644
    m_pInput = NULL;
  }
  
-@@ -1186,7 +1205,13 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+@@ -1187,7 +1206,13 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
      {
        // assume we are not eof
        if (m_pFormatContext->pb)
@@ -102,10 +102,10 @@ index 43755df..9691729 100644
        // check for saved packet after a program change
        if (m_pkt.result < 0)
 diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
-index d7a6439..135db4d 100644
+index b2e0f4b..c8e6e06 100644
 --- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
 +++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
-@@ -120,6 +120,7 @@ public:
+@@ -121,6 +121,7 @@ public:
  
    AVFormatContext* m_pFormatContext;
    std::shared_ptr<CDVDInputStream> m_pInput;
@@ -113,7 +113,7 @@ index d7a6439..135db4d 100644
  
  protected:
    friend class CDemuxStreamAudioFFmpeg;
-@@ -176,6 +177,7 @@ protected:
+@@ -177,6 +178,7 @@ protected:
    int m_seekStream;
  
    XbmcThreads::EndTime<> m_timeout;

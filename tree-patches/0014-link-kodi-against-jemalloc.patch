@@ -1,0 +1,44 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] Link Kodi against jemalloc
+
+glibc's malloc keeps what Kodi frees in its per-thread arenas: after a few
+films, a library browse and the GUI's font caches, Kodi holds hundreds of
+megabytes it no longer uses, and glibc hands little of it back. jemalloc
+purges unused pages on a ten-second decay. In 32-minute runs on the box
+(two per allocator, jemalloc preloaded), Kodi ended at 232-249 MB instead
+of 425-429 MB and peaked at 564-568 MB instead of 790-803 MB, with the same
+CPU, start times and playback.
+
+The library is linked into kodi.bin rather than preloaded, so it is the
+malloc of Kodi's process alone - its Python, its binary add-ons and every
+library loaded into it - and not of the programs Kodi, its add-ons or
+kodi.sh start, which keep glibc's. kodi-config still writes
+MALLOC_MMAP_THRESHOLD_ for glibc; in kodi.bin glibc's malloc is never
+used and the variable does nothing, and those other programs read it as
+before.
+
+diff --git a/projects/Amlogic-ce/packages/mediacenter/kodi/package.mk b/projects/Amlogic-ce/packages/mediacenter/kodi/package.mk
+--- a/projects/Amlogic-ce/packages/mediacenter/kodi/package.mk
++++ b/projects/Amlogic-ce/packages/mediacenter/kodi/package.mk
+@@ -15,6 +15,9 @@
+ PKG_LONGDESC="A free and open source cross-platform media player."
+ PKG_BUILD_FLAGS="+speed"
+ 
++# ours: Kodi allocates through jemalloc (overlay/packages/devel/jemalloc)
++PKG_DEPENDS_TARGET+=" jemalloc"
++
+ post_unpack() {
+   if [ -f ${DISTRO_DIR}/${DISTRO}/splash/${DEVICE}/splash-1080.png ]; then
+     rm -rf $(get_build_dir ${PKG_NAME})/media/splash.*
+@@ -330,6 +333,11 @@
+ pre_configure_target() {
+   export LIBS="${LIBS} -lncurses"
+ 
++  # ours: jemalloc is linked first, so it is the malloc of everything in Kodi's
++  # process - Python, add-ons, the libraries - while the programs Kodi starts
++  # keep glibc's. Kodi calls none of its functions, hence --no-as-needed.
++  export LDFLAGS="${LDFLAGS} -Wl,--no-as-needed -ljemalloc -Wl,--as-needed"
++
+   if [ "${KODI_DVDCSS_SUPPORT}" = yes ]; then
+     KODI_LIBDVD="-DENABLE_DVDCSS=ON"
+     prepare_libdvd_library libdvdcss

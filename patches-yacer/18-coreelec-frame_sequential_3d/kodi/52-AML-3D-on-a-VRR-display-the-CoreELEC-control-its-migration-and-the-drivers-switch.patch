@@ -1,0 +1,368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, the CoreELEC control, its migration
+ and the drivers' switch
+
+The drivers can emulate frame packing on a 2D display with game VRR
+(amhdmitx0/fs3d, group 18's kernel patches 15-17). This turns it on from
+Kodi:
+
+- A CoreELEC setting, coreelec.amlogic.framesequential3d, "3D on a VRR
+  display" (off by default), next to CoreELEC's own video settings; it is
+  shown where the drivers can emulate (hdmitx21: fs3d and vrr_cap), whether
+  or not the display connected can be given it. 98_01 moves it to System >
+  Yacer > Video.
+- Kodi writes the drivers' switch from it (fs3d "auto" or "off") at window
+  system start, before any capability is read, and when it changes: at once
+  with no film playing (capabilities and resolutions read again), else when
+  the film stops (the window system hears the player's OnStop).
+- aml_display_support_3d is the sink's own HDMI 3D, or the drivers'
+  emulation of it with the control on (fs3d_cap lists a mode). Kodi then
+  offers its stock 3D modes, hardware-based (frame packing) included, as for
+  a 3D TV, and the MVC demuxer and the stereo-mode switch, which ask it,
+  take 3D files as 3D. With the control off a 2D display stays 2D for 3D
+  files. The flag is atomic: the demux thread reads it.
+- An Active 3D (stereo mode 10) an earlier build saved becomes the
+  hardware-based mode (8), and turns the control on, read from
+  guisettings.xml on disk; it runs once by construction.
+
+The decisions are AMLFs3d.h's (18_51), tested on their own.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 490217585c..9630ce1d0a 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25853,6 +25853,18 @@ msgctxt "#60103"
+ msgid "Translating subtitles..."
+ msgstr ""
+ 
++#. Setting: frame-sequential 3D through the drivers on a display with game VRR
++#: system/settings/settings.xml
++msgctxt "#60150"
++msgid "3D on a VRR display"
++msgstr ""
++
++#. Help text for setting #60150
++#: system/settings/settings.xml
++msgctxt "#60151"
++msgid "Plays 3D films frame-sequentially on a 2D display with game VRR, for active shutter glasses: choose Kodi's hardware-based 3D mode. Off: 3D films play in 2D on such a display."
++msgstr ""
++
+ #empty strings from id 39220 to 39899
+ 
+ #. List formatting: pattern used to join a list of exactly two items, e.g. "A and B"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index a4753dd69e..982be81648 100755
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4204,6 +4204,14 @@
+       </group>
+     </category>
+     <category id="coreelec" label="14400" help="14401">
++      <group id="3" label="131">
++        <setting id="coreelec.amlogic.framesequential3d" type="boolean" label="60150" help="60151">
++          <requirement>HAVE_AMCODEC</requirement>
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++      </group>
+       <group id="1" label="131">
+         <setting id="coreelec.amlogic.noisereduction" type="boolean" label="14402" help="14403">
+           <requirement>HAVE_AMCODEC</requirement>
+diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
+index 86f964cad4..17ea25b6a8 100644
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -479,6 +479,9 @@ public:
+   static constexpr auto SETTING_MASTERLOCK_LOCKCODE = "masterlock.lockcode";
+   static constexpr auto SETTING_MASTERLOCK_STARTUPLOCK = "masterlock.startuplock";
+   static constexpr auto SETTING_MASTERLOCK_MAXRETRIES = "masterlock.maxretries";
++  //! 3D on a VRR display: the drivers emulate frame packing (AMLFs3d.h)
++  static constexpr auto SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D =
++      "coreelec.amlogic.framesequential3d";
+   static constexpr auto SETTING_COREELEC_AMLOGIC_NOISEREDUCTION = "coreelec.amlogic.noisereduction";
+   static constexpr auto SETTING_COREELEC_AMLOGIC_SDR2HDR = "coreelec.amlogic.sdr2hdr";
+   static constexpr auto SETTING_COREELEC_AMLOGIC_HDR2SDR = "coreelec.amlogic.hdr2sdr";
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index 72f3168782..7e1c780af6 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -10,6 +10,7 @@
+ #include <amcodec/codec.h>
+ 
+ #include "AMLDisplay.h"
++#include "AMLFs3d.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "platform/linux/SysfsPath.h"
+ #include "linux/fb.h"
+@@ -1016,6 +1017,11 @@ CAMLDisplay::CAMLDisplay()
+ {
+ }
+ 
++void CAMLDisplay::aml_fs3d_switch(bool on)
++{
++  CSysfsPath(FS3D_SWITCH, std::string(AMLFs3d::SwitchValue(on)));
++}
++
+ void CAMLDisplay::aml_refresh_display_caps()
+ {
+   // built locally so a stream opening during the update cannot see empty caps
+@@ -1082,7 +1088,19 @@ void CAMLDisplay::aml_refresh_display_caps()
+   if (amhdmitx0_support_3d.Exists())
+     support_3d = amhdmitx0_support_3d.Get<int>().value_or(0);
+ 
+-  m_support_3d = support_3d;
++  // 3D on a VRR display: the drivers emulate frame packing where the sink has
++  // none, and the sink then counts as a 3D one, with the CoreELEC control on
++  bool emulable = false;
++  CSysfsPath fs3dCap{FS3D_CAP};
++  if (fs3dCap.Exists())
++    emulable = AMLFs3d::Emulable(fs3dCap.Get<std::string>().value_or(""));
++  const auto settingsComponent = CServiceBroker::GetSettingsComponent();
++  const bool control =
++      settingsComponent && settingsComponent->GetSettings() &&
++      settingsComponent->GetSettings()->GetBool(
++          CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D);
++  m_support_3d_native = support_3d;
++  m_support_3d = AMLFs3d::Support3D(support_3d, emulable, control);
+ }
+ 
+ bool CAMLDisplay::set_native_resolution(const RESOLUTION_INFO &res, std::string framebuffer_name,
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index ec554af789..129df8c2ac 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -204,6 +204,14 @@ public:
+   bool aml_display_support_dv() const
+     { return m_hdr_caps.SupportsDolbyVision() != DolbyVisionFormat::DOLBYVISION_TYPE_NONE; }
+   bool aml_display_support_3d() const { return m_support_3d; }
++  //! 3D on a VRR display: the sink takes no 3D and the drivers emulate frame
++  //! packing for it (the CoreELEC control on), see AMLFs3d.h
++  bool aml_display_3d_emulated() const { return m_support_3d && !m_support_3d_native; }
++  //! the drivers' switch: emulate frame packing where the sink has none (on), or not
++  void aml_fs3d_switch(bool on);
++  static constexpr const char* FS3D_SWITCH = "/sys/class/amhdmitx/amhdmitx0/fs3d";
++  static constexpr const char* FS3D_CAP = "/sys/class/amhdmitx/amhdmitx0/fs3d_cap";
++  static constexpr const char* FS3D_STATE = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";
+ private:
+   std::unique_ptr<CAMLDRMUtils> m_amlDRMUtils;
+   bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO *res);
+@@ -211,5 +219,6 @@ private:
+   RenderStereoMode m_stereo_mode;
+   CHDRCapabilities m_hdr_caps;
+   bool m_is_widescreen = false;
+-  bool m_support_3d = false;
++  std::atomic<bool> m_support_3d{false};
++  std::atomic<bool> m_support_3d_native{false};
+ };
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 2ab6b8f392..026624fb0d 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -17,6 +17,7 @@
+ #include "ServiceBroker.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
++#include "interfaces/AnnouncementManager.h"
+ #include "cores/RetroPlayer/process/amlogic/RPProcessInfoAmlogic.h"
+ #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGLES.h"
+ #include "cores/DataCacheCore.h"
+@@ -45,6 +46,12 @@
+ 
+ #include "cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.h"
+ #include "platform/linux/SysfsPath.h"
++#include "filesystem/SpecialProtocol.h"
++#include "settings/lib/ISettingCallback.h"
++#include "AMLFs3d.h"
++
++#include <fstream>
++#include <iterator>
+ 
+ #include <linux/fb.h>
+ #include <poll.h>
+@@ -89,6 +96,8 @@ CWinSystemAmlogic::CWinSystemAmlogic()
+ 
+ CWinSystemAmlogic::~CWinSystemAmlogic()
+ {
++  if (auto announcements = CServiceBroker::GetAnnouncementManager())
++    announcements->RemoveAnnouncer(this);
+   MonitorStop();
+ }
+ 
+@@ -407,10 +416,85 @@ void CWinSystemAmlogic::FDEventCallback(int id, int fd, short revents, void *dat
+   }
+ }
+ 
++namespace
++{
++// 3D on a VRR display: the control's changes reach the window system
++class CFs3dControlCallback : public ISettingCallback
++{
++public:
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override
++  {
++    if (setting &&
++        setting->GetId() == CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D)
++    {
++      auto* winSystem = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem());
++      if (winSystem)
++        winSystem->Fs3dControlChanged();
++    }
++  }
++};
++CFs3dControlCallback fs3dControlCallback;
++
++/*
++ * An Active 3D (stereo mode 10) an earlier build saved is Kodi's
++ * hardware-based mode now, and turns the control on. Read from the file on
++ * disk: 10 may not survive Kodi's own load. Once Kodi saves its settings
++ * the file holds no 10, so this runs once.
++ */
++void Fs3dMigrate(CSettings& settings)
++{
++  std::ifstream file(CSpecialProtocol::TranslatePath("special://profile/guisettings.xml"));
++  if (!file)
++    return;
++  const std::string xml{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
++  const AMLFs3d::StereoMigration m = AMLFs3d::ReadStereoMigration(xml);
++  if (!m.TurnsControlOn())
++    return;
++  if (m.preferred)
++    settings.SetInt(CSettings::SETTING_VIDEOSCREEN_PREFEREDSTEREOSCOPICMODE,
++                    AMLFs3d::STEREO_MODE_HARDWAREBASED);
++  if (m.current)
++    settings.SetInt(CSettings::SETTING_VIDEOSCREEN_STEREOSCOPICMODE,
++                    AMLFs3d::STEREO_MODE_HARDWAREBASED);
++  settings.SetBool(CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D, true);
++  CLog::Log(LOGINFO, "CWinSystemAmlogic: Active 3D is now 3D on a VRR display");
++}
++} // namespace
++
++void CWinSystemAmlogic::Fs3dApplyControl()
++{
++  const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  m_amlDisplay->aml_fs3d_switch(
++      settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D));
++}
++
++void CWinSystemAmlogic::Fs3dControlChanged()
++{
++  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  if (appPlayer && appPlayer->IsPlaying())
++  {
++    m_fs3dControlPending = true;
++    return;
++  }
++  Fs3dApplyControl();
++  RefreshDisplayCapabilities();
++  UpdateResolutions();
++}
++
+ bool CWinSystemAmlogic::InitWindowSystem()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+ 
++  // a film's stop applies a change of the 3D control made during it
++  if (auto announcements = CServiceBroker::GetAnnouncementManager())
++    announcements->AddAnnouncer(this, ANNOUNCEMENT::Player);
++
++  // 3D on a VRR display: the drivers are told before any capability is read
++  Fs3dMigrate(*settings);
++  Fs3dApplyControl();
++  settings->GetSettingsManager()->RegisterCallback(
++      &fs3dControlCallback, {CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D});
++
+   RefreshDisplayCapabilities();
+ 
+   if (settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_NOISEREDUCTION))
+@@ -491,10 +575,25 @@ bool CWinSystemAmlogic::InitWindowSystem()
+ 
+ bool CWinSystemAmlogic::DestroyWindowSystem()
+ {
++  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->UnregisterCallback(
++      &fs3dControlCallback);
+   CAMLCodec::ReleaseKeptFrame();
++  if (auto announcements = CServiceBroker::GetAnnouncementManager())
++    announcements->RemoveAnnouncer(this);
+   return true;
+ }
+ 
++void CWinSystemAmlogic::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
++                                 const std::string& sender,
++                                 const std::string& message,
++                                 const CVariant& data)
++{
++  // a change of the 3D control made during the film
++  if (flag == ANNOUNCEMENT::Player && message == "OnStop" && m_amlDisplay &&
++      m_fs3dControlPending.exchange(false))
++    Fs3dControlChanged();
++}
++
+ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+                                     bool fullScreen,
+                                     RESOLUTION_INFO& res)
+@@ -632,6 +731,13 @@ void CWinSystemAmlogic::RefreshDisplayCapabilities()
+ {
+   m_amlDisplay->aml_refresh_display_caps();
+ 
++  // 3D on a VRR display: where the drivers can emulate frame packing
++  // (hdmitx21), whether or not this display can be given it
++  if (auto setting = CServiceBroker::GetSettingsComponent()->GetSettings()->GetSetting(
++          CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D))
++    setting->SetVisible(CSysfsPath(CAMLDisplay::FS3D_SWITCH).Exists() &&
++                        CSysfsPath("/sys/class/amhdmitx/amhdmitx0/vrr_cap").Exists());
++
+   // disabledolbyvision, sdr2dv and hdr2dv are chained by enable dependencies,
+   // keep them device-keyed so a disabled row always has its cause on screen
+   const bool device_dv = aml_support_dolby_vision();
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index 3d9df72776..c415c98f4b 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -6,6 +6,7 @@
+  *  See LICENSES/README.md for more information.
+  */
+ 
++#include "interfaces/IAnnouncer.h"
+ #include "AMLDisplay.h"
+ #include "DynamicDll.h"
+ 
+@@ -26,15 +27,33 @@
+ 
+ class IDispResource;
+ 
+-class CWinSystemAmlogic : public CWinSystemBase
++class CWinSystemAmlogic : public CWinSystemBase, public ANNOUNCEMENT::IAnnouncer
+ {
+ public:
++  void Announce(ANNOUNCEMENT::AnnouncementFlag flag,
++                const std::string& sender,
++                const std::string& message,
++                const CVariant& data) override;
++
++  //! 3D on a VRR display: the CoreELEC control changed. Applied while no film
++  //! plays, else when it stops.
++  void Fs3dControlChanged();
++
+   CWinSystemAmlogic();
+   virtual ~CWinSystemAmlogic();
+ 
+   bool InitWindowSystem() override;
+   bool DestroyWindowSystem() override;
+ 
++private:
++  //! 3D on a VRR display: the drivers told the control's value, the
++  //! capabilities read again with it
++  void Fs3dApplyControl();
++  //! a control change waiting for the film to stop
++  std::atomic<bool> m_fs3dControlPending{false};
++
++public:
++
+   bool CreateNewWindow(const std::string& name,
+                        bool fullScreen,
+                        RESOLUTION_INFO& res) override;

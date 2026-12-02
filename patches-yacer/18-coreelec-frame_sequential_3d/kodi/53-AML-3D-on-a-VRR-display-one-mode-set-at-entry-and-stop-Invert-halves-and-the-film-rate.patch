@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, one mode set at entry and stop,
+ Invert, halves and the film rate
+
+What Active 3D did for its own mode, for Kodi's hardware-based mode while
+the drivers emulate frame packing (aml_display_3d_emulated). Every change
+below is gated on the emulation, except the Invert change test, which
+applies on every display as it did with Active 3D.
+
+- CreateNewWindow compares the mode set as the frame-packed one Kodi asked
+  for (the drivers keep its plain name): a renderer setting its resolution
+  again needs no new window, and no display-lost pause and sink reopen at
+  every Blu-ray clip; 24 against 23.976 still forces a switch.
+- set_native_resolution sets a resolution that is not frame-packed (the
+  desktop at a stop) as 2D, "3doff" first, so a stop is one mode set.
+- SetVideoRect, in the hardware-based mode:
+  - a resolution that is not frame-packed (refresh rate switching off, a 4K
+    desktop) is replaced once by the film's frame-packed one, so the output
+    follows the film's rate whatever the setting;
+  - Invert is part of its change test (on every display), so it applies at
+    once, and while emulating swaps the GUI's halves (osd_eye_invert) with
+    the video's;
+  - a side-by-side or top-and-bottom file alternates its halves (the
+    kernel's own LR/TB values; Kodi's are stale), its right-eye-first order
+    and Invert through fa_swap_eyes;
+  - a stereo film not yet in the hardware-based mode keeps the display
+    change pending (CProcessInfo, which 11_25 waits on), so its sound
+    starts after the one mode set; closing the decoder clears it.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index a8e322c..9f2df33 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -34,6 +34,10 @@
+ #include "windowing/WinSystem.h"
+ 
+ #include "platform/linux/SysfsPath.h"
++#include "cores/DataCacheCore.h"
++#include "guilib/StereoscopicsManager.h"
++#include "messaging/ApplicationMessenger.h"
++#include "windowing/Resolution.h"
+ 
+ #include <unistd.h>
+ #include <algorithm>
+@@ -2879,6 +2883,8 @@ void CAMLCodec::CloseDecoder()
+   // A failed read (-1, e.g. connector not connected) is not an enabled core.
+   bool dv_enabled(AmlDisplay->aml_get_drmProperty("dv_enable", DRM_MODE_OBJECT_CRTC) > 0);
+   CLog::Log(LOGDEBUG, "CAMLCodec::CloseDecoder");
++  // a display change this film waited for is not the next one's
++  m_processInfo.SetDisplayChangePending(false);
+ 
+   SetPollDevice(-1);
+ 
+@@ -4063,6 +4069,49 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+     m_guiStereoMode = guiStereoMode;
+     update = true;
+   }
++  auto* amlDisplay =
++      static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->GetAmlDisplay();
++  // the viewer's left/right swap (Invert) applies at once
++  const bool stereoInvert = m_processInfo.GetVideoSettings().m_StereoInvert;
++  if (m_stereoInvert != stereoInvert)
++  {
++    m_stereoInvert = stereoInvert;
++    update = true;
++  }
++  // 3D on a VRR display: a stereo film the player will put in the
++  // hardware-based mode, not there yet (stereoscopic mode still off), waits
++  // for that mode set as it waits for any display change; Ignore never asks
++  const std::string& fpLayout = m_processInfo.GetVideoStereoMode();
++  const bool fpPending =
++      amlDisplay->aml_display_3d_emulated() && !fpLayout.empty() && fpLayout != "mono" &&
++      m_guiStereoMode == RenderStereoMode::OFF &&
++      CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
++          CSettings::SETTING_VIDEOPLAYER_STEREOSCOPICPLAYBACKMODE) !=
++          STEREOSCOPIC_PLAYBACK_MODE_IGNORE;
++  // the player starts the film once the mode is set, not into the switch
++  m_processInfo.SetDisplayChangePending(fpPending);
++  // 3D on a VRR display, hardware-based mode on a resolution that is not
++  // frame-packed (refresh rate switching off, a 4K desktop): the film's
++  // frame-packed resolution is set, once, so the output follows the film's
++  // rate whatever the refresh rate setting
++  if (amlDisplay->aml_display_3d_emulated() &&
++      m_guiStereoMode == RenderStereoMode::HARDWAREBASED &&
++      !(CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo().dwFlags &
++        D3DPRESENTFLAG_MODE3DFP))
++  {
++    if (!m_fpRepicked)
++    {
++      m_fpRepicked = true;
++      float fps = CServiceBroker::GetDataCacheCore().GetVideoFps();
++      if (fps <= 0)
++        fps = 24.0f;
++      const RESOLUTION res =
++          CResolutionUtils::ChooseBestResolution(fps, m_hints.width, m_hints.height, true);
++      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SETVIDEORESOLUTION, res, 0);
++    }
++  }
++  else
++    m_fpRepicked = false;
+   RenderStereoView guiStereoView = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView();
+   if (m_guiStereoView != guiStereoView)
+   {
+@@ -4151,7 +4200,47 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+     dst_rect.y2 = dst_rect.y1 + info.iHeight * 2 + info.iBlanking;
+   }
+ 
+-  if (static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->GetAmlDisplay()->aml_display_support_3d())
++  // 3D on a VRR display: the drivers alternate the eyes. Invert swaps the
++  // GUI's halves with the video's, at once (it is in the change test above);
++  // a side-by-side or top-and-bottom file alternates its halves, the
++  // right-eye-first order and Invert through the drivers' swap. The kernel's
++  // own LR and TB values: Kodi's MODE_3D_LR/BT above are stale.
++  const bool fpEmulated = amlDisplay->aml_display_3d_emulated() &&
++                          m_guiStereoMode == RenderStereoMode::HARDWAREBASED;
++  if (amlDisplay->aml_display_3d_emulated())
++  {
++    const int osdInvert = fpEmulated && m_stereoInvert ? 1 : 0;
++    if (osdInvert != m_fpOsdInvert)
++    {
++      CSysfsPath("/sys/module/aml_media/parameters/osd_eye_invert", osdInvert);
++      m_fpOsdInvert = osdInvert;
++    }
++  }
++  if (fpEmulated && am_private->video_format != VFORMAT_H264MVC)
++  {
++    constexpr unsigned int AML_3D_LR = 0x4;
++    constexpr unsigned int AML_3D_TB = 0x8;
++    const std::string& layout = m_processInfo.GetVideoStereoMode();
++    unsigned int halves = 0;
++    if (layout == "left_right" || layout == "right_left")
++      halves = AML_3D_LR;
++    else if (layout == "top_bottom" || layout == "bottom_top")
++      halves = AML_3D_TB;
++    if (halves)
++    {
++      const bool rightFirst = layout == "right_left" || layout == "bottom_top";
++      const int swap = rightFirst != m_stereoInvert ? 1 : 0;
++      if (swap != m_fpSwap)
++      {
++        CSysfsPath(CAMLDisplay::FS3D_SWAP, swap);
++        m_fpSwap = swap;
++      }
++      aml_set_3d_video_mode(halves | MODE_3D_FA | MODE_3D_ENABLE, false, 3);
++    }
++    else
++      aml_set_3d_video_mode(MODE_3D_DISABLE, false, 3);
++  }
++  else if (amlDisplay->aml_display_support_3d())
+   {
+     int mvc_view_mode = 3;
+     switch (am_private->video_format)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index 9da8097..664cfaa 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -184,6 +184,13 @@ private:
+   int              m_view_mode = -1;
+   RenderStereoMode m_guiStereoMode = RenderStereoMode::OFF;
+   RenderStereoView m_guiStereoView = RenderStereoView::OFF;
++  //! the viewer's left/right swap (Invert), as SetVideoRect last saw it
++  bool m_stereoInvert = false;
++  // 3D on a VRR display: what was last written to the drivers (-1 unknown),
++  // and whether the frame-packed resolution was asked for this film
++  int m_fpOsdInvert = -1;
++  int m_fpSwap = -1;
++  bool m_fpRepicked = false;
+   float            m_zoom = -1.0f;
+   int              m_contrast = -1;
+   int              m_brightness = -1;
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index 7e1c780..a53ab06 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -1022,6 +1022,12 @@ void CAMLDisplay::aml_fs3d_switch(bool on)
+   CSysfsPath(FS3D_SWITCH, std::string(AMLFs3d::SwitchValue(on)));
+ }
+ 
++bool CAMLDisplay::aml_fs3d_emulating() const
++{
++  CSysfsPath state{FS3D_STATE};
++  return state.Exists() && StringUtils::StartsWith(state.Get<std::string>().value_or(""), "on ");
++}
++
+ void CAMLDisplay::aml_refresh_display_caps()
+ {
+   // built locally so a stream opening during the update cannot see empty caps
+@@ -1108,22 +1114,30 @@ bool CAMLDisplay::set_native_resolution(const RESOLUTION_INFO &res, std::string
+ {
+   bool result = false;
+ 
++  // 3D on a VRR display: a resolution that is not frame-packed (the desktop
++  // at a stop) is set as 2D even in the hardware-based mode, "3doff" first,
++  // rather than as frame packing of a mode the drivers cannot emulate
++  RenderStereoMode mode = stereo_mode;
++  if (aml_display_3d_emulated() && mode == RenderStereoMode::HARDWAREBASED &&
++      !(res.dwFlags & D3DPRESENTFLAG_MODE3DFP))
++    mode = RenderStereoMode::OFF;
++
+   if (aml_get_cpufamily_id() < AML_T7)
+   {
+-    handle_display_stereo_mode(stereo_mode);
++    handle_display_stereo_mode(mode);
+     result = set_display_resolution(res, framebuffer_name, force_mode_switch, hotplug_mode_switch);
+-    if (stereo_mode != RenderStereoMode::OFF)
++    if (mode != RenderStereoMode::OFF)
+       CSysfsPath("/sys/class/amhdmitx/amhdmitx0/phy", 1);
+   }
+   else
+   {
+-    if (stereo_mode == RenderStereoMode::HARDWAREBASED ||
+-        stereo_mode == RenderStereoMode::OFF)
+-      handle_display_stereo_mode(stereo_mode);
++    if (mode == RenderStereoMode::HARDWAREBASED ||
++        mode == RenderStereoMode::OFF)
++      handle_display_stereo_mode(mode);
+     result = set_display_resolution(res, framebuffer_name, force_mode_switch, hotplug_mode_switch);
+-    if (stereo_mode != RenderStereoMode::HARDWAREBASED &&
+-        stereo_mode != RenderStereoMode::OFF)
+-      handle_display_stereo_mode(stereo_mode);
++    if (mode != RenderStereoMode::HARDWAREBASED &&
++        mode != RenderStereoMode::OFF)
++      handle_display_stereo_mode(mode);
+   }
+ 
+   return result;
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index 129df8c..226a34e 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -209,9 +209,13 @@ public:
+   bool aml_display_3d_emulated() const { return m_support_3d && !m_support_3d_native; }
+   //! the drivers' switch: emulate frame packing where the sink has none (on), or not
+   void aml_fs3d_switch(bool on);
++  //! the drivers emulate frame packing now (fs3d_state on)
++  bool aml_fs3d_emulating() const;
+   static constexpr const char* FS3D_SWITCH = "/sys/class/amhdmitx/amhdmitx0/fs3d";
+   static constexpr const char* FS3D_CAP = "/sys/class/amhdmitx/amhdmitx0/fs3d_cap";
+   static constexpr const char* FS3D_STATE = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";
++  //! the drivers' eye swap: right-eye-first sources and the viewer's Invert
++  static constexpr const char* FS3D_SWAP = "/sys/module/aml_media/parameters/fa_swap_eyes";
+ private:
+   std::unique_ptr<CAMLDRMUtils> m_amlDRMUtils;
+   bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO *res);
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index c35cb9b..c98fc29 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -137,6 +137,15 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+     SetPresentationReady(false);
+     return false;
+   }
++  // 3D on a VRR display: the mode set is the frame-packed one Kodi asked for,
++  // under its plain name; compared as frame packing, a renderer's resolution
++  // set again needs no new window (and 24 against 23.976 still forces a switch)
++  if (stereo_mode == RenderStereoMode::HARDWAREBASED &&
++      m_amlDisplay->aml_display_3d_emulated() && m_amlDisplay->aml_fs3d_emulating())
++  {
++    current_resolution.dwFlags |= D3DPRESENTFLAG_MODE3DFP;
++    current_resolution.iBlanking = res.iBlanking;
++  }
+ 
+   const std::string new_hdrStr = CStreamDetails::HdrTypeToString(hdrType);
+   const std::string old_hdrStr = CStreamDetails::HdrTypeToString(m_hdrType);

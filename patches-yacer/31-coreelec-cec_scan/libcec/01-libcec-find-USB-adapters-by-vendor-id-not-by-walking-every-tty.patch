@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:00:00 -0500
+Subject: [PATCH] libcec: find USB adapters by vendor id, not by walking every tty
+
+Kodi rescans its CEC bus every 5 seconds, and with libudev the Pulse-Eight
+USB detection enumerated every tty device in sysfs, resolved each one's
+grandparent and read its idVendor/idProduct, only to keep the few whose
+grandparent is a Pulse-Eight adapter. On a box with 72 ttys that is about
+4,200 sysfs opens and 40 ms of CPU per scan (7-26 ms bursts on one core
+seen in a scheduler trace), all of it for nothing on a box with no USB
+adapter: the aocec adapter is found elsewhere.
+
+List the USB devices whose idVendor is Pulse-Eight's instead, check the
+product id as before, and count an adapter only when a tty device exists
+below it, as the tty walk required. The port name comes from FindComPort
+as before, so the same adapters are found with the same names; the scan
+still runs each time, so a plugged or unplugged adapter is seen as before.
+
+Measured with a harness calling FindAdapters on the box's sysfs (strace -c):
+no adapter, 4,161 -> 986 opens, 40 -> 10 ms per scan; with the ids set to a
+USB serial gadget that is present (two ttys), the same single device and
+port found before and after, 4,128 -> 1,685 opens.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/src/libcec/adapter/Pulse-Eight/USBCECAdapterDetection.cpp
++++ b/src/libcec/adapter/Pulse-Eight/USBCECAdapterDetection.cpp
+@@ -363,6 +363,24 @@
+   return iFound;
+ }
+ 
++#if defined(HAVE_LIBUDEV)
++// an adapter counts once its serial port exists: a tty device below it
++static bool HasTtyBelow(struct udev *udev, struct udev_device *pdev)
++{
++  bool bHasTty(false);
++  struct udev_enumerate *ttys = udev_enumerate_new(udev);
++  if (ttys)
++  {
++    udev_enumerate_add_match_subsystem(ttys, "tty");
++    udev_enumerate_add_match_parent(ttys, pdev);
++    udev_enumerate_scan_devices(ttys);
++    bHasTty = udev_enumerate_get_list_entry(ttys) != NULL;
++    udev_enumerate_unref(ttys);
++  }
++  return bHasTty;
++}
++#endif
++
+ uint8_t CUSBCECAdapterDetection::FindAdaptersUdev(cec_adapter_descriptor *deviceList, uint8_t iBufSize, const char *strDevicePath /* = NULL */)
+ {
+   uint8_t iFound(0);
+@@ -374,10 +392,16 @@
+ 
+   struct udev_enumerate *enumerate;
+   struct udev_list_entry *devices, *dev_list_entry;
+-  struct udev_device *dev, *pdev;
++  struct udev_device *pdev;
+   enumerate = udev_enumerate_new(udev);
+ 
+-  udev_enumerate_add_match_subsystem(enumerate, "tty");
++  // List only the USB devices with Pulse-Eight's vendor id, then look for
++  // their tty below them. Walking every tty device instead costs thousands of
++  // sysfs opens per scan, and the scan runs every few seconds.
++  char strVendor[8];
++  snprintf(strVendor, sizeof(strVendor), "%04x", CEC_VID);
++  udev_enumerate_add_match_subsystem(enumerate, "usb");
++  udev_enumerate_add_match_sysattr(enumerate, "idVendor", strVendor);
+   udev_enumerate_scan_devices(enumerate);
+   devices = udev_enumerate_get_list_entry(enumerate);
+   udev_list_entry_foreach(dev_list_entry, devices)
+@@ -385,26 +409,20 @@
+     const char *strPath;
+     strPath = udev_list_entry_get_name(dev_list_entry);
+ 
+-    dev = udev_device_new_from_syspath(udev, strPath);
+-    if (!dev)
++    pdev = udev_device_new_from_syspath(udev, strPath);
++    if (!pdev)
+       continue;
+ 
+-    // do not call udev_device_get_parent(udev_device_get_parent(dev))
+-    // directly as a null return on the parent will cause an assert in
+-    // udev_device_get_parent
+-    pdev = udev_device_get_parent(dev);
+-    if (pdev)
+-      pdev = udev_device_get_parent(pdev);
+-    if (!pdev || !udev_device_get_sysattr_value(pdev, "idVendor") || !udev_device_get_sysattr_value(pdev, "idProduct"))
++    if (!udev_device_get_sysattr_value(pdev, "idVendor") || !udev_device_get_sysattr_value(pdev, "idProduct"))
+     {
+-      udev_device_unref(dev);
++      udev_device_unref(pdev);
+       continue;
+     }
+ 
+     int iVendor, iProduct;
+     sscanf(udev_device_get_sysattr_value(pdev, "idVendor"), "%x", &iVendor);
+     sscanf(udev_device_get_sysattr_value(pdev, "idProduct"), "%x", &iProduct);
+-    if (iVendor == CEC_VID && (iProduct == CEC_PID || iProduct == CEC_PID2))
++    if (iVendor == CEC_VID && (iProduct == CEC_PID || iProduct == CEC_PID2) && HasTtyBelow(udev, pdev))
+     {
+       std::string strPath(udev_device_get_syspath(pdev));
+       if (!strDevicePath || !strcmp(strPath.c_str(), strDevicePath))
+@@ -421,7 +439,7 @@
+         }
+       }
+     }
+-    udev_device_unref(dev);
++    udev_device_unref(pdev);
+ 
+     if (iFound >= iBufSize)
+       break;

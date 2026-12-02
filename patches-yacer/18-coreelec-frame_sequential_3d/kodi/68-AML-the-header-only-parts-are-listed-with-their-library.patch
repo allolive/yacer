@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 24 Nov 2026 17:10:00 -0500
+Subject: [PATCH] AML: the header-only parts are listed with their library
+
+AMLPicProbe.h and AMLFs3d.h hold inline code only and were in no HEADERS list. They build as before;
+listed, IDEs and install rules see them like every other header.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 3f67ff9..827664d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -54,4 +54,9 @@ if(("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_
+   list(APPEND HEADERS DVDVideoCodecDRMPRIME.h)
+ endif()
+ 
++# header-only AML parts
++if(TARGET ${APP_NAME_LC}::AML)
++  list(APPEND HEADERS AMLPicProbe.h)
++endif()
++
+ core_add_library(dvdvideocodecs)
+diff --git a/xbmc/windowing/amlogic/CMakeLists.txt b/xbmc/windowing/amlogic/CMakeLists.txt
+index 3c7b579..37db0f3 100644
+--- a/xbmc/windowing/amlogic/CMakeLists.txt
++++ b/xbmc/windowing/amlogic/CMakeLists.txt
+@@ -11,4 +11,6 @@ if(TARGET ${APP_NAME_LC}::OpenGLES)
+   list(APPEND HEADERS WinSystemAmlogicGLESContext.h)
+ endif()
+ 
++list(APPEND HEADERS AMLFs3d.h)
++
+ core_add_library(windowing_Amlogic)

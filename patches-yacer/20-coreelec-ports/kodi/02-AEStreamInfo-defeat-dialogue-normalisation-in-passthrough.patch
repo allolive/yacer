@@ -27,10 +27,10 @@ Co-authored-by: pannal <1359593+pannal@users.noreply.github.com>
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index 393c415b8c..a9b710325b 100644
+index d3a98d2..3acbfff 100644
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -26587,3 +26587,34 @@ msgstr ""
+@@ -26600,3 +26600,34 @@ msgstr ""
  msgctxt "#40804"
  msgid "{0:.1f} dB"
  msgstr ""
@@ -66,12 +66,12 @@ index 393c415b8c..a9b710325b 100644
 +msgstr ""
 +
 diff --git a/system/settings/settings.xml b/system/settings/settings.xml
-index cadb8f5e80..e3d7de17b6 100755
+index 718b1a8..dd16123 100755
 --- a/system/settings/settings.xml
 +++ b/system/settings/settings.xml
-@@ -4356,6 +4356,25 @@
-           <default>true</default>
-           <control type="toggle" />
+@@ -4383,6 +4383,25 @@
+             <formatlabel>14046</formatlabel>
+           </control>
          </setting>
 +        <setting id="coreelec.audio.dialnormdefeat" type="list[integer]" label="60050" help="60051">
 +          <level>2</level>
@@ -96,7 +96,7 @@ index cadb8f5e80..e3d7de17b6 100755
      </category>
      <category id="cache" label="439" help="36399">
 diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
-index 9e7f72f15e..2ba084a11c 100644
+index 02fad0e..cf2883f 100644
 --- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
 +++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.cpp
 @@ -218,6 +218,18 @@ void CAEStreamParser::GetPacket(uint8_t** buffer, unsigned int* bufferSize)
@@ -572,7 +572,7 @@ index 9e7f72f15e..2ba084a11c 100644
  bool CAEStreamParser::TrySyncAC3(uint8_t* data,
                                   unsigned int size,
                                   bool resyncing,
-@@ -805,6 +1264,19 @@ unsigned int CAEStreamParser::SyncTrueHD(uint8_t* data, unsigned int size)
+@@ -812,6 +1271,19 @@ unsigned int CAEStreamParser::SyncTrueHD(uint8_t* data, unsigned int size)
        if (((data[4 + major_sync_size - 1] << 8) | data[4 + major_sync_size - 2]) != crc)
          continue;
  
@@ -593,20 +593,20 @@ index 9e7f72f15e..2ba084a11c 100644
        m_info.m_sampleRate = (rate & 0x8 ? 44100 : 48000) << (rate & 0x7);
        m_substreams = (data[20] & 0xF0) >> 4;
 diff --git a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
-index 4840ac7f80..56767e6fa4 100644
+index 3bcdf43..255a401 100644
 --- a/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
 +++ b/xbmc/cores/AudioEngine/Utils/AEStreamInfo.h
-@@ -58,6 +58,9 @@ public:
-   int AddData(uint8_t *data, unsigned int size, uint8_t **buffer = NULL, unsigned int *bufferSize = 0);
+@@ -59,6 +59,9 @@ public:
  
    void SetCoreOnly(bool value) { m_coreOnly = value; }
+   void SetDTSHDMA(bool value) { m_dtsHDMA = value; }
 +  void SetDefeatAC3DialNorm(bool value) { m_defeatAC3DialNorm = value; }
 +  void SetDefeatTrueHDDialNorm(bool value) { m_defeatTrueHDDialNorm = value; }
 +  void SetDefeatDTSDialNorm(bool value) { m_defeatDTSDialNorm = value; }
    unsigned int IsValid() const { return m_hasSync; }
    unsigned int GetSampleRate() const { return m_info.m_sampleRate; }
    unsigned int GetChannels() const { return m_info.m_channels; }
-@@ -80,6 +83,9 @@ private:
+@@ -81,6 +84,9 @@ private:
  
    CAEStreamInfo m_info;
    bool m_coreOnly = false;
@@ -616,7 +616,7 @@ index 4840ac7f80..56767e6fa4 100644
    unsigned int m_needBytes = 0;
    ParseFunc m_syncFunc;
    bool m_hasSync = false;
-@@ -92,6 +98,8 @@ private:
+@@ -94,6 +100,8 @@ private:
    AVCRC m_crcTrueHD[1024];  /* TrueHD crc table */
  
    void GetPacket(uint8_t **buffer, unsigned int *bufferSize);
@@ -626,7 +626,7 @@ index 4840ac7f80..56767e6fa4 100644
    bool TrySyncAC3(uint8_t *data, unsigned int size, bool resyncing, bool wantEAC3dependent);
    unsigned int SyncAC3(uint8_t *data, unsigned int size);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
-index be32e5f4fa..cee71c749e 100644
+index 7de293a..28f5048 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Audio/DVDAudioCodecPassthrough.cpp
 @@ -9,7 +9,11 @@
@@ -641,10 +641,10 @@ index be32e5f4fa..cee71c749e 100644
  #include "utils/log.h"
  
  #include <algorithm>
-@@ -48,6 +52,26 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
- {
+@@ -49,6 +53,26 @@ bool CDVDAudioCodecPassthrough::Open(CDVDStreamInfo &hints, CDVDCodecOptions &op
    m_hints = hints;
    m_parser.SetCoreOnly(false);
+   m_parser.SetDTSHDMA(m_format.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_DTSHD_MA);
 +
 +  bool defeatAC3 = false;
 +  bool defeatTrueHD = false;
@@ -669,10 +669,10 @@ index be32e5f4fa..cee71c749e 100644
    {
      case CAEStreamInfo::STREAM_TYPE_AC3:
 diff --git a/xbmc/settings/Settings.h b/xbmc/settings/Settings.h
-index c5a4e46bcf..8bc74e9290 100644
+index 80205ca..1418813 100644
 --- a/xbmc/settings/Settings.h
 +++ b/xbmc/settings/Settings.h
-@@ -439,6 +439,7 @@ public:
+@@ -442,6 +442,7 @@ public:
    static constexpr auto SETTING_AUDIOOUTPUT_TRUEHDPASSTHROUGH = "audiooutput.truehdpassthrough";
    static constexpr auto SETTING_AUDIOOUTPUT_DTSHDPASSTHROUGH = "audiooutput.dtshdpassthrough";
    static constexpr auto SETTING_AUDIOOUTPUT_DTSHDCOREFALLBACK = "audiooutput.dtshdcorefallback";

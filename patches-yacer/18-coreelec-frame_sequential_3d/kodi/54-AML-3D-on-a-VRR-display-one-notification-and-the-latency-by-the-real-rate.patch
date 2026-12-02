@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, one notification, and the latency by
+ the real rate
+
+As Active 3D had them, for Kodi's hardware-based mode while the drivers
+emulate frame packing:
+
+- One notification per entry, "Active 3D: 23.976 fps at 95.904 Hz, 1080p
+  165 Hz base", from the drivers' fs3d_state, in place of the stereo mode's
+  own: one shared condition in StereoscopicsManager, the only place that
+  notification is made, leaves out the hardware-based mode while it is
+  emulated.
+- The advancedsettings latency tweak is chosen by the rate the output
+  really runs at (N x f), so a 3D latency configured by rate
+  (<refresh><min>95</min><max>121</max>) still applies. Every clock keeps
+  the frame-packed mode's rate: only the tweak's lookups (the render
+  manager's and the two AML ones) ask the new
+  CWinSystemBase::GetLatencyTweakRate(), the resolution's rate unless a
+  platform overrides it, and the render manager looks its tweak up again
+  when that rate changes under the same resolution (the emulation entered
+  or left). The AML override reads fs3d_state while emulating, else the
+  resolution's rate as the main thread last read it.
+
+Shared code: the generic accessor, its use in the render manager, and the
+notification's condition.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 9630ce1..03dc02e 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25865,6 +25865,12 @@ msgctxt "#60151"
+ msgid "Plays 3D films frame-sequentially on a 2D display with game VRR, for active shutter glasses: choose Kodi's hardware-based 3D mode. Off: 3D films play in 2D on such a display."
+ msgstr ""
+ 
++#. Notification when 3D on a VRR display starts: the film's frame rate, the refresh it plays at and the base mode's
++#: xbmc/windowing/amlogic/AMLDisplay.cpp
++msgctxt "#60113"
++msgid "Active 3D: {0:.3f} fps at {1:.3f} Hz, 1080p {2:d} Hz base"
++msgstr ""
++
+ #empty strings from id 39220 to 39899
+ 
+ #. List formatting: pattern used to join a list of exactly two items, e.g. "A and B"
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+index 54036a8..551882c 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -338,7 +338,12 @@ void CRenderManager::FrameMove()
+ 
+     if (m_renderState == STATE_UNCONFIGURED)
+       return;
+-    else if (m_renderState == STATE_CONFIGURING)
++
++    // a rate the platform changed under the same resolution: the tweak follows
++    if (CServiceBroker::GetWinSystem()->GetLatencyTweakRate() != m_latencyRefresh)
++      UpdateLatencyTweak();
++
++    if (m_renderState == STATE_CONFIGURING)
+     {
+       lock.unlock();
+       std::unique_lock threadLock(m_presentThreadLock);
+@@ -957,7 +962,8 @@ void CRenderManager::PresentBlend(bool clear, DWORD flags, DWORD alpha)
+ 
+ void CRenderManager::UpdateLatencyTweak()
+ {
+-  float fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
++  float fps = CServiceBroker::GetWinSystem()->GetLatencyTweakRate();
++  m_latencyRefresh = fps;
+   const RESOLUTION_INFO res = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+   const bool isHDREnabled = CServiceBroker::GetWinSystem()->GetOSHDRStatus() == HDR_STATUS::HDR_ON;
+   const bool isHDRUsed = isHDREnabled && (m_picture.hdrType != StreamHdrType::HDR_TYPE_NONE);
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+index 971f7ec..c4a101a 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -225,6 +225,9 @@ protected:
+   /// Display latency tweak value from AdvancedSettings for the current refresh rate
+   /// in milliseconds
+   std::atomic<double> m_latencyTweak{0.0};
++  /// The rate m_latencyTweak was looked up with; the platform may change it
++  /// without a resolution change (GetLatencyTweakRate)
++  std::atomic<float> m_latencyRefresh{0.0f};
+   /// Display latency updated in PrepareNextRender in DVD clock units, includes m_latencyTweak
+   std::atomic<double> m_displayLatency = 0.0;
+   std::atomic_int m_videoDelay = {};
+diff --git a/xbmc/guilib/StereoscopicsManager.cpp b/xbmc/guilib/StereoscopicsManager.cpp
+index 320b1ce..21dccd3 100644
+--- a/xbmc/guilib/StereoscopicsManager.cpp
++++ b/xbmc/guilib/StereoscopicsManager.cpp
+@@ -567,7 +567,13 @@ void CStereoscopicsManager::ApplyStereoMode(const RenderStereoMode mode, bool no
+         Notify();
+     }
+ 
+-    if (notify)
++    // the hardware-based mode the drivers emulate says so itself once the
++    // output runs, with the rate it runs at
++    if (notify &&
++        !(mode == RenderStereoMode::HARDWAREBASED &&
++          static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())
++              ->GetAmlDisplay()
++              ->aml_display_3d_emulated()))
+       CGUIDialogKaiToast::QueueNotification(
+           CGUIDialogKaiToast::Info,
+           CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(36501),
+diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
+index 56b790f..620dff1 100644
+--- a/xbmc/utils/AMLUtils.cpp
++++ b/xbmc/utils/AMLUtils.cpp
+@@ -584,7 +584,7 @@ double aml_render_display_latency(StreamHdrType hdrType, float audioDelay)
+ 
+   const bool isHDRUsed =
+       winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON && hdrType != StreamHdrType::HDR_TYPE_NONE;
+-  float refresh = aml_resolution_rate();
++  float refresh = winSystem->GetLatencyTweakRate();
+   if (gfx.GetVideoResolution() == RES_WINDOW)
+     refresh = 0;
+ 
+@@ -624,7 +624,7 @@ double aml_render_chosen_offset(StreamHdrType hdrType, float audioDelay)
+ 
+   const bool isHDRUsed =
+       winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON && hdrType != StreamHdrType::HDR_TYPE_NONE;
+-  float refresh = aml_resolution_rate();
++  float refresh = winSystem->GetLatencyTweakRate();
+   if (gfx.GetVideoResolution() == RES_WINDOW)
+     refresh = 0;
+ 
+diff --git a/xbmc/windowing/WinSystem.cpp b/xbmc/windowing/WinSystem.cpp
+index d02084b..9e2a530 100644
+--- a/xbmc/windowing/WinSystem.cpp
++++ b/xbmc/windowing/WinSystem.cpp
+@@ -314,6 +314,11 @@ CGraphicContext& CWinSystemBase::GetGfxContext() const
+   return *m_gfxContext;
+ }
+ 
++float CWinSystemBase::GetLatencyTweakRate()
++{
++  return m_gfxContext->GetFPS();
++}
++
+ std::shared_ptr<CDPMSSupport> CWinSystemBase::GetDPMSManager()
+ {
+   return m_dpms;
+diff --git a/xbmc/windowing/WinSystem.h b/xbmc/windowing/WinSystem.h
+index c6e6c21..a41703c 100644
+--- a/xbmc/windowing/WinSystem.h
++++ b/xbmc/windowing/WinSystem.h
+@@ -144,6 +144,16 @@ public:
+    */
+   void SetLowLatencyPresentation(bool lowLatency) { m_lowLatencyPresentation = lowLatency; }
+ 
++  /*!
++   * \brief The rate the advancedsettings latency tweak is chosen by
++   *
++   * The refresh rate of the current resolution, unless the platform runs the
++   * output at another rate than its timing shows (frame packing emulated at a
++   * multiple of the film rate): then the rate it really runs at, so a latency
++   * can be configured for it by rate.
++   */
++  virtual float GetLatencyTweakRate();
++
+   virtual bool Minimize() { return false; }
+   virtual bool Restore() { return false; }
+   virtual bool Hide() { return false; }
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index a53ab06..480621f 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -5,14 +5,18 @@
+  *  See LICENSES/README.md for more information.
+  */
+ #include <drm_fourcc.h>
++#include <cstdio>
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <amcodec/codec.h>
+ 
+ #include "AMLDisplay.h"
+ #include "AMLFs3d.h"
++#include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/SpecialProtocol.h"
+ #include "platform/linux/SysfsPath.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
+ #include "linux/fb.h"
+ #include "rendering/RenderSystem.h"
+ #include "ServiceBroker.h"
+@@ -1028,6 +1032,45 @@ bool CAMLDisplay::aml_fs3d_emulating() const
+   return state.Exists() && StringUtils::StartsWith(state.Get<std::string>().value_or(""), "on ");
+ }
+ 
++float CAMLDisplay::aml_fs3d_output_rate() const
++{
++  CSysfsPath state{FS3D_STATE};
++  float film = 0.0f, rate = 0.0f;
++  if (!state.Exists() ||
++      std::sscanf(state.Get<std::string>().value_or("").c_str(), "on %f %f", &film, &rate) != 2)
++    return 0.0f;
++  return rate;
++}
++
++/*
++ * What Kodi's own notification of the stereo mode cannot know, once per
++ * entry: the rate it plays at ("23.976 fps at 95.904 Hz, 1080p 165 Hz base"),
++ * read from the drivers
++ */
++void CAMLDisplay::aml_fs3d_notify_entry(bool entered)
++{
++  if (!entered)
++  {
++    m_fpNotified = false;
++    return;
++  }
++  if (m_fpNotified)
++    return;
++  CSysfsPath state{FS3D_STATE};
++  float film = 0.0f, rate = 0.0f;
++  char base[40] = {};
++  int baseHz = 0;
++  if (!state.Exists() ||
++      std::sscanf(state.Get<std::string>().value_or("").c_str(), "on %f %f %39s %d", &film,
++                  &rate, base, &baseHz) != 4)
++    return;
++  m_fpNotified = true;
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, strings.Get(36501),
++                                        StringUtils::Format(strings.Get(60113), film, rate,
++                                                            baseHz));
++}
++
+ void CAMLDisplay::aml_refresh_display_caps()
+ {
+   // built locally so a stream opening during the update cannot see empty caps
+@@ -1140,6 +1183,11 @@ bool CAMLDisplay::set_native_resolution(const RESOLUTION_INFO &res, std::string
+       handle_display_stereo_mode(mode);
+   }
+ 
++  // 3D on a VRR display: the rate it plays at, once per entry
++  if (aml_display_3d_emulated())
++    aml_fs3d_notify_entry(result && mode == RenderStereoMode::HARDWAREBASED &&
++                          (res.dwFlags & D3DPRESENTFLAG_MODE3DFP));
++
+   return result;
+ }
+ 
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index 226a34e..0c99a89 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -211,6 +211,11 @@ public:
+   void aml_fs3d_switch(bool on);
+   //! the drivers emulate frame packing now (fs3d_state on)
+   bool aml_fs3d_emulating() const;
++  //! the real output rate while emulating (fs3d_state's N x f), else 0
++  float aml_fs3d_output_rate() const;
++  //! entering emulated frame packing: say the rate it plays at, once
++  void aml_fs3d_notify_entry(bool entered);
++  bool m_fpNotified = false;
+   static constexpr const char* FS3D_SWITCH = "/sys/class/amhdmitx/amhdmitx0/fs3d";
+   static constexpr const char* FS3D_CAP = "/sys/class/amhdmitx/amhdmitx0/fs3d_cap";
+   static constexpr const char* FS3D_STATE = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index f4c6418..960f059 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -821,6 +821,21 @@ float CWinSystemAmlogic::GetDisplayLatency()
+   return CAMLLatencyStore::GetInstance().Get();
+ }
+ 
++float CWinSystemAmlogic::GetLatencyTweakRate()
++{
++  // emulated frame packing runs the output at N x f, while every clock sees
++  // the frame-packed mode's f: a 3D latency is configured by the real rate
++  // (<refresh><min>95</min><max>121</max>), as Active 3D had it
++  if (m_amlDisplay && m_amlDisplay->aml_display_3d_emulated())
++  {
++    const float rate = m_amlDisplay->aml_fs3d_output_rate();
++    if (rate > 0.0f)
++      return rate;
++  }
++  // the resolution's rate as the main thread last read it: this runs on every thread
++  return aml_resolution_rate();
++}
++
+ void CWinSystemAmlogic::RegisterRenderThread()
+ {
+   m_renderThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index c415c98..f8c1a61 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -83,6 +83,10 @@ public:
+   //! the display switches, instead of against a free-running clock.
+   float GetFrameLatencyAdjustment() override;
+ 
++  //! 3D on a VRR display: the rate the drivers run the output at (fs3d_state),
++  //! else the resolution's
++  float GetLatencyTweakRate() override;
++
+   //! \brief Name the thread that schedules frames. Until this is called the
+   //! cached value is served to everyone, which is the base-class behaviour.
+   void RegisterRenderThread();

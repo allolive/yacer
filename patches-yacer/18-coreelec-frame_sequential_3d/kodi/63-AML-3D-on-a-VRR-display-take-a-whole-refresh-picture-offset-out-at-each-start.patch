@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display, take a whole-refresh picture
+ offset out at each start
+
+18_44's rule for HFR VRR, on the drivers' emulation. A frame spans several
+refreshes of the real output (N x f) and the renderer flips it from its
+early branch, a whole refresh before it is due: with HFR VRR every start
+and resume landed one whole refresh late, 15.8 ms at 96 Hz on two films,
+starts and resumes alike, on top of where the genlock aims (11_48).
+
+While the drivers emulate frame packing, a whole refresh of the rate they
+run the output at (fs3d_state, 18_54) is taken out of the frame latency
+from the first picture, clock and audio untouched, rather than waiting for
+11_48's backstop to measure it. A whole one: anything else moves the
+decision the genlock placed onto the fold. The render thread reads the
+rate where it reads the frame latency; other threads are served what it
+read.
+
+It is numbered after 18_62 because it needs the emulation's state (18_52,
+18_54); it replaces 18_44, which took the same refresh out in HFR VRR.
+Whether the emulation still needs it is for a box A/B to show.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 591c391..0550b74 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -858,12 +858,25 @@ float CWinSystemAmlogic::GetFrameLatencyAdjustment()
+   // is served the cached one rather than taking a DRM read of its own.
+   // The genlock's placement rides on top: it moves which frame is shown at a
+   // clock time the way a step in the clock would, without the step.
++  // 3D on a VRR display lands a refresh of the real output rate after where
++  // the genlock aims, on every start and resume alike, so it is taken out from
++  // the first picture rather than measured after it. A whole one: anything
++  // else moves the decision the genlock placed onto the fold. Read on the
++  // render thread; any other thread is served what it read.
+   if (std::this_thread::get_id() == m_renderThread.load(std::memory_order_relaxed))
++  {
++    const float rate = m_amlDisplay && m_amlDisplay->aml_display_3d_emulated()
++                           ? m_amlDisplay->aml_fs3d_output_rate()
++                           : 0.0f;
++    const float fs3dMs = rate > 0.0f ? -1000.0f / rate : 0.0f;
++    m_fs3dOffsetMs.store(fs3dMs, std::memory_order_relaxed);
+     return SampleFrameLatency() + CAMLGenlock::Placement() +
+-           CAMLLatencyStore::GetInstance().GetShift();
++           CAMLLatencyStore::GetInstance().GetShift() + fs3dMs;
++  }
+ 
+   return m_frameLatencyMs.load(std::memory_order_relaxed) + CAMLGenlock::Placement() +
+-         CAMLLatencyStore::GetInstance().GetShift();
++         CAMLLatencyStore::GetInstance().GetShift() +
++         m_fs3dOffsetMs.load(std::memory_order_relaxed);
+ }
+ 
+ float CWinSystemAmlogic::SampleFrameLatency()
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index f8c1a61..ae11c6d 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -140,6 +140,9 @@ private:
+   RenderStereoMode m_stereoModeSeen{RenderStereoMode::OFF};
+   std::atomic<std::thread::id> m_renderThread{};
+   std::atomic<float> m_frameLatencyMs{0.0f};
++  //! 3D on a VRR display: the whole refresh taken out at each start, as the
++  //! render thread last read it
++  std::atomic<float> m_fs3dOffsetMs{0.0f};
+   std::atomic<float> m_vblankPhaseMs{0.0f};
+   struct callback_data
+   {

@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 07:45:00 -0500
+Subject: [PATCH] service: turn the joystick add-on off once
+
+Kodi's manifest lists peripheral.joystick as optional, so every profile
+starts with it enabled, and Kodi's add-on bus asks it for devices every
+5 seconds: 6-8 % of one core on an S905X5 box with no gamepad attached.
+
+When the settings service starts (Kodi's add-on database is loaded by
+then), disable it once through JSON-RPC and record that in
+oe_settings.xml (yacer/joystick_off_once). The step is taken on a new
+profile and on the first start of an existing one after the update, and
+never again on that profile: enabling the add-on again under Settings >
+Add-ons > Peripheral libraries is kept across restarts and updates. A
+profile without the add-on is left alone and records nothing; a failed
+disable records nothing and is tried at the next start. Other add-ons are
+not touched.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/src/service.py
++++ b/src/service.py
+@@ -15,6 +15,7 @@
+ import os
+ import xbmcaddon
+ import filecmp
++import yacer_once
+ 
+ class service_thread(threading.Thread):
+ 
+@@ -122,6 +123,7 @@
+ dbus_utils.LOOP_THREAD.start()
+ oe.load_modules()
+ oe.start_service()
++yacer_once.joystick_off_once(oe.__oe__)
+ monitor = service_thread(oe.__oe__)
+ monitor.start()
+ 
+--- /dev/null
++++ b/src/yacer_once.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++# Copyright (C) 2026-present allolive
++
++# One-time steps these builds take on a profile, each recorded in
++# oe_settings.xml so it is never taken again on that profile.
++
++import json
++import xbmc
++
++ADDON = 'peripheral.joystick'
++
++
++def _rpc(method, params):
++    query = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params}
++    return json.loads(xbmc.executeJSONRPC(json.dumps(query)))
++
++
++def _log(text, level=xbmc.LOGINFO):
++    xbmc.log('## CoreELEC Addon ## yacer_once ## %s' % text, level)
++
++
++def joystick_off_once(oe):
++    """Disable the joystick add-on once per profile.
++
++    Kodi enables it on every profile and its bus asks it for devices every
++    5 seconds, which costs CPU on a box with no gamepad. Turn it off once;
++    whoever enables it again (Settings > Add-ons > Peripheral libraries)
++    keeps it, because the step is recorded and not taken again.
++    """
++    try:
++        if oe.read_setting('yacer', 'joystick_off_once') == 'done':
++            return
++        answer = _rpc('Addons.GetAddonDetails',
++                      {'addonid': ADDON, 'properties': ['enabled']})
++        if 'error' in answer:
++            # Not installed: nothing to turn off, and nothing to record, so
++            # an image that carries it later still takes the step.
++            return
++        enabled = answer['result']['addon']['enabled']
++        if enabled:
++            answer = _rpc('Addons.SetAddonEnabled',
++                          {'addonid': ADDON, 'enabled': False})
++            if answer.get('result') != 'OK':
++                _log('could not disable %s: %s' % (ADDON, json.dumps(answer)),
++                     xbmc.LOGERROR)
++                return
++        oe.write_setting('yacer', 'joystick_off_once', 'done')
++        if oe.read_setting('yacer', 'joystick_off_once') != 'done':
++            _log('%s disabled, but the step could not be recorded' % ADDON,
++                 xbmc.LOGERROR)
++            return
++        _log('%s %s once; enabling it again is kept' %
++             (ADDON, 'disabled' if enabled else 'was already disabled,'))
++    except Exception as e:
++        _log('ERROR: (%s)' % repr(e), xbmc.LOGERROR)

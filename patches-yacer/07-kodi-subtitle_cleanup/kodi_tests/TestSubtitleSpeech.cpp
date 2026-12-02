@@ -9,6 +9,7 @@
 #include "cores/VideoPlayer/DVDSubtitles/SubtitleSpeech.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -267,4 +268,161 @@ TEST(SubtitleSpeech, DetectorTakesOnlyItsOwnWeights)
   // a network of zeros is undecided about anything
   const std::vector<float> chunk(SPEECH_CHUNK, 0.25f);
   EXPECT_FLOAT_EQ(detector.Process(chunk.data()), 0.5f);
+}
+
+namespace
+{
+//! Every offset under every ratio laid afresh, as the search did before it kept what it had laid:
+//! the lines moved, against the speech less its mean, stretch by stretch.
+std::vector<std::vector<double>> Afresh(const std::vector<Cue>& lines, const std::vector<Heard>& heard)
+{
+  std::vector<Cue> cues;
+  double longest = 0;
+  for (const Cue& cue : lines)
+    if (cue.stop > cue.start)
+    {
+      cues.push_back(cue);
+      longest = std::max(longest, cue.stop - cue.start);
+    }
+  std::sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.start < b.start; });
+  double sum = 0;
+  size_t frames = 0;
+  for (const Heard& h : heard)
+  {
+    for (const float p : h.speech)
+      sum += p;
+    frames += h.speech.size();
+  }
+  const double mean = sum / frames;
+  struct Stretch
+  {
+    double start;
+    double stop;
+    std::vector<double> excess;
+    std::vector<double> running;
+  };
+  std::vector<Stretch> stretches;
+  for (const Heard& h : heard)
+  {
+    if (h.speech.empty())
+      continue;
+    Stretch s{h.start, h.start + h.speech.size() * SPEECH_FRAME, {}, {0}};
+    for (const float p : h.speech)
+    {
+      s.excess.push_back(p - mean);
+      s.running.push_back(s.running.back() + s.excess.back());
+    }
+    stretches.push_back(std::move(s));
+  }
+  const int steps = static_cast<int>(MAX_OFFSET / 0.1 + 0.5);
+  std::vector<std::vector<double>> agreements;
+  for (const double scale : Scales())
+  {
+    std::vector<double> agreement;
+    for (int k = -steps; k <= steps; ++k)
+    {
+      const double offset = k * 0.1;
+      double total = 0;
+      for (const Stretch& h : stretches)
+      {
+        const auto at = [&](double t)
+        {
+          const double f = std::clamp((t - h.start) / SPEECH_FRAME, 0.0,
+                                      static_cast<double>(h.excess.size()));
+          const size_t i = std::min(static_cast<size_t>(f), h.excess.size() - 1);
+          return h.running[i] + (f - i) * h.excess[i];
+        };
+        const double from = (h.start - offset) / scale - longest;
+        const double to = (h.stop - offset) / scale;
+        auto it = std::lower_bound(cues.begin(), cues.end(), from,
+                                   [](const Cue& c, double t) { return c.start < t; });
+        for (; it != cues.end() && it->start < to; ++it)
+          total += at(scale * it->stop + offset) - at(scale * it->start + offset);
+      }
+      agreement.push_back(total);
+    }
+    agreements.push_back(std::move(agreement));
+  }
+  return agreements;
+}
+
+void ExpectTheSameFit(const std::optional<SpeechFit>& a, const std::optional<SpeechFit>& b)
+{
+  ASSERT_EQ(a.has_value(), b.has_value());
+  if (!a)
+    return;
+  EXPECT_EQ(a->fit.scale, b->fit.scale);
+  EXPECT_EQ(a->fit.offset, b->fit.offset);
+  EXPECT_EQ(a->fit.parts, b->fit.parts);
+  EXPECT_NEAR(a->ratio, b->ratio, 1e-9 * std::max(1.0, std::abs(a->ratio)));
+  EXPECT_NEAR(a->z, b->z, 1e-9 * std::max(1.0, std::abs(a->z)));
+}
+} // namespace
+
+// What the search keeps is what laying every offset afresh gives, on the cases above: a release,
+// another frame rate, another cut, another film (a film heard whole is the same sum, longer)
+TEST(SubtitleSpeech, TheSearchKeepsWhatLayingAfreshGives)
+{
+  const auto pal = Film(5);
+  const auto cut = Film(21);
+  const struct
+  {
+    std::vector<Cue> lines;
+    std::vector<Heard> heard;
+  } cases[] = {
+      {Moved(Film(3), 1, 12.3), Hear(Film(3), 4)},
+      {Moved(pal, FILM / 25, -41.5), Hear(pal, 6)},
+      {OtherCut(cut, {{2000, 90}, {4000, 3.5}}), Hear(cut, 22, 16)},
+      {Film(7), Hear(Film(8), 9)},
+  };
+  for (const auto& c : cases)
+  {
+    CSpeechSearch search;
+    search.Fit(c.lines, c.heard);
+    const auto kept = search.Agreements();
+    const auto afresh = Afresh(c.lines, c.heard);
+    ASSERT_EQ(kept.size(), afresh.size());
+    double worst = 0;
+    for (size_t s = 0; s < kept.size(); ++s)
+    {
+      ASSERT_EQ(kept[s].size(), afresh[s].size());
+      for (size_t k = 0; k < kept[s].size(); ++k)
+        worst = std::max(worst, std::abs(kept[s][k] - afresh[s][k]));
+    }
+    EXPECT_LE(worst, 1e-9);
+  }
+}
+
+// Heard a stretch at a time, as playback hears it, the fit at each step is the fit of all heard so
+// far at once; and it starts again for other lines, or other stretches before
+TEST(SubtitleSpeech, AFitHeardInStepsIsTheFitHeardAtOnce)
+{
+  const auto film = Film(21);
+  const auto cut = OtherCut(film, {{2000, 90}, {4000, 3.5}});
+  const auto all = Hear(film, 22, 100);
+  CSpeechSearch search;
+  for (const size_t k : {8, 16, 18, 32})
+  {
+    const std::vector<Heard> heard(all.begin(), all.begin() + k);
+    ExpectTheSameFit(search.Fit(cut, heard), FitToSpeech(cut, heard));
+  }
+  // other lines
+  const auto release = Moved(film, 1, 12.3);
+  const std::vector<Heard> some(all.begin(), all.begin() + 8);
+  ExpectTheSameFit(search.Fit(release, some), FitToSpeech(release, some));
+  // other stretches before
+  std::vector<Heard> other(all.begin() + 50, all.begin() + 60);
+  ExpectTheSameFit(search.Fit(release, other), FitToSpeech(release, other));
+}
+
+// Stopped while laying a stretch, it lays it again whole next time
+TEST(SubtitleSpeech, AStoppedSearchLaysTheStretchAgain)
+{
+  const auto film = Film(3);
+  const auto lines = Moved(film, 1, 12.3);
+  const auto heard = Hear(film, 4);
+  const std::atomic<bool> stop{true};
+  CSpeechSearch search;
+  EXPECT_FALSE(search.Fit(lines, heard, &stop));
+  ExpectTheSameFit(search.Fit(lines, heard), FitToSpeech(lines, heard));
 }

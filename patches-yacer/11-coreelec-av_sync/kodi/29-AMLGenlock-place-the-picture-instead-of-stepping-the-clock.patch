@@ -25,7 +25,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
-@@ -45,12 +45,11 @@ void CAMLGenlock::Update(double displayF
+@@ -45,12 +45,11 @@ void CAMLGenlock::Update(double displayFps,
    if (period != m_period)
    {
      m_period = period;
@@ -40,7 +40,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
    // Two locked reads instead of one unlocked pair: GetClock(double&) writes
    // m_systemAdjust outside m_critSection, and this runs on the renderer thread.
    // The skew between them is nanoseconds; a step is milliseconds.
-@@ -104,7 +103,9 @@ void CAMLGenlock::Update(double displayF
+@@ -104,7 +103,9 @@ void CAMLGenlock::Update(double displayFps,
    // Aim at zero: a frame should be painted when its timestamp says, once the
    // latency the renderer schedules it with is taken into account. Only the
    // position within one period matters, so fold into the half period either
@@ -51,7 +51,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
    // Aim half a period off when the display shows each frame more than once.
    // There the renderer flips from its early branch, whose threshold is a whole
    // period below the late one, so aiming at zero puts both of them exactly on a
-@@ -115,38 +116,29 @@ void CAMLGenlock::Update(double displayF
+@@ -115,38 +116,29 @@ void CAMLGenlock::Update(double displayFps,
  
    CLog::Log(LOGDEBUG, LOGVIDEO, "CAMLGenlock: phase {:+.2f}ms", offset / 1000.0);
  
@@ -134,8 +134,8 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 +//! through the windowing system's frame latency adjustment. The clock is what
 +//! the audio is synchronised to, and a step in it is a skip in one or the other;
 +//! moving the picture instead leaves the audio alone, and what the placement
-+//! shifts video against audio - at most half a refresh period - is the audio
-+//! rate trim's to walk out.
++//! shifts video against audio - at most half a refresh period - is the sync
++//! engine's trim to walk out.
  //!
  //! Aligning once is not enough on its own. The audio loop steps the master clock
  //! whenever its own error passes its dead band, which at a start happens a second
@@ -155,15 +155,15 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
    //! \brief The clock against the reference it is derived from, so that a step
 --- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-@@ -43,6 +43,7 @@
+@@ -42,6 +42,7 @@
+ #include "utils/log.h"
  #include "threads/SingleLock.h"
  
- #include "cores/VideoPlayer/DVDCodecs/Video/AMLAudioTrim.h"
 +#include "cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.h"
  #include "platform/linux/SysfsPath.h"
  
  #include <linux/fb.h>
-@@ -653,10 +654,12 @@ float CWinSystemAmlogic::GetFrameLatency
+@@ -653,10 +654,12 @@ float CWinSystemAmlogic::GetFrameLatencyAdjustment()
    // pass takes, and wrapping a whole refresh when that approaches one, which
    // costs a frame. Any other thread, which has no relationship to the vblank,
    // is served the cached one rather than taking a DRM read of its own.

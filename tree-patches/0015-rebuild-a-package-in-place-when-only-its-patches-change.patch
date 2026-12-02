@@ -1,0 +1,82 @@
+Rebuild a package in place when only its patches changed
+
+A change to any one of Kodi's ~215 patches changes its stamp, and unpack
+then removes the source and build directories: the tarball is extracted and
+patched again, CMake configures an empty directory, and all ~1,900 build
+steps run, however small the change. Most of a Kodi rebuild went into
+recompiling files the change never touched.
+
+For the packages in YACER_INPLACE_PKGS (Kodi) unpack now sets the old tree
+aside instead, unpacks and patches a fresh one exactly as before, and makes
+the old tree identical to it while keeping the mtime of every file whose
+content did not change; the build directory stays. Build then keeps that
+directory only when nothing but the sources can differ from a clean build -
+the same package files apart from patches, configure line, flags, toolchain
+and dependency stamps, and every changed file one the build graph tracks -
+and removes it otherwise. CMake always configures from scratch.
+
+The logic is ours, in config/yacer-inplace and scripts/yacer-inplace.py
+(overlay); this only calls it.
+
+diff --git a/scripts/build b/scripts/build
+--- a/scripts/build
++++ b/scripts/build
+@@ -12,6 +12,7 @@ if [ -z "${REUSABLE_CACHE}" ]; then
+ fi
+ 
+ . config/options "${1}"
++. config/yacer-inplace
+ 
+ record_timestamp BUILD_BEGIN
+ 
+@@ -299,6 +300,10 @@ record_timestamp BUILD_CONFIGURE
+ pkg_call_exists_opt pre_configure && pkg_call
+ pkg_call_exists_opt pre_configure_${TARGET} && pkg_call
+ 
++# ours: keep a build directory brought up to date in place only when that
++# builds the same as a clean one
++yacer_inplace_prepare
++
+ if pkg_call_exists configure_${TARGET}; then
+   pkg_call
+ else
+@@ -603,6 +608,8 @@ fi
+ 
+ cd ${ROOT}
+ 
++yacer_inplace_built
++
+ PKG_DEEPHASH=$(calculate_stamp)
+ for i in PKG_NAME PKG_DEEPHASH BUILD_WITH_DEBUG; do
+   echo "STAMP_${i}=\"${!i}\"" >>${STAMP}
+diff --git a/scripts/unpack b/scripts/unpack
+--- a/scripts/unpack
++++ b/scripts/unpack
+@@ -5,6 +5,7 @@
+ # Copyright (C) 2018-present Team LibreELEC (https://libreelec.tv)
+ 
+ . config/options "${1}"
++. config/yacer-inplace
+ 
+ if [ -z "${1}" ]; then
+   die "usage: ${0} package_name [parent_pkg]"
+@@ -46,7 +47,8 @@ for i in ${BUILD}/build/${PKG_NAME}-*; do
+ 
+       # do not clean package on package.mk change
+       if [ "${PKG_DEEPHASH}" != "${STAMP_PKG_DEEPHASH}" ] && [ "${SKIP_CLEAN_ON_PACKAGE_CHANGE}" != "yes" ]; then
+-        ${SCRIPTS}/clean "${PKG_NAME}"
++        # ours: a package that can be rebuilt in place keeps its old tree
++        yacer_inplace_keep "${i}" || ${SCRIPTS}/clean "${PKG_NAME}"
+       fi
+     fi
+   fi
+@@ -224,6 +226,9 @@ if { [ -d "${SOURCES}/${PKG_NAME}" ] || [ -d "${PKG_DIR}/sources" ]; } || pkg_ca
+ fi
+ pkg_call_finish
+ 
++# ours: bring a kept tree up to the one just unpacked
++yacer_inplace_merge
++
+ if [ "${PKG_SECTION}" != "virtual" ]; then
+   mkdir -p "${PKG_BUILD}"
+   echo "INFO_PKG_NAME=\"${PKG_NAME}\"" >"${PKG_BUILD}/.libreelec-package"

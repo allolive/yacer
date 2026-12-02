@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 -0500
+Subject: [PATCH] Player: an action and an infolabel for the 3D Invert
+
+A skin can offer the eye swap where it offers the audio and subtitle
+offsets (its stream select dialogs) rather than only inside the player's
+video settings:
+
+- Action stereoinvert swaps the eyes of the playing video (its Invert
+  stereoscopic 3D mode, saved with the film like the dialog's toggle)
+  and says which way it now is.
+- The boolean Player.StereoInvert says whether the eyes are swapped, for
+  button labels.
+
+Shared code: actions, infolabels and the player controller are generic
+Kodi; nothing here is Amlogic-specific.
+
+The action is numbered 990, just under ACTION_ERROR, and the info label
+20000, between the window ids (up to 10002) and the control ids (from
+29996): Kodi numbers its actions upwards from the bottom and its labels in
+blocks below the window ids, so neither reaches these. Keymaps, skins and
+JSON-RPC refer to both by name, never by number. A static_assert in each
+header keeps them above Kodi's last action (ACTION_ANALOG_MOVE_Y_DOWN, 604)
+and below ACTION_ERROR, and between the window and control info labels.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/GUIInfoManager.cpp b/xbmc/GUIInfoManager.cpp
+index c2b7ceb..627f706 100644
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -862,7 +862,7 @@ constexpr std::array<InfoMap, 7> integer_bools = {{
+ ///     <p>
+ ///   }
+ // clang-format off
+-constexpr std::array<InfoMap, 60> player_labels = {{
++constexpr std::array<InfoMap, 61> player_labels = {{
+     {"hasmedia",              PLAYER_HAS_MEDIA},
+     {"hasaudio",              PLAYER_HAS_AUDIO},
+     {"hasvideo",              PLAYER_HAS_VIDEO},
+@@ -899,6 +899,7 @@ constexpr std::array<InfoMap, 60> player_labels = {{
+     {"volume",                PLAYER_VOLUME},
+     {"subtitledelay",         PLAYER_SUBTITLE_DELAY},
+     {"audiodelay",            PLAYER_AUDIO_DELAY},
++    {"stereoinvert",          PLAYER_STEREO_INVERT},
+     {"chapter",               PLAYER_CHAPTER},
+     {"chaptercount",          PLAYER_CHAPTERCOUNT},
+     {"chaptername",           PLAYER_CHAPTERNAME},
+diff --git a/xbmc/guilib/guiinfo/GUIInfoLabels.h b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+index 09cf2df..d337ebb 100644
+--- a/xbmc/guilib/guiinfo/GUIInfoLabels.h
++++ b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+@@ -846,6 +846,13 @@ constexpr uint32_t CONTROL_IS_VISIBLE                = 29998;
+ constexpr uint32_t CONTROL_GROUP_HAS_FOCUS           = 29999;
+ constexpr uint32_t CONTROL_HAS_FOCUS                 = 30000;
+ 
++// Info labels this build adds, in the gap between the window and the control ids, which Kodi does
++// not number into from either side. Skins name an info label, never number it.
++constexpr uint32_t PLAYER_STEREO_INVERT              = 20000;
++static_assert(PLAYER_STEREO_INVERT > WINDOW_IS_MODAL_DIALOG_TOPMOST &&
++              PLAYER_STEREO_INVERT < CONTROL_GET_LABEL,
++              "the info labels this build adds must stay clear of Kodi's own");
++
+ constexpr int      LISTITEM_START                    = 35000;
+ constexpr uint32_t LISTITEM_THUMB                    = LISTITEM_START;
+ constexpr uint32_t LISTITEM_LABEL                    = LISTITEM_START + 1;
+diff --git a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+index 905438e..7b5fe29 100644
+--- a/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/PlayerGUIInfo.cpp
+@@ -508,6 +508,9 @@ bool CPlayerGUIInfo::GetBool(bool& value,
+     case PLAYER_IS_LIVE:
+       value = m_appPlayer->IsLiveStream();
+       return true;
++    case PLAYER_STEREO_INVERT:
++      value = m_appPlayer->GetVideoSettings().m_StereoInvert;
++      return true;
+     case PLAYER_PLAYING:
+       value = m_appPlayer->GetPlaySpeed() == 1.0f;
+       return true;
+diff --git a/xbmc/input/actions/ActionIDs.h b/xbmc/input/actions/ActionIDs.h
+index cdcb074..5e0fa55 100644
+--- a/xbmc/input/actions/ActionIDs.h
++++ b/xbmc/input/actions/ActionIDs.h
+@@ -527,8 +527,18 @@ constexpr const int ACTION_ANALOG_MOVE_Y_DOWN = 604;
+ 
+ ///@}
+ 
++// Actions this build adds. Kodi numbers its own upwards from the bottom, so this one sits just under
++// ACTION_ERROR, out of the way of the next upstream ones. Keymaps, skins and JSON-RPC name an
++// action, never number it, so the value is free to move.
++
++//! Swap the eyes of the playing 3D video (its Invert stereoscopic 3D mode)
++constexpr const int ACTION_STEREO_INVERT = 990;
++
+ // The NOOP action can be specified to disable an input event. This is
+ // useful in user keyboard.xml etc to disable actions specified in the
+ // system mappings. ERROR action is used to play an error sound
+ constexpr const int ACTION_ERROR = 998;
+ constexpr const int ACTION_NOOP = 999;
++
++static_assert(ACTION_STEREO_INVERT > ACTION_ANALOG_MOVE_Y_DOWN && ACTION_STEREO_INVERT < ACTION_ERROR,
++              "the actions this build adds must stay clear of Kodi's own");
+diff --git a/xbmc/input/actions/ActionTranslator.cpp b/xbmc/input/actions/ActionTranslator.cpp
+index 8d3aea9..bc282ea 100644
+--- a/xbmc/input/actions/ActionTranslator.cpp
++++ b/xbmc/input/actions/ActionTranslator.cpp
+@@ -62,6 +62,7 @@ constexpr auto ActionMappings = make_map<ActionName, ActionID>({
+     {"dialogselectvideo", ACTION_DIALOG_SELECT_VIDEO},
+     {"dialogselectaudio", ACTION_DIALOG_SELECT_AUDIO},
+     {"dialogselectsubtitle", ACTION_DIALOG_SELECT_SUBTITLE},
++    {"stereoinvert", ACTION_STEREO_INVERT},
+     {"playerdebug", ACTION_PLAYER_DEBUG},
+     {"playerdebugvideo", ACTION_PLAYER_DEBUG_VIDEO},
+     {"codecinfo", ACTION_PLAYER_PROCESS_INFO},
+diff --git a/xbmc/video/PlayerController.cpp b/xbmc/video/PlayerController.cpp
+index e585ae8..30ba705 100644
+--- a/xbmc/video/PlayerController.cpp
++++ b/xbmc/video/PlayerController.cpp
+@@ -226,6 +226,18 @@ bool CPlayerController::OnAction(const CAction &action)
+         return true;
+       }
+ 
++      case ACTION_STEREO_INVERT:
++      {
++        CVideoSettings vs = appPlayer->GetVideoSettings();
++        vs.m_StereoInvert = !vs.m_StereoInvert;
++        appPlayer->SetVideoSettings(vs);
++        const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++        CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Info, strings.Get(36536),
++                                              strings.Get(vs.m_StereoInvert ? 16041 : 16039),
++                                              DisplTime, false, MsgTime);
++        return true;
++      }
++
+       case ACTION_AUDIO_DELAY:
+       {
+         float videoAudioDelayRange = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_videoAudioDelayRange;

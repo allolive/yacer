@@ -1,0 +1,577 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 +0100
+Subject: [PATCH] AML: publish the player page the sync engine lands from
+
+The engine lands its hold from where the picture is against Kodi's clock, and
+cuts a flushed tail at Kodi's flush. It reads both from a page Kodi writes,
+/run/yse/page (struct yse_kpage of the engine, under a seqlock):
+
+- the frame pts_video names and the vblank it started drawing at, from the
+  pairing CAMLLatency already makes (11_02 owns it: RDMA_COMMIT_VBLANKS, the
+  blanking fold), as instants on CLOCK_MONOTONIC;
+- Kodi's clock read again beside it, stamped on CLOCK_MONOTONIC_RAW, with its
+  speed, and one instant read on both clocks: the engine computes the residual
+  itself, and it equals CAMLLatency's alignment;
+- the flush generation, stored at once from the flush listener (patch 02);
+- a generation for a pause, a resume, trick play and a new display mode;
+- Kodi's audio sync settled (its sink measuring an error) or starting, the
+  error, the audio delay (logged), the display mode, and whether a player
+  session is open (the engine holds the output's carrier while one is).
+
+The page is created once and never removed, so a reader keeps its mapping
+across a Kodi restart; a page left by an earlier Kodi keeps its counts.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index c232d6d60f..9a091e7d60 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -26,6 +26,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "threads/Timer.h"
++#include "utils/AMLSyncEngine.h"
+ #include "utils/AMLUtils.h"
+ #include "utils/log.h"
+ #include "utils/StreamDetails.h"
+@@ -3507,6 +3508,7 @@ void CAMLCodec::LatencyTick(uint64_t omxPts)
+   // frames handed over that much earlier land that much early.
+   CAMLLatencyStore::GetInstance().SetIntendedAlignment(
+       aml_render_chosen_offset(m_hints.hdrType, m_processInfo.GetVideoSettings().m_AudioDelay));
++  AMLSyncEngine::CPageWriter::GetInstance().SetAim(m_processInfo.GetVideoSettings().m_AudioDelay);
+ 
+   CAMLLatency::GetInstance().Update(*clock, omxPts, m_processInfo.GetVideoFps(), audioError,
+                                     m_processInfo.IsRenderClockSync());
+@@ -3804,6 +3806,8 @@ void CAMLCodec::SetSpeed(int speed)
+   // skipped the pause.
+   CAMLLatency::GetInstance().NoteClockDisturbed();
+   m_genlock.Restart();
++  // a pause, a resume or trick play: the sync engine lands its hold again
++  AMLSyncEngine::CPageWriter::GetInstance().NewGeneration();
+ 
+   CLog::Log(LOGDEBUG, "CAMLCodec::SetSpeed, speed({:d})", speed);
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
+index 03c98e77d8..77619dc552 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
+@@ -15,7 +15,9 @@
+ 
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
++#include "utils/AMLSyncEngine.h"
+ #include "utils/AMLUtils.h"
++#include "utils/TimeUtils.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+@@ -29,6 +31,39 @@ namespace
+ // photons is one refresh longer than the count of it.
+ constexpr uint64_t RDMA_COMMIT_VBLANKS = 1;
+ 
++//! The sync engine's page: the frame on screen and the vblank it started
++//! drawing at, from the pairing below, and the clock read again with its own
++//! CLOCK_MONOTONIC_RAW stamp - the engine computes the residual itself.
++void PublishSyncPage(CDVDClock& clock,
++                     double lastVblankUs,
++                     double period,
++                     double shownUs,
++                     double audioSyncError)
++{
++  auto& page = AMLSyncEngine::CPageWriter::GetInstance();
++  if (!page.IsOpen())
++    return;
++  const double nsPerTick = 1e9 / static_cast<double>(CurrentHostFrequency());
++  const int64_t before = CurrentHostCounter();
++  const double clockUs = clock.GetClock();
++  const int64_t after = CurrentHostCounter();
++  const double speed = clock.GetClockSpeed();
++  struct timespec mono0, raw, mono1;
++  clock_gettime(CLOCK_MONOTONIC, &mono0);
++  clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
++  clock_gettime(CLOCK_MONOTONIC, &mono1);
++  const auto ns = [](const timespec& t) { return int64_t{t.tv_sec} * 1000000000 + t.tv_nsec; };
++  const int64_t pairMono = ns(mono0) + (ns(mono1) - ns(mono0)) / 2;
++  const auto rawNs = static_cast<int64_t>(
++      std::llround((static_cast<double>(before) + static_cast<double>(after - before) / 2.0) *
++                   nsPerTick));
++  page.Publish(AMLSyncEngine::PictureFromPairing(lastVblankUs, period, RDMA_COMMIT_VBLANKS, shownUs,
++                                                 clockUs, rawNs, speed, pairMono, ns(raw)),
++               audioSyncError != DVD_NOPTS_VALUE
++                   ? std::optional<int64_t>(std::llround(audioSyncError))
++                   : std::nullopt);
++}
++
+ // A pipeline outside this is a dropped frame or a mode change caught half way.
+ constexpr uint64_t MAX_VBLANKS = 4;
+ 
+@@ -592,6 +627,7 @@ void CAMLLatency::Update(
+                              static_cast<double>(RDMA_COMMIT_VBLANKS) * m_period;
+     CAMLLatencyStore::GetInstance().SetAlignment(static_cast<float>(alignment / 1000.0));
+     m_lastAlign = alignment;
++    PublishSyncPage(clock, m_pollHostUs + carried - age, m_period, shownUs, audioSyncError);
+     TrackRefreshShift(alignment - CAMLLatencyStore::GetInstance().GetIntendedAlignment());
+ 
+     if (m_reports == 0)
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 84caed2723..99546b7175 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -7,6 +7,17 @@
+ 
+ #include "AMLSyncEngine.h"
+ 
++#include "utils/log.h"
++
++#include <cerrno>
++#include <cmath>
++#include <cstring>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
+ namespace AMLSyncEngine
+ {
+ 
+@@ -50,4 +61,242 @@ bool IsEngineDevice(const std::string& device)
+   return false;
+ }
+ 
++
++Picture PictureFromPairing(double lastVblankMonoUs,
++                           double periodUs,
++                           unsigned int commitVblanks,
++                           double shownUs,
++                           double clockUs,
++                           int64_t clockRawNs,
++                           double clockSpeed,
++                           int64_t pairMonoNs,
++                           int64_t pairRawNs)
++{
++  Picture p;
++  p.t_vblank_mono_ns =
++      std::llround((lastVblankMonoUs + static_cast<double>(commitVblanks) * periodUs) * 1000.0);
++  p.pts_us = std::llround(shownUs);
++  p.clock_us = std::llround(clockUs);
++  p.clock_raw_ns = clockRawNs;
++  p.clock_speed = clockSpeed;
++  p.pair_mono_ns = pairMonoNs;
++  p.pair_raw_ns = pairRawNs;
++  return p;
++}
++
++std::optional<double> DeltaNs(const Picture& p)
++{
++  if (p.clock_raw_ns == 0 || p.t_vblank_mono_ns == 0 || p.clock_speed <= 0.0)
++    return std::nullopt;
++  const double vblankRaw =
++      static_cast<double>(p.t_vblank_mono_ns - p.pair_mono_ns + p.pair_raw_ns);
++  const double dueRaw = static_cast<double>(p.clock_raw_ns) +
++                        static_cast<double>(p.pts_us - p.clock_us) * 1000.0 / p.clock_speed;
++  return vblankRaw - dueRaw;
++}
++
++uint32_t DisplayModeId(int width, int height, float refreshRate, uint32_t flags)
++{
++  // FNV-1a over what makes a mode; 0 is kept for "none yet"
++  uint32_t h = 2166136261u;
++  const uint32_t parts[] = {static_cast<uint32_t>(width), static_cast<uint32_t>(height),
++                            static_cast<uint32_t>(std::lround(refreshRate * 1000.0f)), flags};
++  for (uint32_t v : parts)
++    for (int i = 0; i < 4; ++i)
++    {
++      h ^= (v >> (8 * i)) & 0xff;
++      h *= 16777619u;
++    }
++  return h ? h : 1;
++}
++
++CPageWriter& CPageWriter::GetInstance()
++{
++  static CPageWriter writer;
++  return writer;
++}
++
++bool CPageWriter::Open(const std::string& path)
++{
++  std::unique_lock lock(m_write);
++  if (m_page)
++    return true;
++
++  const std::string dir = path.substr(0, path.rfind('/'));
++  if (!dir.empty() && mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST)
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot create {}: {}", dir, strerror(errno));
++    return false;
++  }
++  const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++  if (fd < 0)
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot open {}: {}", path, strerror(errno));
++    return false;
++  }
++  struct stat st = {};
++  if (fstat(fd, &st) != 0 ||
++      (static_cast<size_t>(st.st_size) < sizeof(Page) && ftruncate(fd, sizeof(Page)) != 0))
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot size {}: {}", path, strerror(errno));
++    close(fd);
++    return false;
++  }
++  void* map = mmap(nullptr, sizeof(Page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++  if (map == MAP_FAILED)
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot map {}: {}", path, strerror(errno));
++    close(fd);
++    return false;
++  }
++  m_fd = fd;
++  m_page = static_cast<Page*>(map);
++
++  // A page left by an earlier Kodi keeps its counts: a reader compares them
++  // with what it saw last, and a count going back would read as a new mark.
++  // Its picture and session are that Kodi's, so they go, as a new generation.
++  const bool reused = __atomic_load_n(&m_page->magic, __ATOMIC_ACQUIRE) == PAGE_MAGIC &&
++                      m_page->proto == PROTO;
++  if (!reused)
++  {
++    m_page->proto = PROTO;
++    __atomic_store_n(&m_page->seq, 0u, __ATOMIC_RELAXED);
++  }
++  lock.unlock();
++  Write([reused](Page& p) {
++    if (!reused)
++    {
++      p.flush_gen = 0;
++      p.gen = 0;
++      p.display_mode = 0;
++      p.pub_count = 0;
++    }
++    else
++      ++p.gen;
++    p.sync_state = SYNC_NONE;
++    p.session_active = 0;
++    p.aim_ns = 0;
++    p.t_vblank_mono_ns = 0;
++    p.pts_us = 0;
++    p.clock_us = 0;
++    p.clock_raw_ns = 0;
++    p.clock_speed = 0.0;
++    p.pair_mono_ns = 0;
++    p.pair_raw_ns = 0;
++    p.err_k_us = 0;
++  });
++  // the magic last: a reader that sees it sees a page written whole
++  __atomic_store_n(&m_page->magic, PAGE_MAGIC, __ATOMIC_RELEASE);
++  CLog::Log(LOGINFO, "AMLSyncEngine: player page {} {}", path, reused ? "taken over" : "created");
++  return true;
++}
++
++void CPageWriter::Close()
++{
++  std::unique_lock lock(m_write);
++  if (!m_page)
++    return;
++  munmap(m_page, sizeof(Page));
++  close(m_fd);
++  m_page = nullptr;
++  m_fd = -1;
++}
++
++bool CPageWriter::IsOpen() const
++{
++  std::unique_lock lock(m_write);
++  return m_page != nullptr;
++}
++
++template<typename F>
++void CPageWriter::Write(F&& f)
++{
++  // Writers are the renderer (each presented frame), the audio player (a
++  // flush) and the announcement thread (a session): one at a time, held for a
++  // few stores. Readers never wait for it.
++  std::unique_lock lock(m_write);
++  if (!m_page)
++    return;
++  const uint32_t s = __atomic_load_n(&m_page->seq, __ATOMIC_RELAXED);
++  __atomic_store_n(&m_page->seq, s + 1, __ATOMIC_RELAXED);
++  std::atomic_thread_fence(std::memory_order_release);
++  // a copy written back whole through a volatile pointer: readers in other
++  // processes see each field as a plain store
++  Page next;
++  std::memcpy(&next, m_page, sizeof(Page));
++  f(next);
++  volatile uint32_t* dst = reinterpret_cast<volatile uint32_t*>(m_page);
++  const uint32_t* src = reinterpret_cast<const uint32_t*>(&next);
++  for (size_t i = offsetof(Page, flush_gen) / 4; i < sizeof(Page) / 4; ++i)
++    dst[i] = src[i];
++  __atomic_store_n(&m_page->seq, s + 2, __ATOMIC_RELEASE);
++}
++
++void CPageWriter::Flushed()
++{
++  Write([](Page& p) {
++    ++p.flush_gen;
++    p.sync_state = SYNC_STARTING;
++  });
++}
++
++void CPageWriter::NewGeneration()
++{
++  Write([](Page& p) { ++p.gen; });
++}
++
++void CPageWriter::SetSession(bool active)
++{
++  Write([active](Page& p) { p.session_active = active ? 1 : 0; });
++}
++
++void CPageWriter::SetDisplayMode(uint32_t mode)
++{
++  Write([mode](Page& p) {
++    if (p.display_mode != mode)
++    {
++      p.display_mode = mode;
++      ++p.gen;
++    }
++  });
++}
++
++void CPageWriter::Publish(const Picture& pic, std::optional<int64_t> errKUs)
++{
++  const int64_t aim = m_aimNs.load(std::memory_order_relaxed);
++  Write([&pic, &errKUs, aim](Page& p) {
++    p.session_active = 1;
++    p.sync_state = errKUs ? SYNC_SETTLED : SYNC_STARTING;
++    p.err_k_us = errKUs.value_or(0);
++    p.aim_ns = aim;
++    p.t_vblank_mono_ns = pic.t_vblank_mono_ns;
++    p.pts_us = pic.pts_us;
++    p.clock_us = pic.clock_us;
++    p.clock_raw_ns = pic.clock_raw_ns;
++    p.clock_speed = pic.clock_speed;
++    p.pair_mono_ns = pic.pair_mono_ns;
++    p.pair_raw_ns = pic.pair_raw_ns;
++    ++p.pub_count;
++  });
++}
++
++std::optional<Page> CPageWriter::Read() const
++{
++  std::unique_lock lock(m_write);
++  if (!m_page)
++    return std::nullopt;
++  for (int tries = 0; tries < 64; ++tries)
++  {
++    const uint32_t s1 = __atomic_load_n(&m_page->seq, __ATOMIC_ACQUIRE);
++    if (s1 & 1)
++      continue;
++    Page copy;
++    std::memcpy(&copy, m_page, sizeof(Page));
++    std::atomic_thread_fence(std::memory_order_acquire);
++    if (__atomic_load_n(&m_page->seq, __ATOMIC_RELAXED) == s1)
++      return copy;
++  }
++  return std::nullopt;
++}
++
+ } // namespace AMLSyncEngine
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index b42fad0bdb..f1ac96c06e 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -9,7 +9,11 @@
+ 
+ #include "cores/AudioEngine/Utils/AEStreamInfo.h"
+ 
++#include <atomic>
++#include <cstddef>
+ #include <cstdint>
++#include <mutex>
++#include <optional>
+ #include <string>
+ 
+ //! \brief What Kodi tells the sync engine: an ALSA card, "YSE", whose one
+@@ -48,4 +52,124 @@ bool IsEngineDevice(const std::string& device);
+ constexpr const char* ENGINE_CTL = "hw:CARD=YSE";
+ constexpr const char* CODEC_CONTROL = "Audio Codec";
+ 
++
++//! \brief The player page (yse_shm.h struct yse_kpage, proto 1). Kodi writes it,
++//! under a seqlock; the engine reads it for the landing and its ALSA plugin, in
++//! this process, for the flush and generation marks. Created once, never
++//! removed: a reader keeps its mapping across a Kodi restart.
++constexpr const char* PAGE_DIR = "/run/yse";
++constexpr const char* PAGE_PATH = "/run/yse/page";
++constexpr uint32_t PAGE_MAGIC = 0x31475059; // "YPG1"
++constexpr uint32_t PROTO = 1;
++
++enum SyncState : uint32_t
++{
++  SYNC_NONE = 0,
++  SYNC_STARTING = 1,
++  SYNC_SETTLED = 2,
++};
++
++struct Page
++{
++  uint32_t magic;
++  uint32_t proto;
++  uint32_t seq; //!< seqlock: odd while written (atomic builtins only)
++  uint32_t flush_gen;
++  uint32_t gen;
++  uint32_t sync_state;
++  uint32_t display_mode;
++  uint32_t session_active;
++  int64_t aim_ns;
++  int64_t t_vblank_mono_ns;
++  int64_t pts_us;
++  int64_t clock_us;
++  int64_t clock_raw_ns;
++  double clock_speed;
++  int64_t pair_mono_ns;
++  int64_t pair_raw_ns;
++  int64_t err_k_us;
++  uint64_t pub_count;
++};
++
++static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
++                  offsetof(Page, gen) == 16 && offsetof(Page, sync_state) == 20 &&
++                  offsetof(Page, display_mode) == 24 && offsetof(Page, session_active) == 28 &&
++                  offsetof(Page, aim_ns) == 32 && offsetof(Page, t_vblank_mono_ns) == 40 &&
++                  offsetof(Page, pts_us) == 48 && offsetof(Page, clock_us) == 56 &&
++                  offsetof(Page, clock_raw_ns) == 64 && offsetof(Page, clock_speed) == 72 &&
++                  offsetof(Page, pair_mono_ns) == 80 && offsetof(Page, pair_raw_ns) == 88 &&
++                  offsetof(Page, err_k_us) == 96 && offsetof(Page, pub_count) == 104 &&
++                  sizeof(Page) == 112,
++              "struct yse_kpage, as yse_shm.h lays it out");
++
++//! \brief The frame on screen and the master clock, as the page carries them:
++//! the engine computes the picture residual from it (DeltaNs).
++struct Picture
++{
++  int64_t t_vblank_mono_ns = 0; //!< the vblank the frame started drawing at, CLOCK_MONOTONIC
++  int64_t pts_us = 0;           //!< that frame's timestamp, master clock units
++  int64_t clock_us = 0;         //!< CDVDClock::GetClock()
++  int64_t clock_raw_ns = 0;     //!< when it was read, CLOCK_MONOTONIC_RAW
++  double clock_speed = 0.0;     //!< CDVDClock::GetClockSpeed()
++  int64_t pair_mono_ns = 0;     //!< one instant on both clocks
++  int64_t pair_raw_ns = 0;
++};
++
++//! \brief The page's picture from the pairing CAMLLatency already makes (patch
++//! 11_02): the last vblank on CLOCK_MONOTONIC, the frame pts_video names, which
++//! starts drawing commitVblanks refreshes after it, and the clock read with its
++//! RAW stamp.
++Picture PictureFromPairing(double lastVblankMonoUs,
++                           double periodUs,
++                           unsigned int commitVblanks,
++                           double shownUs,
++                           double clockUs,
++                           int64_t clockRawNs,
++                           double clockSpeed,
++                           int64_t pairMonoNs,
++                           int64_t pairRawNs);
++
++//! \brief δ = t_vblank(frame) - t_due(pts) on CLOCK_MONOTONIC_RAW, as the
++//! engine computes it from the page; nullopt without a usable sample.
++std::optional<double> DeltaNs(const Picture& p);
++
++//! \brief An id per display mode (the engine keeps δ per mode).
++uint32_t DisplayModeId(int width, int height, float refreshRate, uint32_t flags);
++
++class CPageWriter
++{
++public:
++  static CPageWriter& GetInstance();
++
++  //! \brief Creates or reopens the page and maps it; idempotent.
++  bool Open(const std::string& path = PAGE_PATH);
++  void Close();
++  bool IsOpen() const;
++
++  //! \brief The audio player flushed (CProcessInfo::AudioFlushed), stored at once.
++  void Flushed();
++  //! \brief A new generation without a flush: a speed change, pause or resume.
++  void NewGeneration();
++  void SetSession(bool active);
++  //! \brief A new display mode is a new generation too.
++  void SetDisplayMode(uint32_t mode);
++  void SetAim(double audioDelaySeconds) { m_aimNs.store(static_cast<int64_t>(audioDelaySeconds * 1e9)); }
++
++  //! \brief One presented frame's picture and Kodi's own audio error (none while
++  //! the sink is not measuring, i.e. Kodi's start sync has not settled).
++  void Publish(const Picture& p, std::optional<int64_t> errKUs);
++
++  //! \brief A consistent copy, for tests and logging.
++  std::optional<Page> Read() const;
++
++private:
++  template<typename F>
++  void Write(F&& f);
++
++  mutable std::mutex m_write;
++  Page* m_page = nullptr;
++  int m_fd = -1;
++  std::atomic<int64_t> m_aimNs{0};
++};
++
+ } // namespace AMLSyncEngine
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index a9ed761109..63f3dfaf37 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -39,7 +39,9 @@
+ #include "settings/lib/Setting.h"
+ #include "settings/lib/SettingsManager.h"
+ #include "guilib/DispResource.h"
++#include "utils/AMLSyncEngine.h"
+ #include "utils/AMLUtils.h"
++#include "cores/VideoPlayer/Process/ProcessInfo.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "threads/SingleLock.h"
+@@ -492,6 +494,10 @@ bool CWinSystemAmlogic::InitWindowSystem()
+   settings->GetSettingsManager()->RegisterCallback(
+       &fs3dControlCallback, {CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D});
+ 
++  // the sync engine's player page, and the audio flushes it marks
++  if (AMLSyncEngine::CPageWriter::GetInstance().Open())
++    CProcessInfo::SetAudioFlushListener([] { AMLSyncEngine::CPageWriter::GetInstance().Flushed(); });
++
+   RefreshDisplayCapabilities();
+ 
+   if (settings->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_NOISEREDUCTION))
+@@ -578,6 +584,8 @@ bool CWinSystemAmlogic::DestroyWindowSystem()
+   CAMLCodec::ReleaseKeptFrame();
+   if (auto announcements = CServiceBroker::GetAnnouncementManager())
+     announcements->RemoveAnnouncer(this);
++  CProcessInfo::SetAudioFlushListener(nullptr);
++  AMLSyncEngine::CPageWriter::GetInstance().SetSession(false);
+   return true;
+ }
+ 
+@@ -586,6 +594,11 @@ void CWinSystemAmlogic::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+                                  const std::string& message,
+                                  const CVariant& data)
+ {
++  // the engine holds the output's carrier for as long as a player session lasts
++  if (flag == ANNOUNCEMENT::Player && (message == "OnPlay" || message == "OnAVStart"))
++    AMLSyncEngine::CPageWriter::GetInstance().SetSession(true);
++  if (flag == ANNOUNCEMENT::Player && message == "OnStop")
++    AMLSyncEngine::CPageWriter::GetInstance().SetSession(false);
+   // a change of the 3D control made during the film
+   if (flag == ANNOUNCEMENT::Player && message == "OnStop" && m_amlDisplay &&
+       m_fs3dControlPending.exchange(false))
+@@ -622,6 +635,8 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+                                            m_force_mode_switch, m_hotplug_mode_switch)))
+   {
+     m_bWindowCreated = true;
++    AMLSyncEngine::CPageWriter::GetInstance().SetDisplayMode(AMLSyncEngine::DisplayModeId(
++        res.iScreenWidth, res.iScreenHeight, res.fRefreshRate, res.dwFlags));
+   }
+ 
+   m_force_mode_switch = false;

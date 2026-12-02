@@ -15,10 +15,10 @@ compared rates from the graphics context anyway.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 4338cb56d6..042b3e70dc 100644
+index 4333b6713f..09efdfb7e6 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -3435,7 +3435,9 @@ void CAMLCodec::GenlockTick(uint64_t omxPts)
+@@ -3306,7 +3306,9 @@ void CAMLCodec::GenlockTick(uint64_t omxPts)
      return;
    }
  
@@ -28,7 +28,7 @@ index 4338cb56d6..042b3e70dc 100644
 +      m_processInfo, m_hints.hdrType, static_cast<double>(omxPts));
  }
  
- int CAMLCodec::ReleaseFrame(uint32_t index, bool drop, uint64_t generation)
+ int CAMLCodec::ReleaseFrame(const uint32_t index, bool drop)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
 index fa210998c9..c8bd118ce9 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp

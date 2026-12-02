@@ -19,19 +19,48 @@ clock. The frames land in the middle of the refresh from the first one,
 no placement is owed afterwards, and what is left of the error is the
 engine's own. The phase is read against the display
 latency the renderer schedules with, measured or not yet, so a start is
-aligned as well as a resume. It is read at the display's refresh, as the
-genlock reads it: in frame-sequential 3D the resolution's rate is a
-quarter of it, and aiming half a frame off instead of half a refresh
-left every 3D start and resume one or two refreshes late.
+aligned as well as a resume. It is read at the resolution's rate, as the
+genlock reads it.
 
 Shared code: the clock is set in CVideoPlayer, which reaches the codec
 only through CProcessInfo; the touch is one generic callback and its use.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2208,11 +2208,28 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo)
+   am_private->vcodec.cntl_handle        = -1;
+   am_private->vcodec.sub_handle         = -1;
+   am_private->vcodec.audio_utils_handle = -1;
++
++  // The player sets the clock for a start before any frame reaches here, so it
++  // asks for the phase through the process info rather than waiting for one.
++  m_processInfo.SetPresentationPhase(
++      [this](double clockNow, double framePts) -> std::optional<double>
++      {
++        if (!m_opened)
++          return std::nullopt;
++        // The refresh the frames land on, as the genlock reads it.
++        const auto phase = CAMLGenlock::Phase(static_cast<double>(aml_resolution_rate()), clockNow,
++                                              m_processInfo, m_hints.hdrType, framePts);
++        // The player takes it out of the clock, so no placement is owed after it.
++        if (phase)
++          CAMLGenlock::ResetPlacement();
++        return phase;
++      });
+ }
+ 
+ 
+ CAMLCodec::~CAMLCodec()
+ {
++  m_processInfo.SetPresentationPhase(nullptr);
+   delete am_private;
+   am_private = NULL;
+   delete m_dll, m_dll = NULL;
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGenlock.cpp
-@@ -30,6 +30,32 @@
+@@ -30,6 +30,32 @@ constexpr double CLOCK_STEPPED = DVD_MSEC_TO_TIME(10.0);
  
  } // unnamed namespace
  
@@ -74,7 +103,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  
  class CDVDClock;
  class CProcessInfo;
-@@ -70,6 +71,19 @@
+@@ -70,6 +71,19 @@ public:
    //! latency adjustment. Read on the render thread.
    static float Placement() { return s_placementMs.load(std::memory_order_relaxed); }
  
@@ -94,39 +123,6 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  private:
    static inline std::atomic<float> s_placementMs{0.0f};
  
---- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-+++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2214,11 +2214,30 @@
-   am_private->vcodec.cntl_handle        = -1;
-   am_private->vcodec.sub_handle         = -1;
-   am_private->vcodec.audio_utils_handle = -1;
-+
-+  // The player sets the clock for a start before any frame reaches here, so it
-+  // asks for the phase through the process info rather than waiting for one.
-+  m_processInfo.SetPresentationPhase(
-+      [this](double clockNow, double framePts) -> std::optional<double>
-+      {
-+        if (!m_opened)
-+          return std::nullopt;
-+        // The refresh the frames land on, as the genlock reads it: in
-+        // frame-sequential 3D that is four times the resolution's rate.
-+        const auto phase =
-+            CAMLGenlock::Phase(static_cast<double>(CServiceBroker::GetWinSystem()->GetVsyncRate()),
-+                               clockNow, m_processInfo, m_hints.hdrType, framePts);
-+        // The player takes it out of the clock, so no placement is owed after it.
-+        if (phase)
-+          CAMLGenlock::ResetPlacement();
-+        return phase;
-+      });
- }
- 
- 
- CAMLCodec::~CAMLCodec()
- {
-+  m_processInfo.SetPresentationPhase(nullptr);
-   delete am_private;
-   am_private = NULL;
-   delete m_dll, m_dll = NULL;
 --- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
 +++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
 @@ -15,7 +15,10 @@
@@ -140,10 +136,10 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  #include <map>
  #include <string>
  
-@@ -107,6 +110,21 @@
-   // leaves the clock alone once playback runs.
-   void SetAudioRateTrimmed(bool trimmed) { m_audioRateTrimmed.store(trimmed); }
-   bool GetAudioRateTrimmed() const { return m_audioRateTrimmed.load(); }
+@@ -97,6 +100,22 @@ public:
+   void SetAudioSyncError(double error) { m_audioSyncError.store(error); }
+   double GetAudioSyncError() const { return m_audioSyncError.load(); }
+ 
 +  // Where in the display's refresh a frame would land for a given clock, from a
 +  // platform that can say; the player takes it out of the clock at a start.
 +  using PresentationPhase = std::function<std::optional<double>(double clock, double pts)>;
@@ -159,46 +155,16 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 +      return std::nullopt;
 +    return m_presentationPhase(clock, pts);
 +  }
- 
++
    virtual bool AllowDTSHDDecode();
    virtual bool WantsRawPassthrough() { return false; }
-@@ -209,6 +227,8 @@
+ 
+@@ -197,6 +216,8 @@ protected:
+   int m_audioQueueLevel = 0;
+   int m_audioQueueDataLevel = 0;
    std::atomic<double> m_audioSyncError{DVD_NOPTS_VALUE};
-   std::atomic<bool> m_audioPassthrough{false};
-   std::atomic<bool> m_audioRateTrimmed{false};
 +  mutable std::mutex m_presentationPhaseLock;
 +  PresentationPhase m_presentationPhase;
    CCriticalSection m_audioCodecSection;
  
    // player subtitle info
---- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-+++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -4885,15 +4885,25 @@
-   const auto decision = m_resumePreroll.Poll(now);
-   if (decision.action == CPlaybackPreroll::Action::StartAudio)
-   {
--    m_clock.Discontinuity(decision.clockPts);
-+    // The audio is about to be put on this clock, so this is the last moment a
-+    // move of it costs nothing: take out where the target frame would land in
-+    // the display's refresh, and the picture needs no placement afterwards.
-+    double clockPts = decision.clockPts;
-+    if (const auto phase = m_processInfo->GetPresentationPhase(clockPts, decision.targetPts))
-+    {
-+      clockPts -= *phase;
-+      CLog::Log(LOGDEBUG, "CVideoPlayer::Preroll - clock aligned to the display by {:+.2f}ms",
-+                -*phase / 1000.0);
-+    }
-+    m_clock.Discontinuity(clockPts);
-     m_clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
-     m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
-     m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
-     m_VideoPlayerAudio->SendMessage(
--        std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, decision.clockPts), 1);
-+        std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clockPts), 1);
-     m_VideoPlayerAudio->SetSpeed(DVD_PLAYSPEED_NORMAL);
-     CLog::Log(LOGDEBUG, "CVideoPlayer::Preroll - audio generation={} clock={:.3f} target={:.3f}",
--              decision.generation, decision.clockPts / DVD_TIME_BASE,
-+              decision.generation, clockPts / DVD_TIME_BASE,
-               decision.targetPts / DVD_TIME_BASE);
-     return true;
-   }

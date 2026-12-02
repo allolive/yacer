@@ -12,7 +12,7 @@ and after any flush of graphics, so during the film every Select went to
 the disc - "button select", with nothing to press - and the player bar
 never opened.
 
-A flush now records whether the interactive plane holds a pixel that
+A flush of the interactive plane now records whether it holds a pixel that
 shows, and a Java title is in a menu only while it does. An HDMV disc
 keeps its menu events as before; graphics flushed on the subtitle plane
 no longer count as a menu.
@@ -24,15 +24,15 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  2 files changed, 38 insertions(+), 7 deletions(-)
 
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
-index 0ea14752..b9a1991c 100644
+index af20c0e..362ba5b 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
-@@ -1224,10 +1224,40 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts)
-   }
+@@ -1227,10 +1227,40 @@ void CDVDInputStreamBluray::OverlayFlush(int64_t pts, int plane)
  
    m_player->OnDiscNavResult(static_cast<void*>(&group), BD_EVENT_MENU_OVERLAY);
--  m_hasOverlay = true;
-+  m_hasOverlay = MenuGraphicsShown();
+   if (menu)
+-    m_hasOverlay = !m_planes[plane].o.empty();
++    m_hasOverlay = MenuGraphicsShown();
  #endif
  }
  
@@ -69,7 +69,7 @@ index 0ea14752..b9a1991c 100644
  void CDVDInputStreamBluray::OverlayCallback(const BD_OVERLAY * const ov)
  {
  #if(BD_OVERLAY_INTERFACE_VERSION >= 2)
-@@ -1807,12 +1837,12 @@ bool CDVDInputStreamBluray::IsInMenu()
+@@ -1810,12 +1840,12 @@ bool CDVDInputStreamBluray::IsInMenu()
    if(m_bd == nullptr || !m_navmode)
      return false;
  
@@ -89,14 +89,14 @@ index 0ea14752..b9a1991c 100644
  
  void CDVDInputStreamBluray::SkipStill()
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
-index fe725575..3edd15d6 100644
+index d11c8c1..2b2f9c3 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
-@@ -229,6 +229,7 @@ protected:
+@@ -228,6 +228,7 @@ protected:
    struct SPlane;
  
-   void OverlayFlush(int64_t pts);
+   void OverlayFlush(int64_t pts, int plane);
 +  bool MenuGraphicsShown() const;
-   void OverlayClose();
+   void OverlayClose(int plane);
    static void OverlayClear(SPlane& plane, int x, int y, int w, int h);
    static void OverlayInit (SPlane& plane, int w, int h);

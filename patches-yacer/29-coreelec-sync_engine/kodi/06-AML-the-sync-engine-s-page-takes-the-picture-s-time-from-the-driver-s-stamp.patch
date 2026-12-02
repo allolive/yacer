@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 24 Nov 2026 15:30:00 -0500
+Subject: [PATCH] AML: the sync engine's page takes the picture's time from the
+ driver's stamp
+
+The page told the engine when the frame on screen started drawing from the
+pts_video and vblank pairing (29_03), which is right or a whole period out
+depending on where the poll falls. Where AMLLatency took the picture's
+alignment from pic_probe (18_66), the page now carries that picture: the
+vblank before the one it started at (its first line, moved from
+CLOCK_MONOTONIC_RAW onto CLOCK_MONOTONIC, less the commit refreshes the
+page's reader adds back) and its pts. The fields keep their meaning; the
+engine computes δ from them as before.
+
+The page goes out for every frame handed over, as it did from the pairing
+alone: from the stamp when one was taken for that frame, else from the
+pairing (AMLPicProbe::PageSource). Only the alignment waits for a stamp.
+Published inside the alignment's gate instead, the page stopped wherever
+no stamp was taken: on build 17 the engine read one page, seq 5380, for a
+whole film and never landed.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
+index 1368ffa..33d06f3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
+@@ -69,6 +69,37 @@ void PublishSyncPage(CDVDClock& clock,
+                    : std::nullopt);
+ }
+ 
++//! A CLOCK_MONOTONIC_RAW time on CLOCK_MONOTONIC, through one instant read on
++//! both: the two run apart by ppm, nothing over the milliseconds this spans.
++double MonoFromRawUs(double rawUs)
++{
++  struct timespec mono, raw;
++  clock_gettime(CLOCK_MONOTONIC, &mono);
++  clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
++  const auto us = [](const timespec& t) {
++    return static_cast<double>(t.tv_sec) * 1000000.0 + static_cast<double>(t.tv_nsec) / 1000.0;
++  };
++  return rawUs + (us(mono) - us(raw));
++}
++
++//! The pairing's picture for the page: the vblank before the one the frame
++//! pts_video names starts at (CLOCK_MONOTONIC) and that frame's pts, lifted
++//! across the 32-bit wrap - the same fold and lift the alignment below makes.
++struct PairedPicture
++{
++  double vblankMonoUs;
++  double shownUs;
++};
++PairedPicture PairPicture(
++    double pollAge, double period, double carried, double pollHostUs, uint64_t pollTicks, double clockNow)
++{
++  const double age = (pollAge < 0.0 ? pollAge + period : pollAge) + carried;
++  double shownUs = static_cast<double>(pollTicks) * (DVD_TIME_BASE / 90000.0);
++  constexpr double ptsWrapUs = 4294967296.0 * (DVD_TIME_BASE / 90000.0);
++  shownUs += std::round((clockNow - age - shownUs) / ptsWrapUs) * ptsWrapUs;
++  return {pollHostUs + carried - age, shownUs};
++}
++
+ // A pipeline outside this is a dropped frame or a mode change caught half way.
+ constexpr uint64_t MAX_VBLANKS = 4;
+ 
+@@ -696,7 +727,34 @@ void CAMLLatency::Update(
+   m_picTaken = false;
+   if (fromPic)
+     picAlignment = PicAlignment(clock, fps);
+-  if ((!fromPic || picAlignment) && carried >= 0.0 && carried <= m_period)
++  const bool pollFresh = carried >= 0.0 && carried <= m_period;
++
++  // The sync engine's page goes out for every frame handed over, as it did from
++  // the pairing alone: the picture's exact first line where the driver stamped
++  // one newly on screen, else the pairing. Only the alignment below waits for
++  // a stamp; a page that waited with it stopped wherever none was taken. The
++  // page's fields keep their meaning: the vblank before the one the frame
++  // starts at, and that frame's pts.
++  switch (AMLPicProbe::PageSource(m_picTaken, pollFresh))
++  {
++    case AMLPicProbe::PageFrom::PICTURE:
++      PublishSyncPage(clock,
++                      MonoFromRawUs(m_picTPicRawUs) -
++                          static_cast<double>(RDMA_COMMIT_VBLANKS) * m_period,
++                      m_period, m_picPtsUs, audioSyncError);
++      break;
++    case AMLPicProbe::PageFrom::PAIRING:
++    {
++      const PairedPicture paired =
++          PairPicture(m_pollAge, m_period, carried, m_pollHostUs, m_pollTicks, clock.GetClock());
++      PublishSyncPage(clock, paired.vblankMonoUs, m_period, paired.shownUs, audioSyncError);
++      break;
++    }
++    case AMLPicProbe::PageFrom::NONE:
++      break;
++  }
++
++  if ((!fromPic || picAlignment) && pollFresh)
+   {
+     // pts_video names the frame that appears at the next vblank, so the one on
+     // screen is a refresh older and its timestamp fell due a period sooner.
+@@ -733,7 +791,6 @@ void CAMLLatency::Update(
+                              static_cast<double>(RDMA_COMMIT_VBLANKS) * m_period;
+     CAMLLatencyStore::GetInstance().SetAlignment(static_cast<float>(alignment / 1000.0));
+     m_lastAlign = alignment;
+-    PublishSyncPage(clock, m_pollHostUs + carried - age, m_period, shownUs, audioSyncError);
+     TrackRefreshShift(alignment - CAMLLatencyStore::GetInstance().GetIntendedAlignment());
+ 
+     if (m_reports == 0)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h
+index e80c1fb..623feb8 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLPicProbe.h
+@@ -120,6 +120,21 @@ inline double MaxAgeUs(double periodUs, double fps)
+   const double frameUs = fps > 0.0 ? 1000000.0 / fps : 0.0;
+   return 2.0 * (frameUs > periodUs ? frameUs : periodUs);
+ }
++//! What the sync engine's page goes out from for a frame handed over: the
++//! picture's own stamp when one was taken for it, else the pts_video and vblank
++//! pairing, which needs a poll young enough to pair with; nothing without.
++enum class PageFrom
++{
++  NONE,
++  PICTURE,
++  PAIRING,
++};
++inline PageFrom PageSource(bool picTaken, bool pollFresh)
++{
++  if (picTaken)
++    return PageFrom::PICTURE;
++  return pollFresh ? PageFrom::PAIRING : PageFrom::NONE;
++}
+ //! Where the picture landed: its first line on screen against the time it was
+ //! due, positive late.
+ inline double Alignment(double clockAtPicUs, uint32_t pts90)

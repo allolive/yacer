@@ -21,17 +21,15 @@ main thread any more. Upstream code still does: the video thread's
 GetFPS() when the stream's rate is unknown (CVideoPlayerVideo::OutputPicture),
 CVideoPlayer::GetVideoResolution, and PreInit/UnInit when they fall back to
 the player thread. Those are left to upstream: the first needs the
-resolution's own rate (in HFR VRR GetVsyncRate is the output's multiple of
-it, which would configure the renderer at 96 Hz), and none of them runs
-every packet or vsync.
+resolution's own rate, and none of them runs every packet or vsync.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 042b3e70dc..8f46303c7f 100644
+index 09efdfb7e6..e144e6698b 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -101,7 +101,7 @@ void DrainVsyncKick()
+@@ -95,7 +95,7 @@ void DrainVsyncKick()
  // the kernel reports no missing vsync; this is the VideoSyncAML bound for the same flag
  std::chrono::milliseconds VsyncLivenessBound()
  {
@@ -40,7 +38,7 @@ index 042b3e70dc..8f46303c7f 100644
    return std::chrono::milliseconds(static_cast<int>(3000.0f / (fps > 1.0f ? fps : 60.0f)));
  }
  
-@@ -3435,8 +3435,7 @@ void CAMLCodec::GenlockTick(uint64_t omxPts)
+@@ -3306,8 +3306,7 @@ void CAMLCodec::GenlockTick(uint64_t omxPts)
      return;
    }
  
@@ -51,10 +49,10 @@ index 042b3e70dc..8f46303c7f 100644
  }
  
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-index 9e7c8ad104..8e1254eb19 100644
+index d08e6a0e84..301413b13d 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-@@ -400,7 +400,7 @@ void CAMLLatency::Poll()
+@@ -363,7 +363,7 @@ void CAMLLatency::Poll()
      StandDown();
    }
  
@@ -64,10 +62,10 @@ index 9e7c8ad104..8e1254eb19 100644
      return;
  
 diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
-index 9288397e4f..d02b1a7509 100644
+index 4535b48d9c..c0928924bc 100644
 --- a/xbmc/utils/AMLUtils.cpp
 +++ b/xbmc/utils/AMLUtils.cpp
-@@ -443,6 +443,30 @@ std::optional<uint32_t> aml_displayed_pts_ticks()
+@@ -525,6 +525,30 @@ std::optional<uint32_t> aml_displayed_pts_ticks()
    return ticks;
  }
  
@@ -98,7 +96,7 @@ index 9288397e4f..d02b1a7509 100644
  double aml_render_display_latency(StreamHdrType hdrType, float audioDelay)
  {
    const auto winSystem = CServiceBroker::GetWinSystem();
-@@ -450,13 +474,13 @@ double aml_render_display_latency(StreamHdrType hdrType, float audioDelay)
+@@ -532,13 +556,13 @@ double aml_render_display_latency(StreamHdrType hdrType, float audioDelay)
  
    const bool isHDRUsed =
        winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON && hdrType != StreamHdrType::HDR_TYPE_NONE;
@@ -114,30 +112,59 @@ index 9288397e4f..d02b1a7509 100644
  
    // Whole milliseconds, the way CRenderManager::SetDelay() receives it, so the
    // aim and the renderer's scheduling do not differ by the truncation.
-@@ -490,13 +514,13 @@ double aml_render_chosen_offset(StreamHdrType hdrType, float audioDelay)
+@@ -551,6 +575,42 @@ double aml_render_display_latency(StreamHdrType hdrType, float audioDelay)
+                           videoDelay);
+ }
  
-   const bool isHDRUsed =
-       winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON && hdrType != StreamHdrType::HDR_TYPE_NONE;
--  float refresh = gfx.GetFPS();
++//! How much of the renderer's display latency was chosen rather than measured,
++//! expressed the way it lands in the audio-versus-picture sum.
++//!
++//! CRenderManager builds m_displayLatency from four terms, and two of them are
++//! somebody's decision rather than a property of the pipeline: the latency tweak
++//! from advancedsettings, which says the display adds time that the picture
++//! should be moved early to cover, and the audio offset, which asks for the two
++//! to be deliberately apart. Both move which frame is on screen at a given clock
++//! time, so both arrive in the alignment term looking exactly like error.
++//!
++//! Returned with the tweak's sign flipped against the offset's, because that is
++//! how they enter: the sum carries +tweak and -offset, so their effect on
++//! alignment is the other way round. A reader that subtracts this is left with
++//! the part nobody asked for, which is the only part worth correcting.
++double aml_render_chosen_offset(StreamHdrType hdrType, float audioDelay)
++{
++  const auto winSystem = CServiceBroker::GetWinSystem();
++  CGraphicContext& gfx = winSystem->GetGfxContext();
++
++  const bool isHDRUsed =
++      winSystem->GetOSHDRStatus() == HDR_STATUS::HDR_ON && hdrType != StreamHdrType::HDR_TYPE_NONE;
 +  float refresh = aml_resolution_rate();
-   if (gfx.GetVideoResolution() == RES_WINDOW)
-     refresh = 0;
- 
-   const double latencyTweak = static_cast<double>(
-       CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLatencyTweak(
--          refresh, isHDRUsed, gfx.GetResInfo().iScreenHeight));
++  if (gfx.GetVideoResolution() == RES_WINDOW)
++    refresh = 0;
++
++  const double latencyTweak = static_cast<double>(
++      CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->GetLatencyTweak(
 +          refresh, isHDRUsed, aml_resolution_screen_height()));
- 
-   // Whole milliseconds, the way CRenderManager::SetDelay() receives it, so this
-   // and the renderer's own sum cannot differ by the truncation.
++
++  // Whole milliseconds, the way CRenderManager::SetDelay() receives it, so this
++  // and the renderer's own sum cannot differ by the truncation.
++  const double videoDelay = static_cast<double>(static_cast<int>(audioDelay * 1000.0f));
++
++  return DVD_MSEC_TO_TIME(videoDelay - latencyTweak);
++}
++
+ namespace
+ {
+ // CRenderManager's verdict, handed over through CRendererAML::TakeClockSync().
 diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
-index b3ec70f8a7..755201720e 100644
+index ecfbde9e51..08b206df21 100644
 --- a/xbmc/utils/AMLUtils.h
 +++ b/xbmc/utils/AMLUtils.h
-@@ -98,6 +98,15 @@ std::optional<uint32_t> aml_displayed_pts_ticks();
+@@ -117,6 +117,16 @@ std::optional<uint32_t> aml_displayed_pts_ticks();
+ //! units, without the vblank term that only the frame loop can use. See
+ //! CRenderManager::PrepareNextRender().
  double aml_render_display_latency(StreamHdrType hdrType, float audioDelay);
- double aml_render_chosen_offset(StreamHdrType hdrType, float audioDelay);
- 
++double aml_render_chosen_offset(StreamHdrType hdrType, float audioDelay);
++
 +//! \brief The current resolution's refresh rate (CGraphicContext::GetFPS()) and
 +//! screen height, as the main thread last read them. The decode, present and
 +//! clock threads take these instead of copying the resolution, which a hotplug
@@ -146,10 +173,9 @@ index b3ec70f8a7..755201720e 100644
 +int aml_resolution_screen_height();
 +//! \brief Read them again. Main thread only.
 +void aml_resolution_refresh();
-+
+ 
  //! \brief The whole number of refreshes the display shows each frame for, from
  //! the refreshes per frame CRenderManager found matching (0 if none). Zero too
- //! when the video runs faster than the display, which drops frames rather than
 diff --git a/xbmc/windowing/amlogic/VideoSyncAML.cpp b/xbmc/windowing/amlogic/VideoSyncAML.cpp
 index ecba7291cc..62a53b93ec 100644
 --- a/xbmc/windowing/amlogic/VideoSyncAML.cpp
@@ -172,10 +198,10 @@ index ecba7291cc..62a53b93ec 100644
    return m_fps;
  }
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-index 094d2da75c..a90cc31c8c 100644
+index 68227cd3b9..e8c96023a2 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-@@ -199,6 +199,8 @@ bool CWinSystemAmlogic::MessagePump()
+@@ -198,6 +198,8 @@ bool CWinSystemAmlogic::MessagePump()
    if (m_hotplugPending.exchange(false))
      HotplugEvent();
  
@@ -184,7 +210,7 @@ index 094d2da75c..a90cc31c8c 100644
    return false;
  }
  
-@@ -494,6 +496,8 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+@@ -493,6 +495,8 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
  
    m_force_mode_switch = false;
    m_hotplug_mode_switch = false;

@@ -1,0 +1,1645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:00:00 -0500
+Subject: [PATCH] drm: frame-sequential 3D emulation, a frame-packed mode on a
+ 2D output
+
+With fs3d at auto and frame packing requested (hdmitx's virtual stereo
+flag), the frame-packed geometry stock Kodi commits for a 1080p mode
+(vdisplay plus vtotal, twice the lines and the clock, the plain name) is
+emulated. Otherwise nothing changes.
+
+Two views of one mode. The committed mode stays the frame-packed one: the
+uapi, /sys/class/display/mode, the vblank count and time and the scanout
+position all run in it. The hardware runs the real one: the 2D base.
+- At the encoder's atomic_check the HDMI mode is swapped for the base, and
+  its colour attributes are decided and validated on the base (its TMDS
+  rate, not the 1080p24 one). A frame-packed geometry that cannot be
+  emulated (no base, a 4K desktop's) fails the commit, and fs3d_state says
+  why; a plain mode is a plain mode set.
+- Dolby Vision: the Dolby Vision and HDR pipeline plays the film as on any
+  mode, its global settings deciding, tone mapping to SDR or HDR10 included;
+  the emulation adds nothing to it. When Dolby Vision itself goes out
+  (amdv enabled, its target one of its two tunnels; bypass is not Dolby
+  Vision), the plan is handed what the sink takes (the tunnel amdv uses, at
+  which rates: above 60 Hz only with the VSVDB's parity, the standard
+  tunnel only on a CTA base) and picks a base that carries it (fs3d_bases,
+  fs3d_choose_base, host-tested); "refused dolby-vision" only when none
+  does.
+- After the mode set returns: ALLM on (the state before kept), as HFR VRR
+  sets it today, then game VRR at N times the film rate; on a base with no
+  1000/1001 twin VRR carries the 1000/1001 itself, on 1080p120 its 119.88 Hz
+  twin does. VRR takes hdmimode_mutex, so never inside the mode set. A new
+  film rate on the same base is seamless: VRR only, as long as the colour
+  decided for it (format and depth) is the one the link runs; one that
+  differs (Dolby Vision's 12-bit 4:2:2 after it, HDR10's 10-bit 4:4:4) sets
+  the base again, as a plain mode would be (fs3d_still_seamless). A commit
+  held between two 3D films keeps the link as it is.
+- The VPP and OSD run the real mode (pipeline mode, slice-mode and 4K
+  checks). The GUI plane, laid out over the frame-packed height with both
+  eyes, scans out one eye with the window moved per vsync by the existing
+  frame-sequential GUI path, the blank between the eyes skipped; any other
+  plane, a DRM video plane included, is scaled into the eye, the same on
+  both. Writeback is refused. fbdev and the boot logo run only without a
+  master, and the sysfs readers show the committed (frame-packed) mode.
+
+Vblanks once per group. The VPU vsync handler counts the real vsync
+first, then lets DRM see only a group's first: drm_crtc_handle_vblank, the
+flip event, the present fence and the CRC entry. The scanout position is
+the virtual one, how far into the group the output is in the frame-packed
+mode's lines, so DRM's vblank helper, which converts it with that mode's
+line time, gives the group's first vsync, and a count rebuilt from
+timestamps (vblank on again, a mode set) counts groups.
+
+The GUI staged to a group start. A VPP0 commit writes its table and leaves
+it staged; the vsync handler arms it at a group's last vsync, so it goes
+out at the next group's first, both eyes of a pair from one surface, and
+never while a commit is still writing it. The flip event is held until its
+table went out. A commit ending at a group's last vsync, after that
+arming, waits for the next vsync before DRM samples the count it waits on,
+so the old surface is never freed while it is still shown. No commit waits
+for a line any more.
+
+Leaving. When the mode set that follows is a plain one, VRR goes (rate,
+then mode), ALLM goes back, the eyes stop. Kodi's stop writes "3doff" and
+then sets its 2D mode: that one mode set leaves. A "3doff" no mode set
+follows within a second, the switch going off, and a DRM master gone
+(master_drop, lastclose: Kodi quit or died) leave by a commit of the
+driver's own, the plain mode of the same name, so a Kodi that never sets a
+mode again still gets a 2D output.
+
+A commit of the frame-packed mode already emulated, at the same rate on
+the same base (Kodi committing the mode it has just set), changes nothing
+while the HDMI side's game VRR still runs at its rate: VRR is not set again
+and the eyes' phase is not restarted. A TV powered off and on takes VRR
+down with the output and leaves the video layer running: the same mode
+committed at its replug enters again, VRR included (fs3d_commit_unchanged,
+fs3d_logic.h, tested).
+
+Held (hdmitx fs3d_hold set): between two 3D films Kodi sets its 2D mode
+for the next one before it knows its layout. A plain mode the emulation's
+base would carry, on that same base, is then held: the output stays on the
+base with VRR and ALLM (no mode set, no re-sync), the planes are not
+mapped to the eyes, so both eyes show the same GUI, and the next film's
+frame-packed mode on the same base goes on seamlessly. Any other plain mode
+leaves as above. When the hold ends with no 3D asked, the driver's own
+commit sets the plain mode for real.
+
+The GUI window (03) now follows the emulation only: the osd_fa_3d
+parameter, which no client sets any more, goes with its side-by-side and
+plain top-and-bottom layouts; the GUI holds both eyes top and bottom, with
+the blank between them, while frame packing is emulated.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/drivers/drm/Makefile b/drivers/drm/Makefile
+index 636b34c..81f3392 100644
+--- a/drivers/drm/Makefile
++++ b/drivers/drm/Makefile
+@@ -34,7 +34,7 @@ $(MESON_DRM_MODULE_NAME)-y += meson_drv.o meson_plane.o \
+                               meson_writeback.o meson_logo.o\
+                               meson_async_atomic.o meson_of_parser.o \
+                               meson_vpu_pipeline_traverse.o \
+-                              meson_crtc.o meson_vpu_pipeline.o \
++                              meson_crtc.o meson_crtc_fs3d.o meson_vpu_pipeline.o \
+                               meson_vpu_pipeline_private.o \
+                               meson_debugfs.o meson_vpu_util.o \
+                               meson_drm_bind.o\
+diff --git a/drivers/drm/meson_crtc.c b/drivers/drm/meson_crtc.c
+index ba2eb38..ed38858 100644
+--- a/drivers/drm/meson_crtc.c
++++ b/drivers/drm/meson_crtc.c
+@@ -171,6 +171,8 @@ static struct drm_crtc_state *meson_crtc_duplicate_state(struct drm_crtc *crtc)
+ 	memset(new_state->brr_mode, 0, DRM_DISPLAY_MODE_LEN);
+ 	new_state->crtc_bgcolor_flag = cur_state->crtc_bgcolor_flag;
+ 	new_state->crtc_bgcolor = cur_state->crtc_bgcolor;
++	/* a commit without a mode set keeps the emulation it runs in */
++	new_state->fs3d = cur_state->fs3d;
+ 
+ 	/*reset dynamic info.*/
+ 	if (amcrtc->priv->logo_show_done)
+@@ -783,7 +785,9 @@ static void am_meson_crtc_atomic_enable(struct drm_crtc *crtc,
+ 			mode |= VMODE_INIT_BIT_MASK;
+ 
+ 		if (meson_crtc_state->seamless) {
+-			drm_crtc_vblank_on(crtc);
++			/* emulating: on once the phase runs (meson_hdmi) */
++			if (!meson_crtc_state->fs3d.active)
++				drm_crtc_vblank_on(crtc);
+ 			return;
+ 		}
+ 
+@@ -794,10 +798,17 @@ static void am_meson_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	meson_crtc_state->vmode = mode;
+ 	pipeline->subs[amcrtc->crtc_index].vmode = mode;
+ 
+-	memcpy(&pipeline->subs[amcrtc->crtc_index].mode, adjusted_mode,
+-	       sizeof(struct drm_display_mode));
++	/* the hardware's mode: the base while frame packing is emulated */
++	memcpy(&pipeline->subs[amcrtc->crtc_index].mode,
++	       meson_crtc_hw_mode(crtc->state), sizeof(struct drm_display_mode));
+ 
+-	drm_crtc_vblank_on(crtc);
++	/*
++	 * Emulating frame packing, DRM counts vblanks in the frame-packed time
++	 * base: the encoder turns them on once the emulation's phase runs,
++	 * never with the real line in the virtual mode's line time.
++	 */
++	if (!meson_crtc_state->fs3d.active)
++		drm_crtc_vblank_on(crtc);
+ 
+ 	DRM_DEBUG("%s-[%d]: out\n", __func__, amcrtc->crtc_index);
+ }
+@@ -820,6 +831,7 @@ static void am_meson_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	}
+ 
+ 	old_mode = &old_crtc_state->adjusted_mode;
++	meson_crtc_fs3d_release_events(amcrtc);
+ 	drm_crtc_vblank_off(crtc);
+ 
+ 	if (crtc->state->event && !crtc->state->active) {
+@@ -860,7 +872,7 @@ static int meson_crtc_atomic_check(struct drm_crtc *crtc,
+ 	int ret;
+ 	struct meson_vpu_pipeline_state *mvps;
+ 	struct meson_vpu_sub_pipeline_state *mvsps;
+-	struct drm_display_mode *mode;
++	const struct drm_display_mode *mode;
+ 	struct am_meson_crtc *amcrtc = to_am_meson_crtc(crtc);
+ 	struct am_meson_crtc_state *cur_state =
+ 		to_am_meson_crtc_state(crtc->state);
+@@ -877,7 +889,8 @@ static int meson_crtc_atomic_check(struct drm_crtc *crtc,
+ 
+ 	mvps = meson_vpu_pipeline_get_state(amcrtc->pipeline, crtc_state->state);
+ 	mvsps = &mvps->sub_states[crtc->index];
+-	mode = &crtc_state->mode;
++	/* slice mode and the rest on the hardware's mode */
++	mode = meson_crtc_hw_mode(crtc_state);
+ 	if (mode->hdisplay > 4096 || mode->vdisplay > 2160)
+ 		mvsps->more_4k = 1;
+ 	else
+@@ -997,10 +1010,18 @@ static void am_meson_crtc_atomic_flush(struct drm_crtc *crtc,
+ 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+ 		vpu_pipeline_finish_update(pipeline, crtc_index);
+ 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++	} else if (crtc_index == 0) {
++		meson_crtc_fs3d_osd_end();
+ 	}
+ 
+ 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+-	if (crtc->state->event) {
++	/* emulating, the event is delivered at the group start its table
++	 * goes out at
++	 */
++	if (crtc->state->event &&
++	    meson_crtc_fs3d_hold_event(amcrtc, crtc->state->event)) {
++		crtc->state->event = NULL;
++	} else if (crtc->state->event) {
+ 		/*
+ 		 * If vblank is unavailable (e.g. atomic_enable bailed before
+ 		 * vblank_on), no vsync will deliver the event: complete it now.
+@@ -1013,6 +1034,7 @@ static void am_meson_crtc_atomic_flush(struct drm_crtc *crtc,
+ 		crtc->state->event = NULL;
+ 	}
+ 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++	meson_crtc_fs3d_flush_wait(crtc_index);
+ 
+ #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_VECM
+ 	if (meson_crtc_state->crtc_hdr_process_policy !=
+@@ -1063,6 +1085,16 @@ static int meson_crtc_get_scanout_position(struct am_meson_crtc *crtc,
+ 	if (stime)
+ 		*stime = ktime_get();
+ 
++	/* emulating frame packing: the position in the frame-packed frame,
++	 * which DRM's vblank helper converts with that mode's line time
++	 */
++	if (meson_crtc_fs3d_on(crtc->crtc_index) &&
++	    amvideo_fs3d_scanout(vpos, hpos)) {
++		if (etime)
++			*etime = ktime_get();
++		return 0;
++	}
++
+ 	ret = vpu_pipeline_read_scanout_pos(crtc->pipeline, vpos, hpos, crtc->crtc_index);
+ 
+ 	if (mode->flags & DRM_MODE_FLAG_INTERLACE) {
+diff --git a/drivers/drm/meson_crtc.h b/drivers/drm/meson_crtc.h
+index 3156189..626af51 100644
+--- a/drivers/drm/meson_crtc.h
++++ b/drivers/drm/meson_crtc.h
+@@ -16,6 +16,7 @@
+ #include "meson_drv.h"
+ #include "meson_fb.h"
+ #include "meson_plane.h"
++#include <linux/amlogic/media/video_sink/fs3d.h>
+ 
+ enum {
+ 	MESON_HDR_POLICY_FOLLOW_SINK = 0,
+@@ -41,6 +42,23 @@ enum {
+ 	YCRCB_420_SP,
+ };
+ 
++/*
++ * Frame-sequential 3D emulation (fs3d.h): the committed mode stays the
++ * frame-packed one Kodi asked for (uapi, vblanks, scanout position), the
++ * hardware runs real, a 2D base at N times the film rate.
++ */
++/*
++ * active: the output runs the emulation's base (real) for this commit. held: a
++ * plain mode between two 3D films keeps it (hdmitx fs3d_hold): the planes are
++ * not mapped to the eyes, so each vsync shows the same GUI.
++ */
++struct am_meson_crtc_fs3d {
++	bool active;
++	bool held;
++	struct fs3d_params par;
++	struct drm_display_mode real;
++};
++
+ struct am_meson_crtc_present_fence {
+ 	u32 fd;
+ 	struct dma_fence *fence;
+@@ -86,6 +104,8 @@ struct am_meson_crtc_state {
+ 	bool brr_update;
+ 
+ 	bool seamless;
++
++	struct am_meson_crtc_fs3d fs3d;
+ };
+ 
+ struct am_meson_crtc {
+@@ -130,6 +150,13 @@ struct am_meson_crtc {
+ 	/*present fence*/
+ 	struct am_meson_crtc_present_fence present_fence;
+ 
++	/*
++	 * fs3d: a commit's flip event, held until the vsync handler armed its
++	 * table (staged) and the table went out (armed), at a group's first vsync
++	 */
++	struct drm_pending_vblank_event *fs3d_event_staged;
++	struct drm_pending_vblank_event *fs3d_event_armed;
++
+ 	/*commit*/
+ 	struct mutex commit_mutex;
+ 	atomic_t commit_num;
+@@ -153,6 +180,31 @@ struct am_meson_crtc *meson_crtc_bind(struct meson_drm *priv,
+ 	int idx);
+ int meson_crtc_creat_present_fence_ioctl(struct drm_device *dev,
+ 			void *data, struct drm_file *file_priv);
++/* frame-sequential 3D emulation's DRM side, see meson_crtc_fs3d.c */
++bool meson_crtc_fs3d_on(int crtc_index);
++void meson_crtc_fs3d_set(bool on);
++bool meson_crtc_fs3d_irq(struct am_meson_crtc *amcrtc);
++void meson_crtc_fs3d_irq_done(struct am_meson_crtc *amcrtc);
++bool meson_crtc_fs3d_vblank_locked(struct am_meson_crtc *amcrtc);
++bool meson_crtc_fs3d_hold_event(struct am_meson_crtc *amcrtc,
++				struct drm_pending_vblank_event *e);
++void meson_crtc_fs3d_release_events(struct am_meson_crtc *amcrtc);
++void meson_crtc_fs3d_flush_wait(int crtc_index);
++void meson_crtc_fs3d_vblank_on(struct drm_crtc *crtc);
++
++/*
++ * The mode the hardware runs: the base while frame packing is emulated,
++ * else the committed one. Everything that programs the hardware reads this;
++ * the committed (uapi) mode is read only for what clients see.
++ */
++static inline const struct drm_display_mode *
++meson_crtc_hw_mode(const struct drm_crtc_state *state)
++{
++	const struct am_meson_crtc_state *s =
++		container_of(state, struct am_meson_crtc_state, base);
++
++	return s->fs3d.active ? &s->fs3d.real : &state->adjusted_mode;
++}
+ #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
+ int am_meson_lcd_get_vrr_range(struct drm_connector *connector,
+ 			struct drm_vrr_mode_group *groups, int max_group);
+diff --git a/drivers/drm/meson_crtc_fs3d.c b/drivers/drm/meson_crtc_fs3d.c
+new file mode 100644
+index 0000000..904835e
+--- /dev/null
++++ b/drivers/drm/meson_crtc_fs3d.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Frame-sequential 3D emulation (fs3d.h), DRM's side: which of DRM's vsync
++ * side effects run while a frame-packed mode is emulated on crtc 0, and when
++ * a GUI commit's table goes out.
++ *
++ * - DRM sees one vsync per group, its first: vblank, flip events, the present
++ *   fence and the CRC entry run there only.
++ * - A VPP0 commit writes its table (writing) and leaves it staged (pending);
++ *   the vsync handler arms it at a group's last vsync, so it goes out at the
++ *   next group's first, never while a commit is still writing it. The flip
++ *   event is held until its table went out.
++ * - A commit ending at a group's last vsync missed that arming: it waits for
++ *   the next real vsync before DRM samples the count it waits on, so an old
++ *   surface is never freed while it is still shown.
++ *
++ * Off (the default) every entry returns at its first test.
++ */
++
++#include <linux/wait.h>
++#include "meson_crtc.h"
++#include "meson_vpu_pipeline.h"
++
++/* emulating, on crtc 0: set by the HDMI encoder at entry and leave */
++static bool fs3d_crtc_on;
++static DECLARE_WAIT_QUEUE_HEAD(fs3d_vsync_wq);
++static u32 fs3d_real;		/* real vsyncs the handler counted and finished */
++static u32 fs3d_real_seen;	/* counted by the handler now running */
++
++static DEFINE_SPINLOCK(fs3d_osd_lock);
++static bool fs3d_osd_writing;
++static bool fs3d_osd_pending;
++
++bool meson_crtc_fs3d_on(int crtc_index)
++{
++	return crtc_index == 0 && READ_ONCE(fs3d_crtc_on);
++}
++
++/* send a held flip event and drop the vblank reference it holds */
++static void fs3d_send_event(struct drm_crtc *crtc,
++			    struct drm_pending_vblank_event **slot)
++{
++	if (!*slot)
++		return;
++	drm_crtc_send_vblank_event(crtc, *slot);
++	drm_crtc_vblank_put(crtc);
++	*slot = NULL;
++}
++
++/* under fs3d_osd_lock: arm a staged table, never one being written */
++static bool fs3d_osd_arm_locked(void)
++{
++	if (!fs3d_osd_pending || fs3d_osd_writing)
++		return false;
++#ifdef CONFIG_AMLOGIC_MEDIA_RDMA
++	meson_osd_fa_arm_vpp0();
++#endif
++	fs3d_osd_pending = false;
++	return true;
++}
++
++/*
++ * Entry and leave. Leaving, a staged table goes out at the next vsync: the
++ * vsync handler will not arm it any more.
++ */
++void meson_crtc_fs3d_set(bool on)
++{
++	unsigned long flags;
++
++	WRITE_ONCE(fs3d_crtc_on, on);
++	if (on)
++		return;
++	spin_lock_irqsave(&fs3d_osd_lock, flags);
++	fs3d_osd_arm_locked();
++	spin_unlock_irqrestore(&fs3d_osd_lock, flags);
++	wake_up(&fs3d_vsync_wq);
++}
++
++/*
++ * From the VPU vsync handler, first: count the real vsync (the video
++ * handler does too, in no fixed order), arm a staged GUI table at a group's
++ * last vsync, and say whether DRM's side effects run at this one.
++ */
++bool meson_crtc_fs3d_irq(struct am_meson_crtc *amcrtc)
++{
++	struct drm_crtc *crtc = &amcrtc->base;
++	struct fs3d_phase p;
++	bool armed;
++
++	if (!meson_crtc_fs3d_on(amcrtc->crtc_index) || !amvideo_fs3d_tick(&p))
++		return true;
++	fs3d_real_seen = p.real;
++	spin_lock(&fs3d_osd_lock);
++	armed = fs3d_osd_may_arm(&p, fs3d_osd_pending, fs3d_osd_writing) &&
++		fs3d_osd_arm_locked();
++	spin_unlock(&fs3d_osd_lock);
++	if (armed) {
++		spin_lock(&crtc->dev->event_lock);
++		if (amcrtc->fs3d_event_staged) {
++			/* both went out with this table: the older one now */
++			fs3d_send_event(crtc, &amcrtc->fs3d_event_armed);
++			amcrtc->fs3d_event_armed = amcrtc->fs3d_event_staged;
++			amcrtc->fs3d_event_staged = NULL;
++		}
++		spin_unlock(&crtc->dev->event_lock);
++	}
++	return fs3d_is_group_start(&p);
++}
++
++/*
++ * From the VPU vsync handler, last: the vsync is done, DRM's count moved if
++ * it starts a group. Only now may a commit waiting in flush_wait sample it.
++ */
++void meson_crtc_fs3d_irq_done(struct am_meson_crtc *amcrtc)
++{
++	if (!meson_crtc_fs3d_on(amcrtc->crtc_index))
++		return;
++	WRITE_ONCE(fs3d_real, fs3d_real_seen);
++	if (wq_has_sleeper(&fs3d_vsync_wq))
++		wake_up(&fs3d_vsync_wq);
++}
++
++/*
++ * At a group start, under event_lock: the flip whose table went out now.
++ * Returns whether the present fence may signal: no table waits to go out.
++ */
++bool meson_crtc_fs3d_vblank_locked(struct am_meson_crtc *amcrtc)
++{
++	if (!meson_crtc_fs3d_on(amcrtc->crtc_index))
++		return true;
++	fs3d_send_event(&amcrtc->base, &amcrtc->fs3d_event_armed);
++	return !READ_ONCE(fs3d_osd_pending);
++}
++
++/*
++ * A commit's flip event, under event_lock: held to the group start its
++ * table goes out at. False when not emulating, or when no table waits to go
++ * out (the commit staged none): the caller arms it for DRM's next vblank,
++ * the next group start.
++ */
++bool meson_crtc_fs3d_hold_event(struct am_meson_crtc *amcrtc,
++				struct drm_pending_vblank_event *e)
++{
++	struct drm_crtc *crtc = &amcrtc->base;
++	bool pending;
++
++	if (!meson_crtc_fs3d_on(amcrtc->crtc_index))
++		return false;
++	/*
++	 * Read against the handler's arming: armed before this, the table goes
++	 * out at DRM's next vblank, which is where the caller arms the event;
++	 * armed after, the handler moves the event staged here with it.
++	 */
++	spin_lock(&fs3d_osd_lock);
++	pending = fs3d_osd_pending;
++	spin_unlock(&fs3d_osd_lock);
++	if (!pending)
++		return false;
++	if (drm_crtc_vblank_get(crtc) != 0) {
++		drm_crtc_send_vblank_event(crtc, e);
++		return true;
++	}
++	/* a second commit before the first was armed goes out with it */
++	fs3d_send_event(crtc, &amcrtc->fs3d_event_staged);
++	amcrtc->fs3d_event_staged = e;
++	return true;
++}
++
++/* send what is held, now: a crtc going off or to another mode */
++void meson_crtc_fs3d_release_events(struct am_meson_crtc *amcrtc)
++{
++	struct drm_crtc *crtc = &amcrtc->base;
++	unsigned long flags;
++
++	if (amcrtc->crtc_index != 0)
++		return;
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	fs3d_send_event(crtc, &amcrtc->fs3d_event_staged);
++	fs3d_send_event(crtc, &amcrtc->fs3d_event_armed);
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++}
++
++/*
++ * An emulating crtc's vblanks go on once the emulation counted its first
++ * vsync (at most a few real ones), so DRM's first timestamp and the count
++ * built from it are the frame-packed ones; at once when not emulating.
++ */
++void meson_crtc_fs3d_vblank_on(struct drm_crtc *crtc)
++{
++	struct fs3d_phase p;
++
++	if (meson_crtc_fs3d_on(drm_crtc_index(crtc)))
++		wait_event_timeout(fs3d_vsync_wq, amvideo_fs3d_phase(&p) ||
++				   !READ_ONCE(fs3d_crtc_on),
++				   msecs_to_jiffies(100));
++	drm_crtc_vblank_on(crtc);
++}
++
++/*
++ * After a commit's flush: one that ended at a group's last vsync, or after
++ * it, missed that group's arming, so DRM must not count the next vblank as
++ * its own: wait for the next real vsync before the commit samples it.
++ */
++void meson_crtc_fs3d_flush_wait(int crtc_index)
++{
++	struct fs3d_phase p;
++
++	if (!meson_crtc_fs3d_on(crtc_index) || !amvideo_fs3d_phase(&p) ||
++	    !fs3d_is_pick_vsync(&p))
++		return;
++	wait_event_timeout(fs3d_vsync_wq,
++			   READ_ONCE(fs3d_real) != p.real ||
++			   !READ_ONCE(fs3d_crtc_on),
++			   nsecs_to_jiffies(2 * p.period_ns) + 1);
++}
++
++/*
++ * A VPP0 commit is about to write its table: while emulating it is staged,
++ * so there is no line to wait for (true).
++ */
++bool meson_crtc_fs3d_osd_begin(int crtc_index)
++{
++	unsigned long flags;
++
++	if (!meson_crtc_fs3d_on(crtc_index))
++		return false;
++	spin_lock_irqsave(&fs3d_osd_lock, flags);
++	fs3d_osd_writing = true;
++	spin_unlock_irqrestore(&fs3d_osd_lock, flags);
++	return true;
++}
++
++/*
++ * A VPP0 commit wrote its table: emulating, it is staged for the vsync
++ * handler; otherwise (or stopped since the write began) it is armed now,
++ * with the frame-sequential GUI blocks that go with it.
++ */
++void meson_crtc_fs3d_osd_finish(void)
++{
++	unsigned long flags;
++	bool staged = false;
++
++	if (!READ_ONCE(fs3d_osd_writing) && !READ_ONCE(fs3d_osd_pending)) {
++#ifdef CONFIG_AMLOGIC_MEDIA_RDMA
++		meson_osd_fa_arm_vpp0();
++#endif
++		return;
++	}
++	spin_lock_irqsave(&fs3d_osd_lock, flags);
++	if (fs3d_osd_writing) {
++		fs3d_osd_writing = false;
++		fs3d_osd_pending = true;
++		staged = READ_ONCE(fs3d_crtc_on);
++	}
++	if (!staged) {
++		fs3d_osd_pending = false;
++#ifdef CONFIG_AMLOGIC_MEDIA_RDMA
++		meson_osd_fa_arm_vpp0();
++#endif
++	}
++	spin_unlock_irqrestore(&fs3d_osd_lock, flags);
++}
++
++/* a commit that began a write and wrote nothing: its write is over */
++void meson_crtc_fs3d_osd_end(void)
++{
++	unsigned long flags;
++
++	if (!READ_ONCE(fs3d_osd_writing))
++		return;
++	spin_lock_irqsave(&fs3d_osd_lock, flags);
++	fs3d_osd_writing = false;
++	spin_unlock_irqrestore(&fs3d_osd_lock, flags);
++}
+diff --git a/drivers/drm/meson_drv.c b/drivers/drm/meson_drv.c
+index 880d016..50edf52 100644
+--- a/drivers/drm/meson_drv.c
++++ b/drivers/drm/meson_drv.c
+@@ -165,9 +165,33 @@ static const struct drm_ioctl_desc meson_ioctls[] = {
+ 
+ DEFINE_DRM_GEM_FOPS(meson_drm_fops);
+ 
++/*
++ * Frame-sequential 3D emulation: a DRM master (Kodi) gone while emulating, or
++ * the last client closed, takes the output back to the plain mode.
++ */
++static void meson_drm_fs3d_drop(void)
++{
++#ifndef CONFIG_AMLOGIC_DRM_CUT_HDMI
++	meson_hdmitx_fs3d_master_drop();
++#endif
++}
++
++static void meson_drm_master_drop(struct drm_device *dev,
++				  struct drm_file *file_priv)
++{
++	meson_drm_fs3d_drop();
++}
++
++static void meson_drm_lastclose(struct drm_device *dev)
++{
++	meson_drm_fs3d_drop();
++}
++
+ static struct drm_driver meson_driver = {
+ 	/*driver_features setting move to probe functions*/
+ 	.driver_features	= 0,
++	.master_drop		= meson_drm_master_drop,
++	.lastclose		= meson_drm_lastclose,
+ #ifdef CONFIG_DEBUG_FS
+ 	.debugfs_init = meson_debugfs_init,
+ #endif
+diff --git a/drivers/drm/meson_hdmi.c b/drivers/drm/meson_hdmi.c
+index 4cd1971..9b40fe1 100644
+--- a/drivers/drm/meson_hdmi.c
++++ b/drivers/drm/meson_hdmi.c
+@@ -40,6 +40,9 @@
+ #include "meson_vpu.h"
+ #include "meson_crtc.h"
+ #include "../media/vout/hdmitx_common/hdmitx_check_valid.h"
++#include <linux/amlogic/media/video_sink/fs3d.h>
++#include <drm/drm_atomic_uapi.h>
++#include "meson_vpu_pipeline.h"
+ 
+ #define HDMITX_ATTR_LEN_MAX	16
+ #define HDMITX_MAX_BPC	12
+@@ -215,10 +218,12 @@ static void build_hdmitx_attr_str(char *attr_str, u32 format, u32 bit_depth)
+ 	DRM_INFO("%s:%s = %u+%u\n", __func__, attr_str, format, bit_depth);
+ }
+ 
++static char *meson_hdmitx_out_name(struct am_meson_crtc_state *s);
++
+ static struct hdmitx_color_attr *meson_hdmitx_get_candidate_attr_list
+ 	(struct am_meson_crtc_state *crtc_state)
+ {
+-	const char *outputmode = crtc_state->base.adjusted_mode.name;
++	const char *outputmode = meson_hdmitx_out_name(crtc_state);
+ 	struct hdmitx_color_attr *attr_list = NULL;
+ 	enum hdmi_hdr_status hdr_status = SDR;
+ 
+@@ -251,7 +256,7 @@ static bool meson_hdmitx_test_color_attr(struct hdmitx_common *common,
+ 	struct hdmitx_color_attr *test_attr, u64 sequence_id)
+ {
+ 	struct hdmitx_common_state comm_state;
+-	char *outputmode = crtc_state->base.adjusted_mode.name;
++	char *outputmode = meson_hdmitx_out_name(crtc_state);
+ 	struct hdmitx_color_attr *attr_list = NULL;
+ 	char attr_str[HDMITX_ATTR_LEN_MAX];
+ 
+@@ -296,12 +301,343 @@ static bool is_amdv_output_dv(void)
+ 	       mode != AMDV_OUTPUT_MODE_SDR8;
+ }
+ 
++/*
++ * The Dolby Vision an emulation base must carry (fs3d_dv_need): what amdv
++ * sends now, and the sink's Dolby Vision as meson_hdmitx_update_dv_eotf
++ * reads it. The plan picks a base that carries it, or refuses.
++ */
++static void meson_hdmitx_fs3d_dv_need(struct fs3d_dv_need *need)
++{
++	const struct dv_info *dv = hdmitx_common_get_dv_info();
++
++	BUILD_BUG_ON(FS3D_AMDV_IPT != AMDV_OUTPUT_MODE_IPT ||
++		     FS3D_AMDV_IPT_TUNNEL != AMDV_OUTPUT_MODE_IPT_TUNNEL);
++	memset(need, 0, sizeof(*need));
++	need->out = fs3d_dv_goes_out(is_amdv_enable(), get_amdv_target_mode());
++	need->ll = get_amdv_ll_policy() != 0;
++	need->sink.dv = dv->ieeeoui == DV_IEEE_OUI && dv->block_flag == CORRECT;
++	if (dv->ver == 2) {
++		need->sink.ll = true;
++		need->sink.std = dv->Interface > 1;
++	} else {
++		need->sink.ll = dv->low_latency;
++		need->sink.std = true;
++	}
++	need->sink.over_60 = dv->sup_1080p120hz;
++}
++
++/*
++ * Frame-sequential 3D emulation (fs3d.h). With fs3d on and a frame-packing
++ * request held (virt_3d), the frame-packed geometry Kodi commits for a 1080p
++ * mode the sink takes no 3D for is emulated: the committed mode stays that
++ * (uapi), the HDMI output sends a 2D base, game VRR runs it at N times the
++ * film rate, and the video layer and the GUI alternate the eyes per vsync.
++ */
++
++/* the mode the output really sends: the base while frame packing is emulated */
++static char *meson_hdmitx_out_name(struct am_meson_crtc_state *s)
++{
++	return (char *)meson_crtc_hw_mode(&s->base)->name;
++}
++
++static void meson_hdmitx_mode_from_para(struct drm_display_mode *mode,
++					const struct drm_hdmitx_timing_para *para,
++					bool edid_vic);
++
++/*
++ * The output emulates now (frame-packed or held) and the client holds it
++ * between two 3D films (fs3d_hold): a plain mode is held on the same base.
++ */
++static const struct am_meson_crtc_fs3d *
++meson_hdmitx_fs3d_holding(struct drm_crtc_state *crtc_state,
++			  struct hdmitx_common *common)
++{
++	struct drm_crtc_state *old;
++
++	if (common->virt_3d || !READ_ONCE(common->fs3d_hold))
++		return NULL;
++	old = drm_atomic_get_old_crtc_state(crtc_state->state, crtc_state->crtc);
++	if (!old || !old->active || !to_am_meson_crtc_state(old)->fs3d.active)
++		return NULL;
++	return &to_am_meson_crtc_state(old)->fs3d;
++}
++
++/*
++ * Whether this commit emulates frame packing, decided before anything reads
++ * the output's mode: a plain mode is not emulated, the frame-packed geometry
++ * of a mode emulation cannot give is refused (fs3d_state says why). Held
++ * between two 3D films, a plain mode the same base would carry keeps it; any
++ * other plain mode leaves.
++ */
++static int meson_hdmitx_fs3d_check(struct drm_crtc_state *crtc_state,
++				   struct am_hdmitx_connector_state *hs)
++{
++	struct hdmitx_common *common = am_hdmi_info.hdmitx_dev->hdmitx_common;
++	struct am_meson_crtc_state *mcs = to_am_meson_crtc_state(crtc_state);
++	struct drm_display_mode *adj = &crtc_state->adjusted_mode;
++	const struct am_meson_crtc_fs3d *held;
++	struct drm_hdmitx_timing_para para;
++	struct fs3d_dv_need need;
++	const struct hdmi_timing *t = NULL;
++	struct fs3d_params par;
++	enum fs3d_refusal why;
++	enum hdmi_vic vic;
++
++	memset(&mcs->fs3d, 0, sizeof(mcs->fs3d));
++	if (READ_ONCE(common->fs3d_mode) != HDMITX_FS3D_AUTO)
++		return 0;
++	held = meson_hdmitx_fs3d_holding(crtc_state, common);
++	if (!common->virt_3d && !held)
++		return 0;
++	vic = hdmitx_common_parse_vic_in_edid(common, adj->name);
++	if (vic != HDMI_0_UNKNOWN)
++		t = hdmitx_mode_vic_to_hdmi_timing(vic);
++	if (!t)
++		return 0;
++	meson_hdmitx_fs3d_dv_need(&need);
++	if (held) {
++		if (adj->vdisplay != t->v_active ||
++		    hdmitx_fs3d_plan(common, vic, hs->frac_rate_policy == 1,
++				     &need, &par) != FS3D_OK ||
++		    par.base_vic != held->par.base_vic ||
++		    par.rates.base_frac != held->par.rates.base_frac ||
++		    hdmitx_common_get_timing_para(par.base_vic, &para) < 0)
++			return 0;
++		why = FS3D_OK;
++		goto emulate;
++	}
++	if (!fs3d_is_fp_geometry(adj->vdisplay, adj->vtotal,
++				 t->v_active, t->v_total))
++		return 0;
++	/* with Dolby Vision going out, on a base that carries it */
++	why = hdmitx_fs3d_plan(common, vic, hs->frac_rate_policy == 1, &need, &par);
++	if (why == FS3D_OK &&
++	    hdmitx_common_get_timing_para(par.base_vic, &para) < 0)
++		why = FS3D_REFUSED_NO_BASE;
++	WRITE_ONCE(common->fs3d_why, why);
++	if (why != FS3D_OK) {
++		DRM_ERROR("fs3d: %s not emulated (%d)\n", adj->name, why);
++		return -EINVAL;
++	}
++emulate:
++	par.vtotal_v = adj->vtotal;
++	par.htotal_v = adj->htotal;
++	par.clock_v_khz = adj->clock;
++	mcs->fs3d.par = par;
++	meson_hdmitx_mode_from_para(&mcs->fs3d.real, &para, false);
++	drm_mode_set_crtcinfo(&mcs->fs3d.real, 0);
++	mcs->fs3d.active = true;
++	mcs->fs3d.held = held;
++	DRM_INFO("fs3d: %s %s on %s, x%u\n", adj->name,
++		 held ? "held" : "emulated", par.base_name, par.rates.n);
++	return 0;
++}
++
++/* a film rate changing on the same base needs no mode set: VRR takes it */
++static void meson_hdmitx_fs3d_seamless(struct drm_crtc_state *crtc_state)
++{
++	struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(crtc_state->state,
++								   crtc_state->crtc);
++	struct am_meson_crtc_state *n = to_am_meson_crtc_state(crtc_state);
++	struct am_meson_crtc_state *o;
++
++	if (!old)
++		return;
++	o = to_am_meson_crtc_state(old);
++	if (!n->fs3d.active && !o->fs3d.active)
++		return;
++	n->seamless = n->fs3d.active && o->fs3d.active && old->active &&
++		      !n->attr_changed &&
++		      n->fs3d.par.base_vic == o->fs3d.par.base_vic &&
++		      n->fs3d.par.rates.base_frac == o->fs3d.par.rates.base_frac;
++	DRM_INFO("fs3d: seamless %d\n", n->seamless);
++}
++
++/* the emulation running now is the one a commit asks for: same base, same rates */
++static bool fs3d_same_run(const struct fs3d_params *a, const struct fs3d_params *b)
++{
++	return a->base_vic == b->base_vic && fs3d_rates_equal(&a->rates, &b->rates);
++}
++
++/* game VRR on the HDMI side still runs at the rate the emulation set */
++static bool fs3d_hdmi_vrr_armed(const struct fs3d_rates *r)
++{
++	struct hdmitx_common *tx = am_hdmi_info.hdmitx_dev->hdmitx_common;
++
++	return tx->fs3d_vrr_armed && tx->fs3d_vrr_armed(r->vrr_rate, r->vrr_frac);
++}
++
++/* ALLM as it was before an entry, given back at the leave */
++static bool fs3d_allm_saved;
++static u32 fs3d_allm;
++
++/* the output leaves the emulation: VRR, then ALLM as it was, then the eyes */
++static void meson_hdmitx_fs3d_leave_hw(void)
++{
++	struct hdmitx_common *tx = am_hdmi_info.hdmitx_dev->hdmitx_common;
++
++	if (tx->fs3d_vrr)
++		tx->fs3d_vrr(0, false);
++	if (fs3d_allm_saved) {
++		if (tx->allm_mode != fs3d_allm)
++			hdmitx_common_set_allm_mode(tx, fs3d_allm ? 1 : 0);
++		fs3d_allm_saved = false;
++	}
++	amvideo_fs3d_stop();
++	meson_crtc_fs3d_set(false);
++	DRM_INFO("fs3d: left\n");
++}
++
++static void meson_hdmitx_fs3d_leave(bool deferred);
++
++/* after the base mode is set (or kept): ALLM, VRR, the eyes */
++static void meson_hdmitx_fs3d_enter(struct am_meson_crtc_state *mcs)
++{
++	struct hdmitx_common *tx = am_hdmi_info.hdmitx_dev->hdmitx_common;
++	const struct fs3d_rates *r = &mcs->fs3d.par.rates;
++	int ret;
++
++	if (!fs3d_allm_saved) {
++		fs3d_allm = tx->allm_mode;
++		fs3d_allm_saved = true;
++	}
++	/* ALLM on, as HFR VRR has it, whatever the sink declares */
++	if (tx->allm_mode != 1)
++		hdmitx_common_set_allm_mode(tx, 1);
++	/* takes hdmimode_mutex: only once the mode set returned */
++	ret = tx->fs3d_vrr ? tx->fs3d_vrr(r->vrr_rate, r->vrr_frac) : -ENODEV;
++	if (ret < 0) {
++		/*
++		 * What the plan could not foresee (no output, a refusal at
++		 * run time): nothing is emulated, and the committed
++		 * frame-packed mode goes back to the plain one at once, so no
++		 * half-emulated output stays.
++		 */
++		DRM_ERROR("fs3d: vrr %u%s refused (%d)\n", r->vrr_rate,
++			  r->vrr_frac ? " 1" : "", ret);
++		meson_hdmitx_fs3d_leave_hw();
++		WRITE_ONCE(tx->fs3d_why, FS3D_REFUSED_NO_BASE);
++		tx->virt_3d = false;
++		meson_hdmitx_fs3d_leave(false);
++		drm_crtc_vblank_on(mcs->base.crtc);
++		return;
++	}
++	amvideo_fs3d_start(&mcs->fs3d.par);
++	meson_crtc_fs3d_set(true);
++	/* DRM's vblanks from the frame-packed time base's first vsync */
++	meson_crtc_fs3d_vblank_on(mcs->base.crtc);
++}
++
++/*
++ * Leaving without a mode set from Kodi ("3doff" while emulating with no
++ * mode set after it, the fs3d switch going off, Kodi gone, the hold over):
++ * the committed mode set again as the plain mode of the same name, by a
++ * commit of the driver's own. After a client's own mode set it finds nothing
++ * to leave; while held, or with 3D asked again, it leaves nothing.
++ */
++static void meson_hdmitx_fs3d_leave_fn(struct work_struct *work)
++{
++	struct drm_connector *connector = &am_hdmi_info.base.connector;
++	struct drm_device *dev = connector->dev;
++	struct drm_modeset_acquire_ctx ctx;
++	struct drm_display_mode *m, *plain = NULL;
++	struct drm_atomic_state *state;
++	struct drm_crtc_state *crtc_state;
++	struct drm_crtc *crtc;
++	char name[DRM_DISPLAY_MODE_LEN];
++	struct hdmitx_common *tx;
++	int ret;
++
++	if (!dev || !am_hdmi_info.hdmitx_dev)
++		return;
++	tx = am_hdmi_info.hdmitx_dev->hdmitx_common;
++	crtc = connector->state ? connector->state->crtc : NULL;
++	/* emulating, or held: not while held, nor once 3D is asked again */
++	if (!crtc || !to_am_meson_crtc_state(crtc->state)->fs3d.active ||
++	    READ_ONCE(tx->fs3d_hold) || tx->virt_3d)
++		return;
++	mutex_lock(&dev->mode_config.mutex);
++	strscpy(name, crtc->state->mode.name, sizeof(name));
++	list_for_each_entry(m, &connector->modes, head) {
++		if (!strcmp(m->name, name) && !(m->flags & DRM_MODE_FLAG_INTERLACE)) {
++			plain = drm_mode_duplicate(dev, m);
++			break;
++		}
++	}
++	mutex_unlock(&dev->mode_config.mutex);
++	if (!plain) {
++		DRM_ERROR("fs3d: no plain %s to leave to\n", name);
++		return;
++	}
++
++	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
++	if (!crtc->state->active ||
++	    !to_am_meson_crtc_state(crtc->state)->fs3d.active ||
++	    strcmp(crtc->state->mode.name, plain->name))
++		goto unlock;
++	state = drm_atomic_state_alloc(dev);
++	if (!state) {
++		ret = -ENOMEM;
++		goto unlock;
++	}
++	state->acquire_ctx = &ctx;
++	crtc_state = drm_atomic_get_crtc_state(state, crtc);
++	if (IS_ERR(crtc_state)) {
++		ret = PTR_ERR(crtc_state);
++	} else {
++		ret = drm_atomic_set_mode_for_crtc(crtc_state, plain);
++		/* held, the plain mode is the committed one: set it for real */
++		crtc_state->mode_changed = true;
++	}
++	if (!ret)
++		ret = drm_atomic_commit(state);
++	drm_atomic_state_put(state);
++unlock:
++	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
++	if (ret)
++		DRM_ERROR("fs3d: leave commit failed (%d)\n", ret);
++	drm_mode_destroy(dev, plain);
++}
++
++static DECLARE_DELAYED_WORK(meson_hdmitx_fs3d_leave_work, meson_hdmitx_fs3d_leave_fn);
++
++/*
++ * After "3doff" the client sets its own mode, which leaves the emulation in
++ * the same mode set: the driver's leave waits this long and then finds
++ * nothing to do. It leaves itself only when no mode set came (a 3doff
++ * alone, or one for the mode already set).
++ */
++#define FS3D_LEAVE_GRACE_MS 1000
++
++/*
++ * hdmitx_common's fs3d_leave: deferred after "3doff", at once when the fs3d
++ * switch goes off or the DRM master is gone (no mode set of its own follows)
++ */
++static void meson_hdmitx_fs3d_leave(bool deferred)
++{
++	mod_delayed_work(system_wq, &meson_hdmitx_fs3d_leave_work,
++			 deferred ? msecs_to_jiffies(FS3D_LEAVE_GRACE_MS) : 0);
++}
++
++/* the DRM master (Kodi) went away while emulating: leave, and forget 3dfp */
++void meson_hdmitx_fs3d_master_drop(void)
++{
++	struct hdmitx_common *tx;
++
++	if (!am_hdmi_info.hdmitx_dev || !amvideo_fs3d_active())
++		return;
++	tx = am_hdmi_info.hdmitx_dev->hdmitx_common;
++	tx->virt_3d = 0;
++	WRITE_ONCE(tx->fs3d_hold, false);
++	meson_hdmitx_fs3d_leave(false);
++}
++
+ static int meson_hdmitx_decide_color_attr
+ 	(struct hdmitx_common *common, struct am_meson_crtc_state *crtc_state,
+ 	struct hdmitx_color_attr *attr, u64 sequence_id)
+ {
+ 	struct hdmitx_common_state comm_state;
+-	char *outputmode = crtc_state->base.adjusted_mode.name;
++	char *outputmode = meson_hdmitx_out_name(crtc_state);
+ 	enum hdmi_vic vic;
+ 	char* colour_sampling[] = {"RGB","YUV422","YUV444","YUV420"};
+ 	struct hdmitx_color_attr fmt_attr = {};
+@@ -449,6 +785,58 @@ static int meson_hdmitx_decide_color_attr
+ 	return 0;
+ }
+ 
++/* a DRM mode from an hdmitx timing, as the connector lists it */
++static void meson_hdmitx_mode_from_para(struct drm_display_mode *mode,
++					const struct drm_hdmitx_timing_para *para,
++					bool edid_vic)
++{
++	char *strp;
++
++	strncpy(mode->name, para->name, DRM_DISPLAY_MODE_LEN);
++	mode->name[DRM_DISPLAY_MODE_LEN - 1] = '\0';
++	/* remove _4x3 suffix, in case misunderstand */
++	strp = strstr(mode->name, "_4x3");
++	if (strp)
++		*strp = '\0';
++
++	mode->type = DRM_MODE_TYPE_DRIVER;
++	mode->clock = para->pixel_freq;
++
++	mode->hdisplay = para->h_active;
++	mode->hsync_start = para->h_active + para->h_front;
++	mode->hsync_end = para->h_active + para->h_front + para->h_sync;
++
++	mode->htotal = para->h_total;
++	/* for 480i/576i, horizontal timing is repeated */
++	if (para->pix_repeat_factor == 1) {
++		mode->hdisplay >>= 1;
++		mode->hsync_start >>= 1;
++		mode->hsync_end >>= 1;
++		mode->htotal >>= 1;
++		mode->clock >>= 1;
++	}
++
++	/*use hskew to distinguish whether it's qms mode or edid mode*/
++	if (edid_vic)
++		mode->hskew = 1;
++	else
++		mode->hskew = 0;
++
++	mode->flags |= para->h_pol ?
++		DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC;
++
++	mode->vdisplay = para->v_active;
++	mode->vsync_start = para->v_active + para->v_front;
++	mode->vsync_end = para->v_active + para->v_front + para->v_sync;
++	mode->vtotal = para->v_total;
++	mode->vscan = 0;
++	mode->flags |= para->v_pol ?
++		DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC;
++
++	if (!para->pi_mode)
++		mode->flags |= DRM_MODE_FLAG_INTERLACE;
++}
++
+ static int meson_hdmitx_mode_probed_add(int count, int *vics,
+ 	struct drm_connector *connector, bool edid_vic)
+ {
+@@ -458,7 +846,6 @@ static int meson_hdmitx_mode_probed_add(int count, int *vics,
+ 	bool pref_flag;
+ 	struct meson_drm *priv;
+ 	struct meson_of_conf *conf;
+-	char *strp = NULL;
+ 	int i;
+ 	int ret;
+ 
+@@ -483,51 +870,10 @@ static int meson_hdmitx_mode_probed_add(int count, int *vics,
+ 			continue;
+ 		}
+ 
+-		strncpy(mode->name, para.name, DRM_DISPLAY_MODE_LEN);
+-		mode->name[DRM_DISPLAY_MODE_LEN - 1] = '\0';
+-		/* remove _4x3 suffix, in case misunderstand */
+-		strp = strstr(mode->name, "_4x3");
+-		if (strp)
+-			*strp = '\0';
+-
+-		mode->type = DRM_MODE_TYPE_DRIVER;
+-		mode->clock = para.pixel_freq;
+-
+-		mode->hdisplay = para.h_active;
+-		mode->hsync_start = para.h_active + para.h_front;
+-		mode->hsync_end = para.h_active + para.h_front + para.h_sync;
+-
+-		mode->htotal = para.h_total;
+-		/* for 480i/576i, horizontal timing is repeated */
+-		if (para.pix_repeat_factor == 1) {
+-			mode->hdisplay >>= 1;
+-			mode->hsync_start >>= 1;
+-			mode->hsync_end >>= 1;
+-			mode->htotal >>= 1;
+-			mode->clock >>= 1;
+-		}
+-
+-		/*use hskew to distinguish whether it's qms mode or edid mode*/
+-		if (edid_vic)
+-			mode->hskew = 1;
+-		else
+-			mode->hskew = 0;
+-
+-		mode->flags |= para.h_pol ?
+-			DRM_MODE_FLAG_PHSYNC : DRM_MODE_FLAG_NHSYNC;
+-
+-		mode->vdisplay = para.v_active;
+-		mode->vsync_start = para.v_active + para.v_front;
+-		mode->vsync_end = para.v_active + para.v_front + para.v_sync;
+-		mode->vtotal = para.v_total;
+-		mode->vscan = 0;
+-		mode->flags |= para.v_pol ?
+-			DRM_MODE_FLAG_PVSYNC : DRM_MODE_FLAG_NVSYNC;
+-
+-		if (!para.pi_mode)
+-			mode->flags |= DRM_MODE_FLAG_INTERLACE;
++		meson_hdmitx_mode_from_para(mode, &para, edid_vic);
+ 
+ 		/*for recovery ui*/
++
+ 		if (hdmitx_set_smaller_pref) {
+ 			/*
+ 			 * select 1080P mode with hightest refresh rate first,
+@@ -1893,12 +2239,12 @@ void meson_hdmitx_encoder_atomic_mode_set(struct drm_encoder *encoder,
+ 	struct am_hdmitx_connector_state *hdmitx_state =
+ 		to_am_hdmitx_connector_state(conn_state);
+ 	struct hdmitx_color_attr *attr = &hdmitx_state->color_attr_para;
+-	struct drm_display_mode *adj_mode = &crtc_state->adjusted_mode;
+ 	struct am_hdmi_tx *hdmitx = encoder_to_am_hdmi(encoder);
+ 	struct am_meson_crtc *amcrtc = to_am_meson_crtc(crtc_state->crtc);
+ 	struct hdmitx_common *tx_comm = am_hdmi_info.hdmitx_dev->hdmitx_common;
+ 	bool update_attr = false;
+-	char *modename = adj_mode->name;
++	/* emulating frame packing: the base is what the output sends */
++	char *modename = meson_hdmitx_out_name(meson_crtc_state);
+ 	int ret = 0;
+ 	u64 sequence_id = hdmitx_state->hcs.state_sequence_id;
+ 
+@@ -2079,11 +2425,49 @@ void meson_hdmitx_encoder_atomic_enable(struct drm_encoder *encoder,
+ 
+ 	if ((vmode & VMODE_MODE_BIT_MASK) != VMODE_HDMI) {
+ 		DRM_INFO("[%s] skip vmode[%d]\n", __func__, vmode);
++		/* nothing emulated: the vblanks the crtc left off go on */
++		if (meson_crtc_state->fs3d.active)
++			drm_crtc_vblank_on(encoder->crtc);
+ 		return;
+ 	}
+ 
++	/* leaving the emulation for a plain mode */
++	if (!meson_crtc_state->fs3d.active && amvideo_fs3d_active())
++		meson_hdmitx_fs3d_leave_hw();
++
+ 	/*QMS seamless needs the value of frac_rate_policy property*/
+ 	tx_comm->frac_rate_policy = meson_conn_state->frac_rate_policy;
++	/* emulating: the base's own twin, not the film's (VRR carries that) */
++	if (meson_crtc_state->fs3d.active)
++		tx_comm->frac_rate_policy = meson_crtc_state->fs3d.par.rates.base_frac;
++
++	WRITE_ONCE(tx_comm->fs3d_held, meson_crtc_state->fs3d.held);
++	if (meson_crtc_state->seamless && meson_crtc_state->fs3d.held) {
++		/* held between two 3D films: the link, VRR and the eyes stay */
++		meson_vout_update_mode_name(amcrtc->vout_index, mode->name, "fs3d");
++		return;
++	}
++	if (meson_crtc_state->seamless && meson_crtc_state->fs3d.active) {
++		struct fs3d_snapshot now;
++
++		/*
++		 * the same base: a new film rate is a new VRR rate. The same rate
++		 * again (a client's commit of the mode already set) changes
++		 * nothing while VRR still runs at it: VRR and the eyes' phase run
++		 * on untouched. A replug took VRR down: entered again.
++		 */
++		amvideo_fs3d_snapshot(&now);
++		if (fs3d_commit_unchanged(now.active,
++					  fs3d_same_run(&now.params, &meson_crtc_state->fs3d.par),
++					  fs3d_hdmi_vrr_armed(&meson_crtc_state->fs3d.par.rates))) {
++			meson_vout_update_mode_name(amcrtc->vout_index, mode->name,
++						    "fs3d");
++			return;
++		}
++		meson_hdmitx_fs3d_enter(meson_crtc_state);
++		meson_vout_update_mode_name(amcrtc->vout_index, mode->name, "fs3d");
++		return;
++	}
+ 
+ 	if (meson_crtc_state->seamless) {
+ 		dst_vrefresh = meson_crtc_state->base.vrr_enabled ? mode_vrefresh : 0;
+@@ -2123,6 +2507,10 @@ void meson_hdmitx_encoder_atomic_enable(struct drm_encoder *encoder,
+ 		DRM_INFO("%s, vrr set rate hint, %d\n", __func__,
+ 			 mode_vrefresh  * 100);
+ 	}
++
++	/* emulating frame packing: VRR and the eyes once the base is set */
++	if (meson_crtc_state->fs3d.active)
++		meson_hdmitx_fs3d_enter(meson_crtc_state);
+ }
+ 
+ void meson_hdmitx_encoder_atomic_disable(struct drm_encoder *encoder,
+@@ -2138,6 +2526,10 @@ void meson_hdmitx_encoder_atomic_disable(struct drm_encoder *encoder,
+ 
+ 	DRM_INFO("[%s]\n", __func__);
+ 
++	/* the output goes off or to another mode: leave the emulation first */
++	if (amvideo_fs3d_active())
++		meson_hdmitx_fs3d_leave_hw();
++
+ 	if (am_hdmi_info.android_path ||
+ 		meson_crtc_state->uboot_mode_init == 1)
+ 		return;
+@@ -2175,8 +2567,11 @@ static int meson_hdmitx_encoder_atomic_check(struct drm_encoder *encoder,
+ 	u32 brr = 0, qms_en = 0;
+ 
+ 	/* do not atomic check if hpd is low*/
+-	if (strstr(modename, "dummy") || !hdmitx_get_hpd_state(common))
++	if (strstr(modename, "dummy") || !hdmitx_get_hpd_state(common)) {
++		/* nothing is emulated on no output */
++		memset(&meson_crtc_state->fs3d, 0, sizeof(meson_crtc_state->fs3d));
+ 		return 0;
++	}
+ 
+ 	if (meson_crtc_state->uboot_mode_init == 1) {
+ 		hdmitx_get_qms_init_state(common, &brr, &qms_en);
+@@ -2184,6 +2579,12 @@ static int meson_hdmitx_encoder_atomic_check(struct drm_encoder *encoder,
+ 			crtc_state->vrr_enabled = true;
+ 	}
+ 
++	/* frame packing emulated: the base is validated and attributed */
++	ret = meson_hdmitx_fs3d_check(crtc_state, hdmitx_state);
++	if (ret)
++		return ret;
++	modename = meson_hdmitx_out_name(meson_crtc_state);
++
+ 	if (am_hdmi_info.android_path && crtc_state->vrr_enabled &&
+ 		!(adj_mode->flags & DRM_MODE_FLAG_INTERLACE)) {
+ 		meson_hdmitx_cal_brr(&am_hdmi_info, meson_crtc_state, adj_mode);
+@@ -2191,6 +2592,7 @@ static int meson_hdmitx_encoder_atomic_check(struct drm_encoder *encoder,
+ 	}
+ 
+ 	meson_encoder_vrr_change(encoder, conn_state->state);
++	meson_hdmitx_fs3d_seamless(crtc_state);
+ 
+ 	if (!am_hdmi_info.android_path ||
+ 		(crtc_state->vrr_enabled && !meson_crtc_state->attr_changed &&
+@@ -2227,6 +2629,18 @@ static int meson_hdmitx_encoder_atomic_check(struct drm_encoder *encoder,
+ 	DRM_DEBUG("vic: %d, cs: %d, cd: %d\n", hdmitx_state->hcs.para.vic,
+ 		 hdmitx_state->hcs.para.cs, hdmitx_state->hcs.para.cd);
+ 
++	/* an emulated commit keeps the link only with the colour it runs */
++	if (meson_crtc_state->fs3d.active && meson_crtc_state->seamless &&
++	    !fs3d_still_seamless(true, meson_crtc_state->fs3d.held,
++				 common->fmt_para.cs, common->fmt_para.cd,
++				 hdmitx_state->hcs.para.cs,
++				 hdmitx_state->hcs.para.cd)) {
++		meson_crtc_state->seamless = false;
++		DRM_INFO("fs3d: seamless 0, colour %d/%d to %d/%d\n",
++			 common->fmt_para.cs, common->fmt_para.cd,
++			 hdmitx_state->hcs.para.cs, hdmitx_state->hcs.para.cd);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2754,6 +3168,8 @@ int meson_hdmitx_dev_bind(struct drm_device *drm,
+ 	hpd_cb.callback = meson_hdmitx_hpd_cb;
+ 	hpd_cb.data = &am_hdmi_info;
+ 	hdmitx_register_hpd_cb(tx_comm, &hpd_cb);
++	/* frame-sequential 3D emulation: leaving it takes a commit of ours */
++	tx_comm->fs3d_leave = meson_hdmitx_fs3d_leave;
+ 
+ 	/*hdcp init, default is disable state*/
+ 	if (!am_hdmi_info.android_path) {
+@@ -2818,6 +3234,9 @@ int meson_hdmitx_dev_bind(struct drm_device *drm,
+ int meson_hdmitx_dev_unbind(struct drm_device *drm,
+ 	int type, int connector_id)
+ {
++	am_hdmi_info.hdmitx_dev->hdmitx_common->fs3d_leave = NULL;
++	cancel_delayed_work_sync(&meson_hdmitx_fs3d_leave_work);
++
+ 	if (am_hdmi_info.hdmitx_dev->hdcp_exit)
+ 		am_hdmi_info.hdmitx_dev->hdcp_exit();
+ 
+diff --git a/drivers/drm/meson_hdmi.h b/drivers/drm/meson_hdmi.h
+index 30ee521..12e4fe5 100644
+--- a/drivers/drm/meson_hdmi.h
++++ b/drivers/drm/meson_hdmi.h
+@@ -144,6 +144,8 @@ struct am_hdmitx_connector_state {
+ 	container_of(connector_to_meson_connector(x), struct am_hdmi_tx, base)
+ #define encoder_to_am_hdmi(x)	container_of(x, struct am_hdmi_tx, encoder)
+ 
++/* frame-sequential 3D emulation: leave it, the DRM master gone */
++void meson_hdmitx_fs3d_master_drop(void);
+ int meson_hdmitx_dev_bind(struct drm_device *drm,
+ 	int type, struct meson_connector_dev *intf);
+ int meson_hdmitx_dev_unbind(struct drm_device *drm,
+diff --git a/drivers/drm/meson_plane.c b/drivers/drm/meson_plane.c
+index caa9aed..594873f 100644
+--- a/drivers/drm/meson_plane.c
++++ b/drivers/drm/meson_plane.c
+@@ -335,6 +335,30 @@ struct meson_plane_supported_formats video_formats = {
+ 	.format_num = ARRAY_SIZE(video_supported_drm_formats),
+ };
+ 
++/*
++ * Emulating frame packing (crtc_state's fs3d): the plane is laid out in the
++ * frame-packed mode's space and goes on one eye of the real output. Returns
++ * whether the crtc emulates; *mapped, whether the plane has a place on the
++ * eye (eye filled), which a plane starting above the screen has not.
++ */
++static bool meson_plane_fs3d_eye(const struct drm_plane_state *state,
++				 struct drm_crtc_state *crtc_state,
++				 struct fs3d_plane *eye, bool *mapped)
++{
++	*mapped = false;
++	if (IS_ERR_OR_NULL(crtc_state) ||
++	    !to_am_meson_crtc_state(crtc_state)->fs3d.active ||
++	    to_am_meson_crtc_state(crtc_state)->fs3d.held)
++		return false;
++	if (state->crtc_y >= 0) {
++		fs3d_plane_to_eye(state->src_y >> 16, (state->src_h >> 16) & 0xffff,
++				  state->crtc_y, state->crtc_h, FS3D_EYE_H,
++				  FS3D_FP_BLANK, eye);
++		*mapped = true;
++	}
++	return true;
++}
++
+ static void
+ meson_plane_position_calc(struct meson_vpu_osd_layer_info *plane_info,
+ 			  struct drm_plane_state *state,
+@@ -345,15 +369,20 @@ meson_plane_position_calc(struct meson_vpu_osd_layer_info *plane_info,
+ 	struct drm_atomic_state *atomic_state = state->state;
+ 	struct drm_crtc *crtc = state->crtc;
+ 	struct drm_crtc_state *crtc_state;
+-	struct drm_display_mode *mode;
++	const struct drm_display_mode *mode;
+ 	struct meson_vpu_data *vpu_data;
++	struct fs3d_plane eye;
++	bool fs3d, mapped;
+ 	int fa;
+ 
+ 	plane_info->fa_mode = 0;
+ 	plane_info->fa_shift = 0;
+ 	if (crtc) {
+ 		crtc_state = drm_atomic_get_crtc_state(atomic_state, crtc);
+-		mode = &crtc_state->mode;
++		/* the hardware's mode: the base while frame packing is emulated */
++		mode = IS_ERR_OR_NULL(crtc_state) ? NULL :
++		       meson_crtc_hw_mode(crtc_state);
++		fs3d = meson_plane_fs3d_eye(state, crtc_state, &eye, &mapped);
+ 	} else {
+ 		DRM_DEBUG("Disabling plane %d, so skip postion calc",
+ 			 plane_info->plane_index);
+@@ -368,28 +397,27 @@ meson_plane_position_calc(struct meson_vpu_osd_layer_info *plane_info,
+ 	plane_info->src_w = (state->src_w >> 16) & 0xffff;
+ 	plane_info->src_h = (state->src_h >> 16) & 0xffff;
+ 	/*
+-	 * frame-sequential 3D: the GUI holds both eyes, scan out one half. Only
+-	 * where the commit can move the window: the primary plane of VPP0, a
+-	 * linear framebuffer (AFBC/AFRC/GFCD fetch outside the MIF window), no
+-	 * slice mode. The mode is latched here for the commit.
++	 * frame-sequential 3D: while frame packing is emulated, a plane over the
++	 * frame-packed height holds both eyes top and bottom with the blank
++	 * between them, and one eye is scanned out. Only where the commit can
++	 * move the window: the primary plane of VPP0, a linear framebuffer
++	 * (AFBC/AFRC/GFCD fetch outside the MIF window), no slice mode. The
++	 * mode is latched here for the commit.
+ 	 */
+-	fa = meson_osd_fa_mode();
++	fa = fs3d && mapped && eye.fa ? 2 : 0;
+ 	vpu_data = pipeline->priv ? pipeline->priv->vpu_data : NULL;
+ 	if (fa && crtc->index == 0 && state->plane &&
+ 	    state->plane->type == DRM_PLANE_TYPE_PRIMARY &&
+ 	    state->fb && !state->fb->modifier && !meson_osd_slice_mode() &&
+ 	    !(vpu_data && vpu_data->slice_mode == 1 &&
+ 	      drm_mode_vrefresh(mode) > 60)) {
+-		if (fa == 1 && plane_info->src_w >= 2) {
+-			plane_info->src_w >>= 1;
+-			plane_info->fa_shift = plane_info->src_w;
+-			plane_info->fa_mode = fa;
+-		} else if (fa == 2 && plane_info->src_h >= 2) {
+-			plane_info->src_h >>= 1;
+-			plane_info->fa_shift = plane_info->src_h;
+-			plane_info->fa_mode = fa;
+-		}
++		plane_info->src_h = eye.src_h;
++		plane_info->fa_shift = eye.shift;
++		plane_info->fa_mode = fa;
+ 	}
++	/* a frame-packed GUI whose window cannot move: its first eye on both */
++	if (fa && !plane_info->fa_mode)
++		plane_info->src_h = eye.src_h;
+ 
+ 	DRM_DEBUG("original source: src_x=%d, src_y=%d, src_w=%d, src_h=%d\n",
+ 		plane_info->src_x, plane_info->src_y, plane_info->src_w, plane_info->src_h);
+@@ -398,6 +426,11 @@ meson_plane_position_calc(struct meson_vpu_osd_layer_info *plane_info,
+ 	plane_info->dst_y = state->crtc_y;
+ 	plane_info->dst_w = state->crtc_w;
+ 	plane_info->dst_h = state->crtc_h;
++	/* emulating: the plane's place on the eye */
++	if (fs3d && mapped) {
++		plane_info->dst_y = eye.dst_y;
++		plane_info->dst_h = eye.dst_h;
++	}
+ 	plane_info->rotation = state->rotation;
+ 	DRM_DEBUG("original destination: dst_x=%d, dst_y=%d, dst_w=%d, dst_h=%d\n",
+ 		plane_info->dst_x, plane_info->dst_y, plane_info->dst_w, plane_info->dst_h);
+@@ -498,11 +531,16 @@ meson_video_plane_position_calc(struct meson_vpu_video_layer_info *plane_info,
+ 	struct drm_atomic_state *atomic_state = state->state;
+ 	struct drm_crtc *crtc = state->crtc;
+ 	struct drm_crtc_state *crtc_state;
+-	struct drm_display_mode *mode;
++	const struct drm_display_mode *mode;
++	struct fs3d_plane eye;
++	bool mapped = false;
+ 
+ 	if (crtc) {
+ 		crtc_state = drm_atomic_get_crtc_state(atomic_state, crtc);
+-		mode = &crtc_state->mode;
++		/* the hardware's mode: the base while frame packing is emulated */
++		mode = IS_ERR_OR_NULL(crtc_state) ? NULL :
++		       meson_crtc_hw_mode(crtc_state);
++		meson_plane_fs3d_eye(state, crtc_state, &eye, &mapped);
+ 	} else {
+ 		DRM_DEBUG("Disabling video plane %d, so skip postion calc",
+ 			 plane_info->plane_index);
+@@ -520,6 +558,17 @@ meson_video_plane_position_calc(struct meson_vpu_video_layer_info *plane_info,
+ 	plane_info->dst_y = state->crtc_y;
+ 	plane_info->dst_w = state->crtc_w;
+ 	plane_info->dst_h = state->crtc_h;
++	/*
++	 * Emulating: on the eye, a frame-packed video frame by its first eye.
++	 * This is the DRM video plane's rule; the video layer's axis
++	 * (fs3d_axis_to_eye) has its own, and which one frame-packed video
++	 * should follow is an open item for the owner.
++	 */
++	if (mapped) {
++		plane_info->dst_y = eye.dst_y;
++		plane_info->dst_h = eye.dst_h;
++		plane_info->src_h = eye.src_h;
++	}
+ 	/*negative position process*/
+ 	if (state->crtc_x < 0) {
+ 		dst_w = state->crtc_w + state->crtc_x;
+diff --git a/drivers/drm/meson_vpu.c b/drivers/drm/meson_vpu.c
+index 9cc3e22..d49e9a9 100644
+--- a/drivers/drm/meson_vpu.c
++++ b/drivers/drm/meson_vpu.c
+@@ -146,6 +146,7 @@ void am_meson_crtc_handle_vsync(struct am_meson_crtc *amcrtc)
+ {
+ 	unsigned long flags;
+ 	struct drm_crtc *crtc;
++	bool fence;
+ 
+ 	crtc = &amcrtc->base;
+ 	drm_crtc_handle_vblank(crtc);
+@@ -155,9 +156,14 @@ void am_meson_crtc_handle_vsync(struct am_meson_crtc *amcrtc)
+ 		drm_crtc_send_vblank_event(crtc, amcrtc->event);
+ 		amcrtc->event = NULL;
+ 	}
++	/* emulating frame packing: the flip whose table went out now, and the
++	 * present fence only once no table waits to go out
++	 */
++	fence = meson_crtc_fs3d_vblank_locked(amcrtc);
+ 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+ 
+-	meson_drm_signal_present_fence(amcrtc);
++	if (fence)
++		meson_drm_signal_present_fence(amcrtc);
+ 	meson_drm_handle_vpp_crc(amcrtc);
+ }
+ 
+@@ -169,7 +175,10 @@ static irqreturn_t am_meson_vpu_irq(int irq, void *arg)
+ 	if (!priv->irq_enabled)
+ 		return IRQ_NONE;
+ 
+-	am_meson_crtc_handle_vsync(amcrtc);
++	/* emulating frame packing, DRM sees a group's first vsync only */
++	if (meson_crtc_fs3d_irq(amcrtc))
++		am_meson_crtc_handle_vsync(amcrtc);
++	meson_crtc_fs3d_irq_done(amcrtc);
+ 	meson_osd_fa_vsync(amcrtc->crtc_index);
+ 	amcrtc->priv->pan_async_commit_ran = false;
+ 
+diff --git a/drivers/drm/meson_vpu_pipeline.c b/drivers/drm/meson_vpu_pipeline.c
+index afb5522..8124ed3 100644
+--- a/drivers/drm/meson_vpu_pipeline.c
++++ b/drivers/drm/meson_vpu_pipeline.c
+@@ -1088,6 +1088,10 @@ void vpu_pipeline_prepare_update(struct meson_vpu_pipeline *pipeline,
+ #ifdef CONFIG_AMLOGIC_MEDIA_RDMA
+ 	int vsync_active_begin, wait_cnt, cur_line, cur_col, line_threshold;
+ 
++	/* emulating: armed by the vsync handler, in its vblank, no line to wait for */
++	if (meson_crtc_fs3d_osd_begin(crtc_index))
++		return;
++
+ 	/*for rdma, we need
+ 	 * 1. finish rdma table write before VACTIVE(last_VFP~VBP).
+ 	 * 2. wait rdma hw flush finish (flush time depends on aps clock.)
+@@ -1117,9 +1121,9 @@ EXPORT_SYMBOL(vpu_pipeline_prepare_update);
+ void vpu_pipeline_finish_update(struct meson_vpu_pipeline *pipeline, int crtc_index)
+ {
+ #ifdef CONFIG_AMLOGIC_MEDIA_RDMA
+-	/* VPP0: armed with the frame-sequential GUI blocks that go with it */
++	/* VPP0: armed, or staged while emulating, with its GUI blocks */
+ 	if (crtc_index == 0)
+-		meson_osd_fa_arm_vpp0();
++		meson_crtc_fs3d_osd_finish();
+ 	else
+ 		meson_vpu_reg_vsync_config(crtc_index);
+ #endif
+diff --git a/drivers/drm/meson_vpu_pipeline.h b/drivers/drm/meson_vpu_pipeline.h
+index 22ca45f..f4f51fd 100644
+--- a/drivers/drm/meson_vpu_pipeline.h
++++ b/drivers/drm/meson_vpu_pipeline.h
+@@ -76,11 +76,14 @@
+ extern u32 frame_seq[MESON_MAX_OSDS];
+ 
+ /* frame-sequential 3D GUI, see meson_vpu_osd_mif.c */
+-int meson_osd_fa_mode(void);
+ void meson_osd_fa_vsync(int crtc_index);
+ int meson_osd_fa_arm_vpp0(void);
+ void meson_osd_fa_attach(bool on);
+ int meson_osd_slice_mode(void);
++/* frame-sequential 3D emulation: the GUI's table staged (meson_crtc_fs3d.c) */
++bool meson_crtc_fs3d_osd_begin(int crtc_index);
++void meson_crtc_fs3d_osd_finish(void);
++void meson_crtc_fs3d_osd_end(void);
+ 
+ enum meson_policy_id {
+ 	GFCD_ODD_SIZE = 0,
+diff --git a/drivers/drm/meson_writeback.c b/drivers/drm/meson_writeback.c
+index 78bd579..d7ba3cb 100644
+--- a/drivers/drm/meson_writeback.c
++++ b/drivers/drm/meson_writeback.c
+@@ -65,6 +65,12 @@ static int meson_writeback_connector_atomic_check(struct drm_connector *conn,
+ 	crtc_state = drm_atomic_get_new_crtc_state(state, conn_state->crtc);
+ 	fb = conn_state->writeback_job->fb;
+ 
++	/* emulating frame packing: the output is not the committed mode */
++	if (crtc_state && to_am_meson_crtc_state(crtc_state)->fs3d.active) {
++		DRM_ERROR("no writeback while frame packing is emulated\n");
++		return -EINVAL;
++	}
++
+ 	if (fb->width != crtc_state->mode.hdisplay ||
+ 	    fb->height != crtc_state->mode.vdisplay) {
+ 		DRM_ERROR("Invalid framebuffer size %ux%u\n",
+diff --git a/drivers/drm/vpu-hw/meson_vpu_osd_mif.c b/drivers/drm/vpu-hw/meson_vpu_osd_mif.c
+index 6bbfc00..ea21af8 100644
+--- a/drivers/drm/vpu-hw/meson_vpu_osd_mif.c
++++ b/drivers/drm/vpu-hw/meson_vpu_osd_mif.c
+@@ -1455,21 +1455,16 @@ static int osd_format_is_rgbx(u32 pixel_format)
+ }
+ 
+ /*
+- * Frame-sequential 3D GUI. The GUI framebuffer holds both eyes (1: side by
+- * side, 2: top and bottom), the plane scans out one half of it, and every
+- * vsync the fetch window moves to the half for the eye the video layer shows
+- * on that frame. A commit writes the window with the current eye; between
++ * Frame-sequential 3D GUI. The GUI framebuffer holds both eyes top and
++ * bottom (a frame-packed mode, emulated), the plane scans out one eye, and
++ * every vsync the fetch window moves to the eye the video layer shows on
++ * that frame. A commit writes the window with the current eye; between
+  * commits the DRM table is replayed every vsync, so the vsync hook rewrites
+  * the window inside that table.
+  */
+-static int osd_fa_3d;
+-module_param(osd_fa_3d, int, 0664);
+-MODULE_PARM_DESC(osd_fa_3d, "frame-sequential 3D GUI: 0 off, 1 side by side, 2 top and bottom");
+-
+ struct osd_fa_block {
+ 	bool valid;
+-	bool vertical;			/* top and bottom: the eyes are rows apart */
+-	u32 shift;			/* from the first eye's half to the second's */
++	u32 shift;			/* rows from the first eye to the second */
+ 	u32 w1_reg;
+ 	u32 w2_reg;
+ 	struct osd_scope_s scope;	/* the first half */
+@@ -1487,13 +1482,6 @@ static DEFINE_SPINLOCK(osd_fa_lock);
+ static int osd_fa_eye;
+ static u32 osd_fa_gen;
+ 
+-int meson_osd_fa_mode(void)
+-{
+-	int fa = READ_ONCE(osd_fa_3d);
+-
+-	return (fa == 1 || fa == 2) ? fa : 0;
+-}
+-
+ static void osd_fa_drop(u32 index)
+ {
+ 	unsigned long flags;
+@@ -1509,12 +1497,9 @@ static struct osd_scope_s osd_fa_scope(const struct osd_fa_block *b, int eye)
+ {
+ 	struct osd_scope_s s = b->scope;
+ 
+-	if (eye == 1 && b->vertical) {
++	if (eye == 1) {
+ 		s.v_start += b->shift;
+ 		s.v_end += b->shift;
+-	} else if (eye == 1) {
+-		s.h_start += b->shift;
+-		s.h_end += b->shift;
+ 	}
+ 	return s;
+ }
+@@ -1749,15 +1734,13 @@ static void osd_set_state(struct meson_vpu_block *vblk,
+ 	if (vblk->index < MESON_MAX_OSDS &&
+ 	    (osd_fa_next[vblk->index].valid || mvos->fa_mode)) {
+ 		struct osd_fa_block *b = &osd_fa_next[vblk->index];
+-		bool vertical = mvos->fa_mode == 2;
+ 		u32 shift = mvos->fa_shift;
+ 		unsigned long flags;
+ 		bool fits;
+ 		int eye;
+ 
+ 		/* the second eye's window has to stay inside the framebuffer */
+-		fits = vertical ? scope_src.v_end + shift < mvos->fb_h :
+-				  scope_src.h_end + shift < mvos->fb_w;
++		fits = scope_src.v_end + shift < mvos->fb_h;
+ 		spin_lock_irqsave(&osd_fa_lock, flags);
+ 		b->valid = mvos->fa_mode && crtc_index == 0 && shift && fits &&
+ 			   !mvsps->more_60;
+@@ -1767,7 +1750,6 @@ static void osd_set_state(struct meson_vpu_block *vblk,
+ 				osd_fa_eye = eye;
+ 			else if (eye < 0)
+ 				osd_fa_eye = 0;	/* video in 2D: the first eye */
+-			b->vertical = vertical;
+ 			b->shift = shift;
+ 			b->w1_reg = reg->viu_osd_blk0_cfg_w1;
+ 			b->w2_reg = reg->viu_osd_blk0_cfg_w2;

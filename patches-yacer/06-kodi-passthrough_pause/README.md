@@ -1,43 +1,31 @@
-# Pause and resume without losing the sound
+# Passthrough bitstreams packed and timed right
 
 Bitstreamed audio - TrueHD, Atmos, DTS-HD, DTS:X - is decoded by the receiver
-rather than the box. Pausing stops the carrier, the receiver drops its lock,
-and on resume the sound arrives late or not at all while the picture has
-already started.
+rather than the box. Five generic Kodi fixes to how it is packed and timed:
+the pause filler is cached by everything that shapes it, not by its length
+alone (01); a codec reset clears the MAT packer's half-built output, so a seek
+cannot mix the old stream's payload into the new (06); a raw buffer is
+charged its encoded frame's duration, not its byte count over the sample
+rate (08); and TrueHD takes its timestamps from the access units it carries,
+so the first frame after a seek or a start is not labelled with the time of
+the units dropped ahead of the first major sync (13). And a seek while paused
+whose first picture is well after its audio (14): a flush keeps the stream's
+pause (ActiveAE starts a flushed stream running, so the audio ran while the
+player was paused), and the audio from before where playback starts is dropped
+by the audio player before the sink, the frame across the start kept whole,
+rather than by the engine's sync once the picture moves.
 
-Keep the carrier alive across the pause where the sink allows it, prepare the
-resume while the viewer is still paused so play has only to release what is
-already held, and hold the first picture back until the audio is genuinely
-running rather than merely submitted.
+Keeping the carrier alive across a pause, and holding a resume until the
+receiver plays, are the sync engine's (group 29): the engine keeps the IEC
+carrier with the session's own pause bursts while Kodi pauses, and lands the
+resume itself, so the player-side preparation these patches once carried is
+gone.
 
-The audio handoff has two steps: a readiness report keeps submission and sync
-correction held; only the player's commit releases them after the clock and
-video hold have accepted that report. A callback seek keeps the picture hold
-and replaces the preparation target until the callback barrier completes.
-
-These are generic Kodi changes. CoreELEC's renderer adapter and its Dolby
-Vision FEL restriction live in group 11. FEL continues using ordinary resume.
-The device's receiver acquisition time is not measured by the host tests.
-
-`kodi_tests/TestPlayerPrerollWiring.cpp` compiles the current player message
-handlers and flush prologue extracted from the applied tree. Its collaborators
-control queue delivery, clock and renderer acceptance; the full image build
-checks the actual class contracts. It covers cancellation before commit,
-rejected/stale readiness, commit failure or timeout after video submission,
-and successive callback seeks. It does not replace hardware listening or
-exercise the entire player thread.
-
-The [September 30 validation](../../tests/validation/passthrough-resume-20260930.md)
-records the installed-image results and the remaining buffering and resume-delay
-issues; this handoff change does not claim instantaneous playback after every
-control sequence.
-
-TrueHD's timestamps start on the first major-sync access unit the parser
-keeps (13): each unit takes the PTS of the packet its first byte came in and
-each MAT frame sits a whole number of frames after the first unit the packer
-took, so a seek, a resume or the start no longer labels the first frame with
-the minor units dropped ahead of the major (up to 80 ms early, then a jump the
-audio engine took as a sync error). `kodi_tests/TestTrueHDTimeline.cpp` runs
-the real codec, parser and MAT packer over six rates, dropped units, a split
-major, packets without a PTS, several units per packet, RAW and a reset, and
-fails on the tree without 13.
+`kodi_tests/` runs the real packers and codec: the pause cache (`TestIECPause`),
+the MAT reset (`TestMATReset`) and the TrueHD timeline over six rates, dropped
+units, a split major, packets without a PTS, several units per packet, RAW
+and a reset (`TestTrueHDTimeline`, which fails on the tree without 13); the
+real audio sink over an engine stream that starts running on a flush, as
+ActiveAE's does (`TestAudioSinkPause`, three of four cases fail without 14),
+and the drop before the start with where the audio player applies it
+(`TestAudioPreroll`).

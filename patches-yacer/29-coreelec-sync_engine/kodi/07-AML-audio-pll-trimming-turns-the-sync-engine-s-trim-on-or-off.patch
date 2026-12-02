@@ -1,0 +1,516 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: Audio PLL trimming turns the sync engine's trim on or off
+
+Some receivers crackle, click or drop out when the audio clock moves. The
+setting that let their owners turn the trim off went with Kodi's own trim
+(11_10); the sync engine trims now, and only --no-trim in yse.conf turned it
+off. The setting comes back with its id and strings
+(coreelec.amlogic.audiopll, "Audio PLL trimming", 60020/60021), on by
+default, and drives the engine's trim for every audio mode.
+
+A change is written at once to the engine's flag, /storage/.config/yse-trim
+("on" or "off", the engine's start script adds --no-trim for "off"), and
+reaches the core when it restarts. The window system restarts it from its
+message pump only once nothing has played for two seconds: never while a
+film or music plays or is paused (a restart cuts the sound the core
+carries), nor between a playlist's items. A change undone before then
+restarts nothing. At Kodi's start a flag that disagrees with the setting is
+written again and applied the same way. A value saved before the update is
+carried over before Kodi starts by the yse package (yse-kodi-devices trim).
+
+Below the setting a note, "Needs the YSE audio output", shows while Kodi's
+audio device is not the engine's (hdmi:CARD=YSE,DEV=0).
+
+The same holds for playback: on another device, or on the engine's device
+with its daemons down (it then hands Kodi the AML card's own PCM), Kodi's
+stock audio handling plays without the engine's trim, landing or pause
+carrier. Each playback start says so in the log, and the first in a boot
+shows "Audio not on YSE: Sync engine not in use" once (a marker in /run/yse,
+so a Kodi restart does not show it again).
+
+Kodi code: only the AML window system and AMLSyncEngine, the settings and
+strings files.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 38870ee..5373457 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -9197,6 +9197,42 @@ msgctxt "#60121"
+ msgid "When the display changes mode, the TV and any receiver behind it take a moment to find the sound again, and whatever plays meanwhile is lost. Playback stays paused this long after each change, sound and picture then starting together. Lower it until the first words get clipped, then go one step back up."
+ msgstr ""
+ 
++#. Setting to trim the audio clock so sound and picture stay aligned
++#: system/settings/settings.xml
++msgctxt "#60020"
++msgid "Audio PLL trimming"
++msgstr ""
++
++#. Help text of setting with label #60020 "Audio PLL trimming"
++#: system/settings/settings.xml
++msgctxt "#60021"
++msgid "Holds the sound on the picture by nudging the speed of the audio clock, instead of skipping or repeating to correct the drift. Some receivers and TVs cannot follow a moving clock: if the sound crackles, clicks or drops out, turn this off. A change made during playback applies once it stops."
++msgstr ""
++
++#. Note below setting #60020 "Audio PLL trimming", shown while Kodi's audio output is another device
++#: system/settings/settings.xml
++msgctxt "#60022"
++msgid "Needs the YSE audio output"
++msgstr ""
++
++#. Help text of note #60022 "Needs the YSE audio output"
++#: system/settings/settings.xml
++msgctxt "#60023"
++msgid "The sync engine trims the audio clock, lands starts and resumes, and keeps the receiver locked through a pause only for sound played to its device, YSE. Kodi's audio output device is another one now (System > Audio > Audio output device)."
++msgstr ""
++
++#. Notification heading: playback does not go through the sync engine
++#: xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++msgctxt "#60024"
++msgid "Audio not on YSE"
++msgstr ""
++
++#. Notification text below #60024 "Audio not on YSE"
++#: xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++msgctxt "#60026"
++msgid "Sync engine not in use"
++msgstr ""
++
+ #: xbmc/music/MusicDatabase.cpp
+ #: xbmc/video/VideoDatabase.cpp
+ msgctxt "#15011"
+diff --git a/system/settings/settings.xml b/system/settings/settings.xml
+index dd16123..937c981 100755
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -4383,6 +4383,20 @@
+             <formatlabel>14046</formatlabel>
+           </control>
+         </setting>
++        <setting id="coreelec.amlogic.audiopll" type="boolean" label="60020" help="60021">
++          <requirement>HAVE_AMCODEC</requirement>
++          <level>2</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="coreelec.amlogic.audiopllnote" type="action" parent="coreelec.amlogic.audiopll" label="60022" help="60023">
++          <requirement>HAVE_AMCODEC</requirement>
++          <level>2</level>
++          <dependencies>
++            <dependency type="visible" setting="audiooutput.audiodevice" operator="!contains">CARD=YSE,</dependency>
++          </dependencies>
++          <control type="button" format="action" />
++        </setting>
+         <setting id="coreelec.audio.dialnormdefeat" type="list[integer]" label="60050" help="60051">
+           <level>2</level>
+           <constraints>
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 2d2116f..9da74c9 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -13,7 +13,9 @@
+ #include <cmath>
+ #include <cstring>
+ #include <ctime>
++#include <fstream>
+ 
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+@@ -218,6 +220,113 @@ bool RendererDecodes(const std::string& device, CAEStreamInfo::DataType type)
+   return RendererDecodes(CRendererState::GetInstance(), device, type);
+ }
+ 
++std::optional<bool> ReadTrimFlag(const std::string& path)
++{
++  std::ifstream file(path);
++  std::string word;
++  if (!(file >> word))
++    return std::nullopt;
++  if (word == "off")
++    return false;
++  if (word == "on")
++    return true;
++  return std::nullopt;
++}
++
++bool WriteTrimFlag(bool on, const std::string& path)
++{
++  const std::string tmp = path + ".new";
++  {
++    std::ofstream file(tmp, std::ios::trunc);
++    if (!(file << (on ? "on\n" : "off\n")) || !file.flush())
++    {
++      CLog::Log(LOGERROR, "AMLSyncEngine: cannot write {}", tmp);
++      return false;
++    }
++  }
++  if (rename(tmp.c_str(), path.c_str()) != 0)
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot rename {}: {}", tmp, strerror(errno));
++    unlink(tmp.c_str());
++    return false;
++  }
++  return true;
++}
++
++void CTrimApply::Want(bool on, bool playing, int64_t nowNs)
++{
++  m_wanted = on;
++  Saw(playing, nowNs);
++}
++
++void CTrimApply::Saw(bool playing, int64_t nowNs)
++{
++  if (playing)
++  {
++    m_playing = true;
++    m_playedSince = true;
++  }
++  else if (m_playing)
++  {
++    // the first pass that sees nothing playing: the stop
++    m_playing = false;
++    m_stoppedNs = nowNs;
++  }
++}
++
++bool CTrimApply::Due(bool playing, int64_t nowNs)
++{
++  if (!Pending())
++    return false;
++  Saw(playing, nowNs);
++  if (m_playing || (m_playedSince && nowNs - m_stoppedNs < TRIM_IDLE_NS))
++    return false;
++  m_running = m_wanted;
++  m_playedSince = false;
++  return true;
++}
++
++Bypass BypassFor(const std::string& audioDevice, bool engineRunning)
++{
++  if (!IsEngineDevice(audioDevice))
++    return Bypass::DEVICE;
++  return engineRunning ? Bypass::NONE : Bypass::ENGINE_DOWN;
++}
++
++bool EngineRunning(const std::string& procRoot)
++{
++  DIR* dir = opendir(procRoot.c_str());
++  if (!dir)
++    return false;
++  bool holder = false;
++  bool core = false;
++  while (const struct dirent* entry = readdir(dir))
++  {
++    const char* name = entry->d_name;
++    if (name[0] < '0' || name[0] > '9')
++      continue;
++    std::ifstream file(procRoot + "/" + name + "/comm");
++    std::string comm;
++    if (!std::getline(file, comm))
++      continue;
++    holder = holder || comm == "yse-holder";
++    core = core || comm == "yse-core";
++    if (holder && core)
++      break;
++  }
++  closedir(dir);
++  return holder && core;
++}
++
++bool FirstNoticeThisBoot(const std::string& marker)
++{
++  const int fd = open(marker.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
++  if (fd < 0)
++    return errno != EEXIST;
++  close(fd);
++  return true;
++}
++
+ CPageWriter& CPageWriter::GetInstance()
+ {
+   static CPageWriter writer;
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 6fe4ae4..3bb05aa 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -204,6 +204,66 @@ enum class Take
+ Take RendererTakes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type);
+ Take RendererTakes(const std::string& device, CAEStreamInfo::DataType type);
+ 
++//! \brief The engine's clock trim on or off ("Audio PLL trimming",
++//! coreelec.amlogic.audiopll): a file the engine's start script reads, "off"
++//! adding --no-trim to the core. A change reaches the core only when it
++//! restarts, and the core is restarted only while nothing plays: a restart
++//! cuts the sound it carries.
++constexpr const char* TRIM_FLAG_PATH = "/storage/.config/yse-trim";
++constexpr const char* SETTING_AUDIOPLL = "coreelec.amlogic.audiopll";
++
++//! \brief What the flag says: nullopt when there is none (the core trims).
++std::optional<bool> ReadTrimFlag(const std::string& path = TRIM_FLAG_PATH);
++//! \brief Writes "on" or "off", whole (a temporary file renamed over it).
++bool WriteTrimFlag(bool on, const std::string& path = TRIM_FLAG_PATH);
++
++//! \brief When a change of the setting may restart the core: once nothing
++//! has played for TRIM_IDLE_NS since it stopped, and only if the core does not run with that
++//! value already. Called with the player's state on every pass of the
++//! window system's message pump.
++constexpr int64_t TRIM_IDLE_NS = 2000000000;
++
++class CTrimApply
++{
++public:
++  //! \brief The value the running core started with.
++  explicit CTrimApply(bool running) : m_running(running) {}
++  //! \brief The setting is now this (written to the flag already).
++  void Want(bool on, bool playing, int64_t nowNs);
++  //! \brief True once: restart the core now. Playback in between (a
++  //! playlist's next item) waits for the next stop.
++  bool Due(bool playing, int64_t nowNs);
++  bool Pending() const { return m_wanted != m_running; }
++
++private:
++  void Saw(bool playing, int64_t nowNs);
++
++  bool m_running;
++  bool m_wanted = m_running;
++  bool m_playing = false;
++  bool m_playedSince = false; //!< played since the change
++  int64_t m_stoppedNs = 0; //!< when it last stopped
++};
++
++//! \brief Why playback does not go through the engine: it does (NONE), Kodi's
++//! audio device is another (DEVICE), or the engine's daemons are not running
++//! (ENGINE_DOWN, and the engine's device hands Kodi the AML card's own PCM).
++//! Then Kodi's stock handling plays it, without the engine's trim, landing or
++//! pause carrier.
++enum class Bypass
++{
++  NONE = 0,
++  DEVICE = 1,
++  ENGINE_DOWN = 2,
++};
++Bypass BypassFor(const std::string& audioDevice, bool engineRunning);
++//! \brief Whether yse-holder and yse-core both run (by /proc/<pid>/comm).
++bool EngineRunning(const std::string& procRoot = "/proc");
++//! \brief True the first time in this boot (a marker in /run, a tmpfs), so
++//! a Kodi restart does not show the notice again.
++constexpr const char* BYPASS_NOTICE_MARKER = "/run/yse/kodi-bypass-noticed";
++bool FirstNoticeThisBoot(const std::string& marker = BYPASS_NOTICE_MARKER);
++
+ class CPageWriter
+ {
+ public:
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 63f3dfa..6073e45 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -42,6 +42,7 @@
+ #include "utils/AMLSyncEngine.h"
+ #include "utils/AMLUtils.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
++#include "dialogs/GUIDialogKaiToast.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "threads/SingleLock.h"
+@@ -52,6 +53,7 @@
+ #include "settings/lib/ISettingCallback.h"
+ #include "AMLFs3d.h"
+ 
++#include <chrono>
+ #include <fstream>
+ #include <iterator>
+ 
+@@ -225,6 +227,8 @@ RenderStereoMode Hdmi3dSignal(RenderStereoMode mode)
+ 
+ bool CWinSystemAmlogic::MessagePump()
+ {
++  AudioTrimPump();
++
+   if (m_hotplugPending.exchange(false))
+     HotplugEvent();
+ 
+@@ -434,6 +438,35 @@ public:
+ };
+ CFs3dControlCallback fs3dControlCallback;
+ 
++// Audio PLL trimming: the engine's clock trim on or off
++class CAudioTrimCallback : public ISettingCallback
++{
++public:
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override
++  {
++    if (!setting || setting->GetId() != AMLSyncEngine::SETTING_AUDIOPLL)
++      return;
++    auto* winSystem = dynamic_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem());
++    if (winSystem)
++      winSystem->AudioTrimChanged(
++          std::static_pointer_cast<const CSettingBool>(setting)->GetValue());
++  }
++};
++CAudioTrimCallback audioTrimCallback;
++
++int64_t SteadyNs()
++{
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++
++bool AppIsPlaying()
++{
++  const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++  return appPlayer && appPlayer->IsPlaying();
++}
++
+ /*
+  * An Active 3D (stereo mode 10) an earlier build saved is Kodi's
+  * hardware-based mode now, and turns the control on. Read from the file on
+@@ -460,6 +493,56 @@ void Fs3dMigrate(CSettings& settings)
+ }
+ } // namespace
+ 
++void CWinSystemAmlogic::AudioTrimChanged(bool on)
++{
++  std::unique_lock lock(m_trimLock);
++  if (!m_trimApply)
++    return;
++  AMLSyncEngine::WriteTrimFlag(on);
++  const bool playing = AppIsPlaying();
++  m_trimApply->Want(on, playing, SteadyNs());
++  const char* when = "the sync engine restarts with it";
++  if (!m_trimApply->Pending())
++    when = "the sync engine runs with it already";
++  else if (playing)
++    when = "the sync engine restarts with it once playback stops";
++  CLog::Log(LOGINFO, "CWinSystemAmlogic: Audio PLL trimming {}: {}", on ? "on" : "off", when);
++}
++
++void CWinSystemAmlogic::AudioTrimPump()
++{
++  {
++    std::unique_lock lock(m_trimLock);
++    if (!m_trimApply || !m_trimApply->Pending() || !m_trimApply->Due(AppIsPlaying(), SteadyNs()))
++      return;
++  }
++  // --no-block: the core's start waits for its card, never this thread
++  const int rc = std::system("systemctl --no-block restart yse-core.service");
++  CLog::Log(rc == 0 ? LOGINFO : LOGERROR,
++            "CWinSystemAmlogic: the sync engine restarts for Audio PLL trimming (systemctl {})", rc);
++}
++
++void CWinSystemAmlogic::CheckEngineRoute()
++{
++  const std::string device = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++      CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE);
++  const AMLSyncEngine::Bypass bypass =
++      AMLSyncEngine::BypassFor(device, AMLSyncEngine::EngineRunning());
++  if (bypass == AMLSyncEngine::Bypass::NONE)
++    return;
++  CLog::Log(LOGWARNING,
++            "CWinSystemAmlogic: audio not on the sync engine ({}, audio device \"{}\"): Kodi's "
++            "own audio handling, without the engine's trim, landing or pause carrier",
++            bypass == AMLSyncEngine::Bypass::DEVICE ? "another audio device"
++                                                    : "the engine is not running",
++            device);
++  if (m_bypassNoticed.exchange(true) || !AMLSyncEngine::FirstNoticeThisBoot())
++    return;
++  const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Warning, strings.Get(60024),
++                                        strings.Get(60026));
++}
++
+ void CWinSystemAmlogic::Fs3dApplyControl()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+@@ -494,6 +577,25 @@ bool CWinSystemAmlogic::InitWindowSystem()
+   settings->GetSettingsManager()->RegisterCallback(
+       &fs3dControlCallback, {CSettings::SETTING_COREELEC_AMLOGIC_FRAMESEQUENTIAL3D});
+ 
++  // the engine's clock trim: its flag follows the setting (yse-kodi-devices
++  // carried a saved value over before Kodi started; a flag lost since is
++  // written again, and the core restarted with it while nothing plays)
++  {
++    const bool trim = settings->GetBool(AMLSyncEngine::SETTING_AUDIOPLL);
++    const bool running = AMLSyncEngine::ReadTrimFlag().value_or(true);
++    std::unique_lock lock(m_trimLock);
++    m_trimApply = std::make_unique<AMLSyncEngine::CTrimApply>(running);
++    if (trim != running)
++    {
++      AMLSyncEngine::WriteTrimFlag(trim);
++      m_trimApply->Want(trim, false, SteadyNs());
++      CLog::Log(LOGINFO, "CWinSystemAmlogic: Audio PLL trimming {}: the sync engine restarts with it",
++                trim ? "on" : "off");
++    }
++  }
++  settings->GetSettingsManager()->RegisterCallback(&audioTrimCallback,
++                                                   {AMLSyncEngine::SETTING_AUDIOPLL});
++
+   // the sync engine's player page, and the audio flushes it marks
+   if (AMLSyncEngine::CPageWriter::GetInstance().Open())
+     CProcessInfo::SetAudioFlushListener([] { AMLSyncEngine::CPageWriter::GetInstance().Flushed(); });
+@@ -581,6 +683,8 @@ bool CWinSystemAmlogic::DestroyWindowSystem()
+ {
+   CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->UnregisterCallback(
+       &fs3dControlCallback);
++  CServiceBroker::GetSettingsComponent()->GetSettings()->GetSettingsManager()->UnregisterCallback(
++      &audioTrimCallback);
+   CAMLCodec::ReleaseKeptFrame();
+   if (auto announcements = CServiceBroker::GetAnnouncementManager())
+     announcements->RemoveAnnouncer(this);
+@@ -597,6 +701,9 @@ void CWinSystemAmlogic::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+   // the engine holds the output's carrier for as long as a player session lasts
+   if (flag == ANNOUNCEMENT::Player && (message == "OnPlay" || message == "OnAVStart"))
+     AMLSyncEngine::CPageWriter::GetInstance().SetSession(true);
++  // once per playback start: Kodi's stock audio handling, not the engine's
++  if (flag == ANNOUNCEMENT::Player && message == "OnPlay")
++    CheckEngineRoute();
+   if (flag == ANNOUNCEMENT::Player && message == "OnStop")
+     AMLSyncEngine::CPageWriter::GetInstance().SetSession(false);
+   // a change of the 3D control made during the film
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index 6d6ac9d..d313110 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -22,10 +22,16 @@
+ #include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
+ 
+ #include <atomic>
++#include <memory>
++#include <mutex>
+ #include <thread>
+ #include <gbm.h>
+ 
+ class IDispResource;
++namespace AMLSyncEngine
++{
++class CTrimApply;
++}
+ 
+ class CWinSystemAmlogic : public CWinSystemBase, public ANNOUNCEMENT::IAnnouncer
+ {
+@@ -52,6 +58,20 @@ private:
+   //! a control change waiting for the film to stop
+   std::atomic<bool> m_fs3dControlPending{false};
+ 
++public:
++  //! Audio PLL trimming changed: the engine's flag is written at once, the
++  //! core restarted with it once nothing plays (a restart cuts its sound).
++  void AudioTrimChanged(bool on);
++
++private:
++  //! the engine's trim, from the message pump: restarts the core when due
++  void AudioTrimPump();
++  //! at a playback start: whether it goes through the sync engine
++  void CheckEngineRoute();
++  std::mutex m_trimLock;
++  std::unique_ptr<AMLSyncEngine::CTrimApply> m_trimApply;
++  std::atomic<bool> m_bypassNoticed{false};
++
+ public:
+ 
+   bool CreateNewWindow(const std::string& name,

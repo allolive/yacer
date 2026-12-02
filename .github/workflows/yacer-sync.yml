@@ -17,8 +17,15 @@
 #             patch stack to its pinned source - minutes, not hours
 #   tests     the native tests against the candidate (yacer-tests.yml)
 #   pin       both passed: commit the pin move to main
+#   stacks    every branch in the list (main, and the integration branches
+#             named in the YACER_CHECK_BRANCHES variable or the run's input),
+#             applied to the upstream tip every day, whether or not the pin
+#             moves: every patch that stops applying, conflict or fuzz only,
+#             with the upstream commits behind it (tests/check-patch-stack.py)
 #
 # A failure anywhere leaves the pin where it is; the next watch tries again.
+# The stacks job moves nothing: it is there so a conflict is seen the day
+# upstream makes it, on every branch that will have to carry it.
 name: YACER upstream sync
 
 on:
@@ -28,6 +35,10 @@ on:
     inputs:
       candidate:
         description: 'Validate this CoreELEC commit instead of the upstream tip'
+        type: string
+        default: ''
+      branches:
+        description: 'Branches whose stacks to check (space-separated; default: YACER_CHECK_BRANCHES, else main)'
         type: string
         default: ''
 
@@ -50,6 +61,8 @@ jobs:
     outputs:
       candidate: ${{ steps.sync.outputs.candidate }}
       yacer: ${{ steps.sync.outputs.yacer }}
+      target: ${{ steps.sync.outputs.target }}
+      branches: ${{ steps.sync.outputs.branches }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,6 +74,7 @@ jobs:
         id: sync
         env:
           GIVEN: ${{ inputs.candidate || '' }}
+          BRANCHES: ${{ inputs.branches || vars.YACER_CHECK_BRANCHES || 'main' }}
           GH_TOKEN: ${{ github.token }}
           MIRROR_KEY: ${{ secrets.MIRROR_DEPLOY_KEY }}
         run: |
@@ -81,6 +95,9 @@ jobs:
             *) echo "::error::candidate must be a full commit sha"; exit 1 ;;
           esac
           echo "yacer=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "target=$CAND" >> "$GITHUB_OUTPUT"
+          # shellcheck disable=SC2086 # the list is split on purpose
+          echo "branches=$(printf '%s\n' $BRANCHES | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
           if [ "$CAND" = "$PIN" ]; then
             echo "pin already at ${PIN:0:10} - nothing to validate"
             exit 0
@@ -133,6 +150,68 @@ jobs:
       - name: Assemble our files onto the candidate
         working-directory: CoreELEC
         run: bash ../CoreELEC-yacer/scripts/yacer-assemble.sh ../CoreELEC-yacer
+
+  # Report only: the pin above is gated by apply and tests, not by this.
+  stacks:
+    name: stacks of ${{ matrix.branch }} on the upstream tip
+    needs: watch
+    if: needs.watch.outputs.target != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.watch.outputs.branches) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.branch }}
+          path: CoreELEC-yacer
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read the branch's CoreELEC pin
+        id: pin
+        run: echo "sha=$(tr -d '[:space:]' < CoreELEC-yacer/coreelec.pin)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.MIRROR_REPO }}
+          ref: ${{ needs.watch.outputs.target }}
+          path: CoreELEC
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The tree the branch's stacks were written against, to name the
+      # upstream commits behind a failure. Without it the failures are still
+      # all listed, only not explained.
+      - uses: actions/checkout@v7
+        if: steps.pin.outputs.sha != needs.watch.outputs.target
+        continue-on-error: true
+        with:
+          repository: ${{ env.MIRROR_REPO }}
+          ref: ${{ steps.pin.outputs.sha }}
+          path: CoreELEC-pin
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/yacer-patch-stack
+          key: yacer-histories-${{ github.run_id }}-${{ strategy.job-index }}
+          restore-keys: yacer-histories-
+
+      - name: Apply every patch stack of ${{ matrix.branch }}
+        working-directory: CoreELEC
+        run: |
+          since=()
+          [ -d ../CoreELEC-pin/projects ] && since=(--since ../CoreELEC-pin)
+          python3 ../CoreELEC-yacer/tests/check-patch-stack.py "${since[@]}" \
+            --json "${RUNNER_TEMP}/stacks.json"
 
   tests:
     name: native tests

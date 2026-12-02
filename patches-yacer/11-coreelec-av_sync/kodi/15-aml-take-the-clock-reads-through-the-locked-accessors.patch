@@ -37,10 +37,10 @@ index ae4c204b88..fa210998c9 100644
                           CLOCK_STEPPED)
      Restart();
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-index 1c8ffe857c..9e7c8ad104 100644
+index 54a111fd17..d08e6a0e84 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-@@ -556,8 +556,11 @@ void CAMLLatency::Update(
+@@ -519,8 +519,11 @@ void CAMLLatency::Update(
    {
      // pts_video names the frame that appears at the next vblank, so the one on
      // screen is a refresh older and its timestamp fell due a period sooner.
@@ -52,9 +52,9 @@ index 1c8ffe857c..9e7c8ad104 100644
 +    const double clockNow = clock.GetClock();
 +    const double absolute = clock.GetAbsoluteClock();
  
-     // Both ends advance by about a frame between presented frames, so what is
-     // left over is somebody moving the clock. Measured against the frame
-@@ -596,7 +599,14 @@ void CAMLLatency::Update(
+     // Inside the blanking interval the kernel extrapolates to the frame about
+     // to start, so the age comes back negative and the sequence names the next
+@@ -536,7 +539,14 @@ void CAMLLatency::Update(
      }
      age += carried;
  

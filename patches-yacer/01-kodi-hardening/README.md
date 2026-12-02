@@ -7,4 +7,9 @@ stop, pause and seek keep working while the old title plays out, and the
 time shown is the picture's. Writing the log file waits on storage, so a
 thread of its own does it rather than every thread that logs. When the
 audio engine's sync empties a buffer, the sink must not fill the time with
-silence. No Amlogic in any of it, so it is all upstreamable.
+silence. An add-on can set a class attribute of its own subclass of a
+Kodi class, as any Python class allows. A broadcast whose video DTS lag
+its PTS, and that leaves the DTS out of some PES, keeps its timestamps: a
+DTS that is only the PTS copied is replaced by the stream's own run rather
+than read as a jump. No
+Amlogic in any of it, so it is all upstreamable.

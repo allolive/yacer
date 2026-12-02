@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 06:29:14 -0500
+Subject: [PATCH] VideoDatabase: a TV show, episode or music video row goes
+ once it is an item
+
+The movie list frees each row of its query once it has made the item
+(Dataset::release_record). The TV show, episode and music video lists
+still hold all their rows until the dataset is closed after the last
+item, because the loop reads the row again for the item's path. Read
+those ids with the rest of the row and free the row before the item is
+built, as the movie list does, so the items reuse the rows' memory.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+ xbmc/video/VideoDatabase.cpp | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/xbmc/video/VideoDatabase.cpp b/xbmc/video/VideoDatabase.cpp
+index d8f6b42..8ede3eb 100644
+--- a/xbmc/video/VideoDatabase.cpp
++++ b/xbmc/video/VideoDatabase.cpp
+@@ -8786,6 +8786,9 @@ bool CVideoDatabase::GetTvShowsByWhere(const std::string& strBaseDir, const Filt
+ 
+       auto pItem = std::make_shared<CFileItem>();
+       CVideoInfoTag movie = GetDetailsForTvShow(record, getDetails, pItem.get());
++      const int idShow = record->at(0).get_asInt();
++      // the row is in the tag and the item now; the items being built reuse its memory
++      m_pDS->release_record(targetRow);
+       if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+           g_passwordManager.bMasterUser ||
+           g_passwordManager.IsDatabasePathUnlocked(
+@@ -8794,7 +8797,7 @@ bool CVideoDatabase::GetTvShowsByWhere(const std::string& strBaseDir, const Filt
+         pItem->SetFromVideoInfoTag(movie);
+ 
+         CVideoDbUrl itemUrl = videoUrl;
+-        std::string path = StringUtils::Format("{}/", record->at(0).get_asInt());
++        std::string path = StringUtils::Format("{}/", idShow);
+         itemUrl.AppendPath(path);
+         pItem->SetPath(itemUrl.ToString());
+ 
+@@ -8936,6 +8939,10 @@ bool CVideoDatabase::GetEpisodesByWhere(const std::string& strBaseDir, const Fil
+       const dbiplus::sql_record* const record = data.at(targetRow);
+ 
+       CVideoInfoTag episode = GetDetailsForEpisode(record, getDetails);
++      const int idEpisode = record->at(0).get_asInt();
++      const int idShow = record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_ID).get_asInt();
++      // the row is in the tag now; the items being built reuse its memory
++      m_pDS->release_record(targetRow);
+       if (m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+           g_passwordManager.bMasterUser ||
+           g_passwordManager.IsDatabasePathUnlocked(
+@@ -8944,14 +8951,10 @@ bool CVideoDatabase::GetEpisodesByWhere(const std::string& strBaseDir, const Fil
+         auto pItem = std::make_shared<CFileItem>(episode);
+         formatter.FormatLabel(pItem.get());
+ 
+-        int idEpisode = record->at(0).get_asInt();
+-
+         CVideoDbUrl itemUrl = videoUrl;
+         std::string path;
+         if (appendFullShowPath && videoUrl.GetItemType() != "episodes")
+-          path = StringUtils::Format("{}/{}/{}",
+-                                     record->at(VIDEODB_DETAILS_EPISODE_TVSHOW_ID).get_asInt(),
+-                                     episode.m_iSeason, idEpisode);
++          path = StringUtils::Format("{}/{}/{}", idShow, episode.m_iSeason, idEpisode);
+         else
+           path = std::to_string(idEpisode);
+         itemUrl.AppendPath(path);
+@@ -9951,6 +9954,9 @@ bool CVideoDatabase::GetMusicVideosByWhere(const std::string &baseDir, const Fil
+       const dbiplus::sql_record* const record = data.at(targetRow);
+ 
+       CVideoInfoTag musicvideo = GetDetailsForMusicVideo(record, getDetails);
++      const int idMVideo = record->at(0).get_asInt();
++      // the row is in the tag now; the items being built reuse its memory
++      m_pDS->release_record(targetRow);
+       if (!checkLocks || m_profileManager.GetMasterProfile().getLockMode() == LockMode::EVERYONE ||
+           g_passwordManager.bMasterUser ||
+           g_passwordManager.IsDatabasePathUnlocked(
+@@ -9959,7 +9965,7 @@ bool CVideoDatabase::GetMusicVideosByWhere(const std::string &baseDir, const Fil
+         auto item = std::make_shared<CFileItem>(musicvideo);
+ 
+         CVideoDbUrl itemUrl = videoUrl;
+-        std::string path = std::to_string(record->at(0).get_asInt());
++        std::string path = std::to_string(idMVideo);
+         itemUrl.AppendPath(path);
+         item->SetPath(itemUrl.ToString());
+         item->SetDynPath(std::move(musicvideo.m_strFileNameAndPath));

@@ -1,3 +1,5 @@
 <settings version="2">
   <setting id="lookandfeel.skin">skin.estuary.allolive</setting>
+  <setting id="audiooutput.audiodevice">ALSA:hdmi:CARD=YSE,DEV=0</setting>
+  <setting id="audiooutput.passthroughdevice">ALSA:hdmi:CARD=YSE,DEV=0</setting>
 </settings>

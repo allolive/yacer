@@ -14,12 +14,12 @@ request before the stereo mode is off, it picks the mode for the old
 stereo mode, frame packing on an HDMI 3D output, and nothing asks again:
 the 2D picture goes on in a frame-packed signal until playback stops.
 
-The window system already watches the stereo mode from its message pump
-on the render loop. When the stereo mode changes while a video plays on
-an output with HDMI 3D, and needs another HDMI 3D signal (frame packing,
+The window system now watches the stereo mode from its message pump on
+the render loop. When the stereo mode changes while a video plays on an
+output with HDMI 3D, and needs another HDMI 3D signal (frame packing,
 side by side, top and bottom, or none) than the stereo mode the output
-mode was last set with, it now asks the player for an update of the
-output mode, which picks the mode for the stereo mode it then finds.
+mode was last set with, it asks the player for an update of the output
+mode, which picks the mode for the stereo mode it then finds.
 
 Visible change: a stereo mode the user picks during playback that needs
 another HDMI 3D signal now also asks for the update, and so switches the
@@ -41,10 +41,10 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  1 file changed, 25 insertions(+)
 
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-index fca8389..c623b7f 100644
+index 5b6e710..0a8def2 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-@@ -199,6 +199,23 @@ void CWinSystemAmlogic::MonitorStop()
+@@ -196,11 +196,42 @@ void CWinSystemAmlogic::MonitorStop()
    }
  }
  
@@ -68,11 +68,13 @@ index fca8389..c623b7f 100644
  bool CWinSystemAmlogic::MessagePump()
  {
    if (m_hotplugPending.exchange(false))
-@@ -213,6 +230,14 @@ bool CWinSystemAmlogic::MessagePump()
-     if (m_amlDisplay->aml_display_fs3d_wanted(stereoMode) !=
-         m_amlDisplay->aml_display_fs3d_active())
-       RequestFs3dCheck();
-+
+     HotplugEvent();
+ 
++  // the stereo mode, watched on every pass of the render loop
++  const RenderStereoMode stereoMode = GetGfxContext().GetStereoMode();
++  if (stereoMode != m_stereoModeSeen)
++  {
++    m_stereoModeSeen = stereoMode;
 +    // while a video plays the output mode is picked again only on request, and one handled
 +    // before this change picked it for the old stereo mode; a request still pending covers this
 +    const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
@@ -80,6 +82,21 @@ index fca8389..c623b7f 100644
 +        Hdmi3dSignal(stereoMode) != Hdmi3dSignal(m_stereo_mode) && appPlayer &&
 +        appPlayer->IsPlayingVideo())
 +      appPlayer->TriggerUpdateResolution();
-   }
-   if (m_fs3dCheckRetry && std::chrono::steady_clock::now() >= *m_fs3dCheckRetry)
-   {
++  }
++
+   aml_resolution_refresh();
+ 
+   return false;
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index 48b1b6a..3d9df72 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -113,6 +113,8 @@ protected:
+   std::unique_ptr<KODI::UTILS::EGL::CEGLFence> m_eglFence{nullptr};
+ private:
+   bool m_staleVblankSeen{false};
++  //! the stereo mode MessagePump last saw
++  RenderStereoMode m_stereoModeSeen{RenderStereoMode::OFF};
+   std::atomic<std::thread::id> m_renderThread{};
+   std::atomic<float> m_frameLatencyMs{0.0f};
+   std::atomic<float> m_vblankPhaseMs{0.0f};

@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 10:00:00 -0500
+Subject: [PATCH] ActiveAE: on the sync engine's device a stream starts from its first sample
+
+At a start, a seek or a resync the stream went to SYNC_MUTE: the first
+error window (100 ms, then the queue it filled) was played as zeros, or
+pause bursts in passthrough, while the error was measured. On the sync
+engine's device after a skip that was 16800 frames of the film (350 ms at
+48 kHz) replaced by zeros, the picture moving some 295 ms before the first
+sound (measured on the box, PCM).
+
+The engine's device tells its delay exactly from the first sample (within
+0.3 ms on the box), so the measurement is not needed: there the stream
+goes straight to adjusting, from the error of its first sample measured
+as every pass measures it (pts less the told delay, against the clock,
+scaled for TrueHD), aiming at zero as 11_39's first correction does.
+Silence goes ahead of a sample the clock has not reached; only samples
+the clock has passed are skipped. And a large correction made there is
+not checked again in a muted window. Every other sink keeps the window. A first sample measured at the clamp
+(5000 ms) is not corrected by: it takes the window too. On the box, at a
+Virtual Sound Off mid-film (Kodi reopening its sink for PCM), the first
+sample measured -5000 ms with the audio 0.2 s ahead of the clock, and
+the start skipped 5 s of the film, then paid it back in silence.
+
+Shared code: the start of a stream's sync is ActiveAE's; the device test
+is the sync engine's (AMLSyncEngine::IsEngineDevice). The TrueHD test is
+written out where it is used, as upstream's 9d8fc923f2 does since it
+removed IsTrueHDPassthrough().
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 9b86442..d94b7b5 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -22,6 +22,7 @@
+ #include "cores/DataCacheCore.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "utils/AMLSyncEngine.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+@@ -2673,6 +2674,33 @@ bool CActiveAE::HasWork()
+   return false;
+ }
+ 
++//! The sync error of a stream's next buffer, as RunStages measures it each pass (scaled for
++//! TrueHD, clamped as at a start): for the first sample, before any window has measured it.
++bool CActiveAE::StartError(CActiveAEStream* stream, double& error)
++{
++  if (stream->m_processingBuffers->m_outputSamples.empty())
++    return false;
++  const CSampleBuffer* buf = stream->m_processingBuffers->m_outputSamples.front();
++  // a player's samples always carry a pts (the audio player stamps every frame):
++  // a timestamp of 0 is the start of a film, not a missing one
++  AEDelayStatus status;
++  m_stats.GetDelay(status);
++  const double pts =
++      buf->timestamp - (buf->pkt_start_offset * 1000 / buf->pkt->config.sample_rate);
++  const double measured = pts - status.GetDelay() * 1000 - stream->m_pClock->GetClock();
++  const bool isTrueHDPassthrough =
++      (m_mode == MODE_RAW && m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_TRUEHD);
++  stream->m_errorScale = isTrueHDPassthrough ? TRUEHD_SYNC_ERROR_SCALE : 1.0;
++  constexpr double maxError = 5000;
++  stream->m_errorSaturated = std::abs(measured) >= maxError;
++  // a first sample measured at the clamp is no error to correct by: the muted window measures it
++  // (on the box at a Virtual Sound Off: -5000 ms for audio 0.2 s ahead of the clock, 5 s skipped)
++  if (stream->m_errorSaturated)
++    return false;
++  error = std::clamp(measured, -maxError, maxError) * stream->m_errorScale;
++  return true;
++}
++
+ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+ {
+   CSampleBuffer *ret = NULL;
+@@ -2680,14 +2708,33 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+   if (!stream->m_pClock)
+     return ret;
+ 
++  // The sync engine's device tells its delay exactly from the first sample: the stream is put
++  // on the clock from that sample, with no window muted to measure it (only samples the clock
++  // has passed are skipped, and silence goes ahead of samples it has not reached)
++  const bool exactDelay = AMLSyncEngine::IsEngineDevice(m_currDevice);
+   if (stream->m_syncState == CAESyncInfo::AESyncState::SYNC_START)
+   {
+-    stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
+     stream->m_syncError.Flush(100ms);
+     stream->m_syncErrorRaw.Flush(100ms);
+     stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
+     stream->m_resampleIntegral = 0;
+-    CLog::Log(LOGDEBUG,"ActiveAE - start sync of audio stream");
++    double first = 0;
++    if (exactDelay && StartError(stream, first))
++    {
++      stream->m_syncError.Correction(first);
++      stream->m_syncErrorRaw.Correction(first / stream->m_errorScale);
++      stream->m_lastSyncSample = first;
++      stream->m_lastSyncError = first;
++      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
++      stream->m_startAdjust = m_mode != MODE_TRANSCODE;
++      CLog::Log(LOGDEBUG, "ActiveAE - start sync of audio stream from its first sample, error {:f}",
++                first);
++    }
++    else
++    {
++      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
++      CLog::Log(LOGDEBUG, "ActiveAE - start sync of audio stream");
++    }
+   }
+ 
+   double error;
+@@ -2861,7 +2908,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     if (fabs(error) < (stream->m_startAdjust ? START_SYNC_BAND : 30) * stream->m_errorScale)
+     {
+       stream->m_startAdjust = false;
+-      if (stream->m_lastSyncError > threshold * 2)
++      // a correction made against an exact delay needs no muted window to check it
++      if (stream->m_lastSyncError > threshold * 2 && !exactDelay)
+       {
+         stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
+         stream->m_syncError.Flush(100ms);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 3fbb118..5ade6bc 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -344,6 +344,7 @@ protected:
+   bool RunStages();
+   bool HasWork();
+   CSampleBuffer* SyncStream(CActiveAEStream* stream);
++  bool StartError(CActiveAEStream* stream, double& error);
+ 
+   void ResampleSounds();
+   bool ResampleSound(CActiveAESound *sound);

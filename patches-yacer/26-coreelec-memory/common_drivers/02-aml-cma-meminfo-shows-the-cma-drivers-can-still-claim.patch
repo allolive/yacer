@@ -1,0 +1,94 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] aml_cma: meminfo shows the CMA the drivers can still claim
+
+MemAvailable counts free CMA pages and the page cache held in CMA, but
+the drivers that own the CMA areas (the video decoder's codec_mm area,
+the GPU heaps) take their pages back with cma_alloc(): the clean cache is
+dropped and every other page is migrated out of CMA into regular memory.
+Whatever an application takes of MemAvailable inside an area is therefore
+lent, not given: when the area's driver claims it, the same amount has to
+be found outside CMA.
+
+/proc/meminfo gives no figure for this. CmaTotal - CmaFree mixes what the
+drivers hold with the movable pages they will push out, and
+nr_cma_allocated (/proc/cma_debug "driver used") misses allocations made
+before aml_cma's initcall (256 pages fewer than the area bitmaps on the
+box at the time of writing).
+
+Add "CmaClaimable:", the pages of all CMA areas no driver holds, counted
+from each area's bitmap as mm/cma_debug.c counts "used", through the
+existing android_vh_meminfo_proc_show hook, so mm/ is untouched and
+MemAvailable keeps its meaning. MemAvailable - CmaClaimable is the memory
+that stays available whatever the drivers claim later.
+
+The line is there only with vendor hooks: the recovery kernel, built
+without them, keeps its /proc/meminfo as it was.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/drivers/memory_ext/aml_cma.c
++++ b/drivers/memory_ext/aml_cma.c
+@@ -45,6 +45,9 @@
+ 
+ /* from mm/ path */
+ #include <internal.h>
++#if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
++#include "../mm/cma.h"
++#endif
+ 
+ #if IS_ENABLED(CONFIG_AMLOGIC_PAGE_TRACE)
+ #include <linux/amlogic/page_trace.h>
+@@ -1580,6 +1583,41 @@
+ };
+ 
+ #if IS_BUILTIN(CONFIG_AMLOGIC_CMA)
++/* the meminfo hook is there only with vendor hooks (not in the recovery kernel) */
++#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
++static int cma_add_unclaimed(struct cma *cma, void *data)
++{
++	unsigned long used;
++
++	/* as mm/cma_debug.c counts an area's "used" */
++	spin_lock_irq(&cma->lock);
++	used = bitmap_weight(cma->bitmap, (int)cma_bitmap_maxno(cma));
++	spin_unlock_irq(&cma->lock);
++	*(unsigned long *)data += cma->count - (used << cma->order_per_bit);
++	return 0;
++}
++
++/*
++ * CmaClaimable: the CMA pages no driver holds. They are free (CmaFree) or
++ * hold movable pages, page cache or anonymous memory, that a driver's
++ * cma_alloc() takes back: it drops the clean cache and migrates the rest
++ * out of CMA. MemAvailable counts the free ones and the cache, so
++ * MemAvailable - CmaClaimable is what stays available whatever the
++ * drivers (the video decoder, the GPU heaps) take of their areas later.
++ * Counted from each area's bitmap, so it also covers what was allocated
++ * before nr_cma_allocated started counting.
++ */
++static void cma_meminfo_show(void *data, struct seq_file *m)
++{
++	unsigned long unclaimed = 0;
++
++	cma_for_each_area(cma_add_unclaimed, &unclaimed);
++	seq_put_decimal_ull_width(m, "CmaClaimable:   ",
++				  unclaimed << (PAGE_SHIFT - 10), 8);
++	seq_write(m, " kB\n", 4);
++}
++#endif
++
+ static int __init aml_cma_init(void)
+ {
+ 	atomic_set(&cma_allocate, 0);
+@@ -1590,6 +1628,11 @@
+ 		pr_err("%s, create sysfs failed\n", __func__);
+ 		return -1;
+ 	}
++#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_ANDROID_VENDOR_HOOKS)
++	if (register_trace_android_vh_meminfo_proc_show(cma_meminfo_show,
++							NULL))
++		pr_err("%s, meminfo hook failed\n", __func__);
++#endif
+ 	return 0;
+ }
+ arch_initcall(aml_cma_init);

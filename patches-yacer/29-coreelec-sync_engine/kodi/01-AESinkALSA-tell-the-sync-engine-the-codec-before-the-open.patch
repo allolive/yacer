@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 +0100
+Subject: [PATCH] AESinkALSA: tell the sync engine the codec before the open
+
+The sync engine's card ("YSE") carries every output mode to the AML card
+through its own engine, which prepares the AML backend for the stream. auge
+takes the codec only at prepare, an IEC 61937 stream names it only from its
+first burst, and a multichannel PCM device gets no AES bytes at all, so the
+engine has to be told before the open - the same step this block already
+takes for the AML card's own devices.
+
+For a device on CARD=YSE, set the engine's enumerated control "Audio Codec"
+(items numbered as IEC958_mode_codec) to the codec the block computes, with
+the same simple-mixer call. The AML card's routing is not touched: that is the
+engine's. The codec's computation moves into one function, so the engine's
+renderer check (patch 05) names codecs the same way.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index eb8d322..7823d30 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -23,6 +23,7 @@
+ 
+ #if defined(HAS_LIBAMCODEC)
+ #include "utils/AMLUtils.h"
++#include "utils/AMLSyncEngine.h"
+ #include "platform/linux/SysfsPath.h"
+ #endif
+ 
+@@ -580,6 +581,44 @@ void CAESinkALSA::GetAESParams(const AEAudioFormat& format, std::string& params)
+   else params += ",AES3=0x01";
+ }
+ 
++// The engine's card has no routing of its own: it prepares the AML card's
++// backend from the codec named here, which it has to know before that
++// backend's prepare (IEC 61937 says nothing before its first burst, and a
++// multichannel PCM device gets no AES bytes at all).
++static_assert(static_cast<int>(CODEC_CNT) == AMLSyncEngine::CODEC_COUNT &&
++                  static_cast<int>(_DTS_HD_MA) == AMLSyncEngine::CODEC_DTS_HD_MA &&
++                  static_cast<int>(TRUEHD) == AMLSyncEngine::CODEC_TRUEHD,
++              "the engine's \"Audio Codec\" items are IEC958_mode_codec");
++
++static void yse_configure_codec(const enum IEC958_mode_codec codec)
++{
++  snd_mixer_t* handle = nullptr;
++  snd_mixer_selem_id_t* sid;
++  snd_mixer_selem_id_alloca(&sid);
++  snd_mixer_selem_id_set_index(sid, 0);
++  snd_mixer_selem_id_set_name(sid, AMLSyncEngine::CODEC_CONTROL);
++
++  int err = snd_mixer_open(&handle, 0);
++  if (err >= 0 && (err = snd_mixer_attach(handle, AMLSyncEngine::ENGINE_CTL)) >= 0 &&
++      (err = snd_mixer_selem_register(handle, nullptr, nullptr)) >= 0 &&
++      (err = snd_mixer_load(handle)) >= 0)
++  {
++    snd_mixer_elem_t* elem = snd_mixer_find_selem(handle, sid);
++    err = elem ? snd_mixer_selem_set_enum_item(elem, (snd_mixer_selem_channel_id_t)0, codec)
++               : -ENOENT;
++  }
++  if (handle)
++    snd_mixer_close(handle);
++
++  if (err < 0)
++    CLog::Log(LOGERROR, "CAESinkALSA - \"{}\" on {} not set to \"{}\": {}",
++              AMLSyncEngine::CODEC_CONTROL, AMLSyncEngine::ENGINE_CTL, AMLCodecToStr(codec),
++              snd_strerror(err));
++  else
++    CLog::Log(LOGINFO, "CAESinkALSA - \"{}\" on {} set to \"{}\"", AMLSyncEngine::CODEC_CONTROL,
++              AMLSyncEngine::ENGINE_CTL, AMLCodecToStr(codec));
++}
++
+ void CAESinkALSA::aml_configure_simple_control(std::string &device, const enum IEC958_mode_codec codec)
+ {
+   int err;
+@@ -800,50 +839,20 @@ bool CAESinkALSA::Initialize(AEAudioFormat &format, std::string &device)
+ 
+   // set codec before opening the device
+   AMLDeviceType amlDeviceType = GetAMLDeviceType(device);
+-  if (amlDeviceType != AML_NONE)
++  const bool engine = AMLSyncEngine::IsEngineDevice(device);
++  if (amlDeviceType != AML_NONE || engine)
+   {
+-    enum IEC958_mode_codec codec = inconfig.channels > 2 ? MULTI_CHANNEL_LPCM : STEREO_PCM;
+-
+-    CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Configure simple control for \"{}\"",
+-      GetAMLCardName(amlDeviceType));
++    const enum IEC958_mode_codec codec = static_cast<IEC958_mode_codec>(
++        AMLSyncEngine::CodecFor(format.m_streamInfo.m_type, m_passthrough, inconfig.channels));
+ 
+-    if (m_passthrough)
++    if (engine)
++      yse_configure_codec(codec);
++    else
+     {
+-      switch(format.m_streamInfo.m_type)
+-      {
+-        case CAEStreamInfo::STREAM_TYPE_AC3:
+-          codec = DOLBY_DIGITAL;
+-          break;
+-
+-        case CAEStreamInfo::STREAM_TYPE_DTS_512:
+-        case CAEStreamInfo::STREAM_TYPE_DTS_1024:
+-        case CAEStreamInfo::STREAM_TYPE_DTS_2048:
+-        case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
+-          codec = DTS;
+-          break;
+-
+-        case CAEStreamInfo::STREAM_TYPE_DTSHD:
+-          codec = DTS_HD;
+-          break;
+-
+-        case CAEStreamInfo::STREAM_TYPE_EAC3:
+-          codec = DD_PLUS;
+-          break;
+-
+-        case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
+-          codec = _DTS_HD_MA;
+-          break;
+-
+-        case CAEStreamInfo::STREAM_TYPE_TRUEHD:
+-          codec = TRUEHD;
+-          break;
+-
+-        default:
+-          break;
+-      }
++      CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Configure simple control for \"{}\"",
++        GetAMLCardName(amlDeviceType));
++      aml_configure_simple_control(device, codec);
+     }
+-
+-    aml_configure_simple_control(device, codec);
+   }
+ 
+   CLog::Log(LOGINFO, "CAESinkALSA::Initialize - Attempting to open device \"{}\"", device);
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+new file mode 100644
+index 0000000..84caed2
+--- /dev/null
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -0,0 +1,53 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AMLSyncEngine.h"
++
++namespace AMLSyncEngine
++{
++
++Codec CodecFor(CAEStreamInfo::DataType type, bool passthrough, unsigned int channels)
++{
++  if (passthrough)
++  {
++    switch (type)
++    {
++      case CAEStreamInfo::STREAM_TYPE_AC3:
++        return CODEC_DOLBY_DIGITAL;
++      case CAEStreamInfo::STREAM_TYPE_DTS_512:
++      case CAEStreamInfo::STREAM_TYPE_DTS_1024:
++      case CAEStreamInfo::STREAM_TYPE_DTS_2048:
++      case CAEStreamInfo::STREAM_TYPE_DTSHD_CORE:
++        return CODEC_DTS;
++      case CAEStreamInfo::STREAM_TYPE_DTSHD:
++        return CODEC_DTS_HD;
++      case CAEStreamInfo::STREAM_TYPE_EAC3:
++        return CODEC_DD_PLUS;
++      case CAEStreamInfo::STREAM_TYPE_DTSHD_MA:
++        return CODEC_DTS_HD_MA;
++      case CAEStreamInfo::STREAM_TYPE_TRUEHD:
++        return CODEC_TRUEHD;
++      default:
++        break;
++    }
++  }
++  return channels > 2 ? CODEC_MULTI_CHANNEL_LPCM : CODEC_STEREO_PCM;
++}
++
++bool IsEngineDevice(const std::string& device)
++{
++  static const std::string card = "CARD=YSE";
++  for (size_t at = device.find(card); at != std::string::npos; at = device.find(card, at + 1))
++  {
++    const size_t end = at + card.size();
++    if (end == device.size() || device[end] == ',' || device[end] == '|')
++      return true;
++  }
++  return false;
++}
++
++} // namespace AMLSyncEngine
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+new file mode 100644
+index 0000000..b42fad0
+--- /dev/null
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -0,0 +1,51 @@
++/*
++ *  Copyright (C) 2026 Team CoreELEC
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/AudioEngine/Utils/AEStreamInfo.h"
++
++#include <cstdint>
++#include <string>
++
++//! \brief What Kodi tells the sync engine: an ALSA card, "YSE", whose one
++//! device carries every output mode (PCM, bitstream, Virtual Sound) to the AML
++//! card through the engine, which owns the AML card's PCMs and their routing.
++namespace AMLSyncEngine
++{
++
++//! \brief IEC958_mode_codec as AESinkALSA.h numbers it: the items of the AML
++//! card's codec format controls, and of the engine's "Audio Codec".
++enum Codec : uint32_t
++{
++  CODEC_STEREO_PCM = 0,
++  CODEC_DTS_RAW_MODE = 1,
++  CODEC_DOLBY_DIGITAL = 2,
++  CODEC_DTS = 3,
++  CODEC_DD_PLUS = 4,
++  CODEC_DTS_HD = 5,
++  CODEC_MULTI_CHANNEL_LPCM = 6,
++  CODEC_TRUEHD = 7,
++  CODEC_DTS_HD_MA = 8,
++  CODEC_HIGH_SR_STEREO_LPCM = 9,
++  CODEC_COUNT = 10,
++};
++
++//! \brief The codec the pre-open step names for a stream: the bitstream's own
++//! when it passes through, else stereo or multichannel PCM by channel count.
++Codec CodecFor(CAEStreamInfo::DataType type, bool passthrough, unsigned int channels);
++
++//! \brief Whether an ALSA device name opens on the engine's card.
++bool IsEngineDevice(const std::string& device);
++
++//! \brief The engine's control device, and the control it prepares the AML
++//! card's backend from: the codec has to be known before the backend's
++//! prepare, and nothing in an IEC 61937 stream says it before the first burst.
++constexpr const char* ENGINE_CTL = "hw:CARD=YSE";
++constexpr const char* CODEC_CONTROL = "Audio Codec";
++
++} // namespace AMLSyncEngine
+diff --git a/xbmc/utils/CMakeLists.txt b/xbmc/utils/CMakeLists.txt
+index 54102cf..5bf23e7 100644
+--- a/xbmc/utils/CMakeLists.txt
++++ b/xbmc/utils/CMakeLists.txt
+@@ -263,9 +263,11 @@ if("gbm" IN_LIST CORE_PLATFORM_NAME_LC OR "wayland" IN_LIST CORE_PLATFORM_NAME_L
+ endif()
+ 
+ if(TARGET ${APP_NAME_LC}::AML)
+-  list(APPEND SOURCES AMLUtils.cpp
++  list(APPEND SOURCES AMLSyncEngine.cpp
++                      AMLUtils.cpp
+                       ScreenshotAML.cpp)
+-  list(APPEND HEADERS AMLUtils.h
++  list(APPEND HEADERS AMLSyncEngine.h
++                      AMLUtils.h
+                       ScreenshotAML.h)
+ endif()
+ 

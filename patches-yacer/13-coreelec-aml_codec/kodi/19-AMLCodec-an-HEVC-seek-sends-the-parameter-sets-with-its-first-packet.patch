@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 10:00:00 -0500
+Subject: [PATCH] AMLCodec: an HEVC seek sends the parameter sets with its first
+ packet
+
+Measured on an HEVC WEBRip (3840x1600, an IDR every 10 s): every seek
+landed 6-12 s past its target, at the next IDR after the one the demuxer
+seeked to. amvdec_h265 decoded that first IDR with errors ("cur lcu idx =
+319 (total 6000), set error_mark") and dropped every picture after it until
+the next IDR. The same IDR opened directly (a resume) decoded cleanly.
+
+The difference is the parameter sets. The stream carries VPS/SPS/PPS in
+band only in its first packet; its later IDRs have none. Kodi's bitstream
+converter prepends them to an IDR only while it has not seen them in band
+since its start, and the AML wrapper does not reset it for a converted
+HEVC stream, so after a seek the IDR went to the decoder without them. At a
+resume the converter is fresh and prepends them. The decoder reset makes a
+new decoder instance, and the header CAMLCodec::Reset writes on its own
+before the first packet was not enough for that IDR (the cause on the
+decoder side is not known).
+
+After a reset, the HEVC parameter sets now also go in front of the first
+packet written, through the hdr_buf AddData already prepends to a stream's
+first packet. The header written on its own stays, as before.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 8945958..fc33755 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -1027,6 +1027,29 @@ static int hevc_add_header(unsigned char *buf, int size,  am_packet_t *pkt)
+     return PLAYER_SUCCESS;
+ }
+ 
++/*
++ * After a decoder reset, HEVC's VPS/SPS/PPS also go in front of the first
++ * packet, as they do in front of a stream's first picture. A stream that
++ * carries them in band only at its start (a WEBRip, its later IDRs without)
++ * otherwise reached the reset decoder with only the header written on its
++ * own, and its first IDR decoded with errors: amvdec_h265 then dropped every
++ * picture up to the next IDR, ten seconds on. AddData prepends hdr_buf to the
++ * first packet it writes and frees it.
++ */
++static void hevc_header_with_first_packet(am_private_t *para)
++{
++  free(para->hdr_buf.data);
++  para->hdr_buf.data = NULL;
++  para->hdr_buf.size = 0;
++  if (para->video_format != VFORMAT_HEVC || !para->extradata)
++    return;
++  para->hdr_buf.data = static_cast<char*>(malloc(para->extradata.GetSize()));
++  if (!para->hdr_buf.data)
++    return;
++  memcpy(para->hdr_buf.data, para->extradata.GetData(), para->extradata.GetSize());
++  para->hdr_buf.size = static_cast<int>(para->extradata.GetSize());
++}
++
+ static int hevc_write_header(am_private_t *para, am_packet_t *pkt)
+ {
+     // Annex-B streams can carry VPS/SPS/PPS in their first packet.
+@@ -3011,6 +3034,7 @@ void CAMLCodec::Reset()
+   am_packet_init(&am_private->am_pkt);
+   am_private->am_pkt.codec = &am_private->vcodec;
+   pre_header_feeding(am_private, &am_private->am_pkt);
++  hevc_header_with_first_packet(am_private);
+ 
+   // restore the saved system blackout_policy value
+   if (video_blackout_policy.Exists())

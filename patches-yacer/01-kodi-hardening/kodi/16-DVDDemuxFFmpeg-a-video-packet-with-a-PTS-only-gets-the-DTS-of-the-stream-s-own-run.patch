@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:00:00 -0500
+Subject: [PATCH] DVDDemuxFFmpeg: a video packet with a PTS only gets the DTS of
+ the stream's own run
+
+A recorded DVB broadcast (MPEG-TS, H.264 1440x1080 with MP2 audio) runs
+its video DTS 1.7-2.0 s behind its PTS, and from about forty seconds in leaves
+the DTS out of one PES in four. FFmpeg gives such a packet DTS = PTS, so
+the video DTS jump 1.7 s ahead and straight back (ffprobe on the file:
+DTS 1725.071, 1726.760, 1725.151, ...). VideoPlayer's continuity check
+reads each jump of over a second as a discontinuity: after a seek, with no
+earlier DTS to compare, it moved every stream's timestamps by +1.67 s and
+back again and again, and the audio ran seconds out of sync ("large audio
+sync error" 167 times, up to +13.5 s).
+
+A packet without a DTS does not help: VideoPlayer takes its PTS instead.
+Such a DTS is now replaced by the one the stream's own run gives, the last
+DTS plus the packet's duration (or the last step between two DTS): where it
+equals the PTS while the stream's DTS run more than a second behind its
+PTS, and the jump from the last DTS is that delay, give or take a second.
+Any other DTS is kept, so a real discontinuity still comes through, and a
+second of nothing but such packets (a stream whose delay went away) ends
+the replacing. Streams whose decode delay is under a second never match.
+
+The rule is CDemuxDtsFromPts, a header of its own; the demuxer keeps one per
+video stream and forgets them at a flush.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+index 5024edb..593eecd 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/CMakeLists.txt
+@@ -18,6 +18,7 @@ set(SOURCES DemuxMultiSource.cpp
+             DVDFactoryDemuxer.cpp)
+ 
+ set(HEADERS DemuxMultiSource.h
++            DemuxDtsFromPts.h
+             DVDDemux.h
+             DVDDemuxBXA.h
+             DVDDemuxCC.h
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+index 43755df..b59222d 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.cpp
+@@ -815,6 +815,7 @@ void CDVDDemuxFFmpeg::Flush()
+ 
+   m_displayTime = 0;
+   m_dtsAtDisplayTime = DVD_NOPTS_VALUE;
++  m_dtsFromPts.clear();
+   m_seekToKeyFrame = false;
+ #ifdef HAVE_LIBBLURAY
+   m_blurayReadPos.clear();
+@@ -1305,6 +1306,11 @@ DemuxPacket* CDVDDemuxFFmpeg::ReadInternal(bool keep)
+               ConvertTimestamp(m_pkt.pkt.pts, stream->time_base.den, stream->time_base.num);
+           pPacket->dts =
+               ConvertTimestamp(m_pkt.pkt.dts, stream->time_base.den, stream->time_base.num);
++          if (stream->codecpar && stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
++            pPacket->dts = m_dtsFromPts[stream->index].Filter(
++                pPacket->dts, pPacket->pts,
++                DVD_SEC_TO_TIME(static_cast<double>(m_pkt.pkt.duration) * stream->time_base.num /
++                                stream->time_base.den));
+           dualLayerKey = m_pkt.pkt.pts != AV_NOPTS_VALUE ? m_pkt.pkt.pts : m_pkt.pkt.dts;
+ #ifdef HAVE_LIBBLURAY
+           if (m_pInput->IsStreamType(DVDSTREAM_TYPE_BLURAY))
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+index d7a6439..8b4bfdb 100644
+--- a/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxFFmpeg.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "DVDDemux.h"
++#include "DemuxDtsFromPts.h"
+ #include "DemuxDualLayer.h"
+ #include "DemuxStreamSSIF.h"
+ #include "threads/CriticalSection.h"
+@@ -205,6 +206,8 @@ protected:
+   bool m_checkTransportStream;
+   int m_displayTime = 0;
+   double m_dtsAtDisplayTime;
++  //! per stream index: a video DTS that is only the PTS copied is replaced
++  std::map<int, CDemuxDtsFromPts> m_dtsFromPts;
+   bool m_seekToKeyFrame = false;
+   double m_startTime = 0;
+   std::vector<ChapterFFmpeg> m_chapters;
+diff --git a/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDtsFromPts.h b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDtsFromPts.h
+new file mode 100644
+index 0000000..74eb783
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDDemuxers/DemuxDtsFromPts.h
+@@ -0,0 +1,76 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++
++#include <cmath>
++
++/*!
++ * \brief A video stream's DTS where a PES carried a PTS only.
++ *
++ * Some broadcasts run their DTS well behind their PTS (a decode delay of a
++ * second or two), yet leave the DTS out of some PES headers; the demuxer then
++ * gives such a packet DTS = PTS, the whole delay ahead of its neighbours, and
++ * the next packet goes back by as much. The player reads each jump of over a
++ * second as a discontinuity and moves every stream's timestamps by it; a
++ * packet without a DTS does not help, the player takes its PTS instead.
++ *
++ * Such a DTS is replaced by the one the stream's own run gives: the last DTS
++ * plus the packet's duration (or the last step between two DTS). It is
++ * recognised where it equals the PTS while the stream's DTS run more than a
++ * second behind its PTS, and the jump from the last DTS is that delay, give
++ * or take a second. Any other DTS is kept, a real discontinuity included,
++ * and so is a stream whose delay went away: a second of nothing but such
++ * packets ends the replacing.
++ */
++class CDemuxDtsFromPts
++{
++public:
++  //! The packet's DTS, or the one the stream's run gives where it is only its
++  //! PTS copied; duration is the packet's, 0 or less when unknown.
++  double Filter(double dts, double pts, double duration)
++  {
++    if (dts == DVD_NOPTS_VALUE || pts == DVD_NOPTS_VALUE)
++      return dts;
++    if (dts == pts && m_lastDts != DVD_NOPTS_VALUE && m_lastDelay > DVD_MSEC_TO_TIME(1000) &&
++        std::fabs(dts - m_lastDts - m_lastDelay) < DVD_MSEC_TO_TIME(1000))
++    {
++      const double step = duration > 0.0 ? duration : m_lastStep;
++      if (m_replacedFrom == DVD_NOPTS_VALUE)
++        m_replacedFrom = m_lastDts;
++      if (step > 0.0 && m_lastDts + step - m_replacedFrom < DVD_MSEC_TO_TIME(1000))
++      {
++        m_lastDts += step;
++        return m_lastDts;
++      }
++    }
++    m_replacedFrom = DVD_NOPTS_VALUE;
++    if (m_lastDts != DVD_NOPTS_VALUE && dts > m_lastDts && dts - m_lastDts < DVD_MSEC_TO_TIME(1000))
++      m_lastStep = dts - m_lastDts;
++    m_lastDts = dts;
++    m_lastDelay = pts - dts;
++    return dts;
++  }
++
++  void Reset()
++  {
++    m_lastDts = DVD_NOPTS_VALUE;
++    m_lastDelay = 0.0;
++    m_lastStep = 0.0;
++    m_replacedFrom = DVD_NOPTS_VALUE;
++  }
++
++private:
++  double m_lastDts = DVD_NOPTS_VALUE;
++  double m_lastDelay = 0.0;
++  double m_lastStep = 0.0;
++  //! the DTS the current run of replaced ones started from
++  double m_replacedFrom = DVD_NOPTS_VALUE;
++};

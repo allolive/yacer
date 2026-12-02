@@ -35,7 +35,7 @@ diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/x
 index 83bb6ff..bb584e9 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
-@@ -453,7 +453,7 @@ bool CDVDInputStreamBluray::Open()
+@@ -452,7 +452,7 @@ bool CDVDInputStreamBluray::Open()
    m_startWatchTime = std::chrono::steady_clock::now();
  
    // Process any events that occurred during opening
@@ -44,7 +44,7 @@ index 83bb6ff..bb584e9 100644
      ProcessEvent();
  
    OpenNextStream();
-@@ -508,6 +508,7 @@ void CDVDInputStreamBluray::Close()
+@@ -507,6 +507,7 @@ void CDVDInputStreamBluray::Close()
    m_clipSpans.clear();
    m_hasMVCExtension = false;
    m_clipStart.clear();
@@ -52,7 +52,7 @@ index 83bb6ff..bb584e9 100644
  
  #if defined(HAS_UDFREAD)
    // Released last, as the files opened from the volume are closed above
-@@ -830,7 +831,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
+@@ -829,7 +830,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
        if (m_hold == HOLD_ERROR || m_aborted || HasGivenUpReading())
          return -1;
  
@@ -61,7 +61,7 @@ index 83bb6ff..bb584e9 100644
  
        if(result < 0)
        {
-@@ -856,8 +857,9 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
+@@ -855,8 +856,9 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
              if (m_event.event == BD_EVENT_PLAYITEM && result > 0 && !m_hasMVCExtension)
              {
                HoldClipStart(buf, result);
@@ -72,7 +72,7 @@ index 83bb6ff..bb584e9 100644
              return result;
            }
            break;
-@@ -880,7 +882,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
+@@ -879,7 +881,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
        ProcessEvent();
  
        // a clip open can queue its play item behind other events of the same read
@@ -81,7 +81,7 @@ index 83bb6ff..bb584e9 100644
        {
          switch(m_event.event) {
            case BD_EVENT_PLAYITEM:
-@@ -888,6 +890,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
+@@ -887,6 +889,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
              {
                m_hold = HOLD_HELD;
                HoldClipStart(buf, result);
@@ -89,7 +89,7 @@ index 83bb6ff..bb584e9 100644
                return 0;
              }
              [[fallthrough]];
-@@ -897,6 +900,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
+@@ -896,6 +899,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
            case BD_EVENT_PLAYLIST:
            case BD_EVENT_STILL_TIME:
              m_hold = HOLD_HELD;
@@ -97,7 +97,7 @@ index 83bb6ff..bb584e9 100644
              return result;
  
            default:
-@@ -921,7 +925,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
+@@ -920,7 +924,7 @@ int CDVDInputStreamBluray::Read(uint8_t* buf, int buf_size)
        result = bd_read(m_bd, buf, buf_size);
        if (result > 0)
          m_readErrors = 0;
@@ -106,7 +106,7 @@ index 83bb6ff..bb584e9 100644
        {
          if (m_event.event == BD_EVENT_DISCONTINUITY)
            discontinuity = true;
-@@ -962,7 +966,7 @@ void CDVDInputStreamBluray::DropClipStartOnJump()
+@@ -961,7 +965,7 @@ void CDVDInputStreamBluray::DropClipStartOnJump()
  {
    while (true)
    {
@@ -115,7 +115,7 @@ index 83bb6ff..bb584e9 100644
      {
        m_hold = HOLD_ERROR;
        break;
-@@ -993,6 +997,46 @@ void CDVDInputStreamBluray::DropClipStartOnJump()
+@@ -992,6 +996,46 @@ void CDVDInputStreamBluray::DropClipStartOnJump()
      m_hold = HOLD_NONE;
  }
  
@@ -162,7 +162,7 @@ index 83bb6ff..bb584e9 100644
  int CDVDInputStreamBluray::ReadBlocks(uint8_t* buf, int lba, int num_blocks)
  {
    CDVDInputStreamFile* lpstream = m_pstream.get();
-@@ -1257,7 +1301,7 @@ bool CDVDInputStreamBluray::PosTime(int ms)
+@@ -1258,7 +1302,7 @@ bool CDVDInputStreamBluray::PosTime(int ms)
    // a held still belongs to the position the seek left
    if (m_event.event != BD_EVENT_NONE && m_event.event != BD_EVENT_STILL_TIME)
      ProcessEvent();
@@ -171,7 +171,7 @@ index 83bb6ff..bb584e9 100644
      ProcessEvent();
    OpenClipSpan();
    RestartExtention();
-@@ -1304,7 +1348,7 @@ bool CDVDInputStreamBluray::SeekChapter(int ch)
+@@ -1305,7 +1349,7 @@ bool CDVDInputStreamBluray::SeekChapter(int ch)
    // a held still belongs to the position the seek left
    if (m_event.event != BD_EVENT_NONE && m_event.event != BD_EVENT_STILL_TIME)
      ProcessEvent();
@@ -180,7 +180,7 @@ index 83bb6ff..bb584e9 100644
      ProcessEvent();
    OpenClipSpan();
    RestartExtention();
-@@ -1576,7 +1620,7 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
+@@ -1577,7 +1621,7 @@ CDVDInputStream::ENextStream CDVDInputStreamBluray::NextStream()
    ProcessEvent();
  
    /* process all queued up events */
@@ -189,7 +189,7 @@ index 83bb6ff..bb584e9 100644
      ProcessEvent();
  
    // The last read error can be queued with the events of a clip boundary
-@@ -1607,7 +1651,7 @@ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
+@@ -1608,7 +1652,7 @@ void CDVDInputStreamBluray::UserInput(bd_vk_key_e vk)
      if (m_event.event != BD_EVENT_NONE)
        ProcessEvent();
      /* process all queued up events */
@@ -198,7 +198,7 @@ index 83bb6ff..bb584e9 100644
        ProcessEvent();
    }
  }
-@@ -1708,7 +1752,7 @@ void CDVDInputStreamBluray::SkipStill()
+@@ -1709,7 +1753,7 @@ void CDVDInputStreamBluray::SkipStill()
      bd_read_skip_still(m_bd);
  
      /* process all queued up events */

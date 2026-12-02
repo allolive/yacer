@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 21 Nov 2026 18:35:54 -0500
+Subject: [PATCH] Python bindings: an object gives its class back when it goes
+
+The builtin binding types are heap types. Every instance of a heap type holds
+a reference to its type, taken when it is allocated (PyType_GenericAlloc,
+PyObject_Init). Since Python 3.8 the base type's tp_dealloc must give that
+reference back: subtype_dealloc leaves it to the base whenever the base is a
+heap type. SWIG's builtin destructor closure never does.
+
+Every instance of an add-on's subclass of a Kodi class (a WindowXMLDialog, a
+Monitor, a Player) therefore leaves its class one reference too many. The
+class outlives the add-on's interpreter, and so do its functions' globals,
+which are the whole add-on module and everything it imported. Kodi then logs
+"left several classes in memory that we couldn't clean up" and keeps that
+memory, about 8 MB for each opening of the Virtual Sound window.
+
+Add a fifth rewrite to fix-swig-3535.cmake: the destructor closure gives the
+reference back after freeing the object, as a heap type's dealloc must. The
+builtin types themselves are kept for the life of the process, so their own
+instances only stop counting up a reference that was never used.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/xbmc/interfaces/swig/fix-swig-3535.cmake b/xbmc/interfaces/swig/fix-swig-3535.cmake
+index f849c4e..55377b2 100644
+--- a/xbmc/interfaces/swig/fix-swig-3535.cmake
++++ b/xbmc/interfaces/swig/fix-swig-3535.cmake
+@@ -204,4 +204,54 @@ foreach(_p set none)
+   string(REPLACE "${_orig_${_p}}" "${_fixed_${_p}}" _content "${_content}")
+ endforeach()
+ 
++# rewrite #5: the builtin destructor gives an instance's reference to its type back
++#
++# The builtin types are heap types, and every instance of a heap type holds a
++# reference to its type, taken when it is allocated. CPython's subtype_dealloc
++# leaves that reference to the base type's tp_dealloc when the base is itself a
++# heap type, and SWIG's destructor closure never releases it. So every instance
++# of an add-on's Python subclass of a Kodi class (a WindowXMLDialog, a Monitor,
++# a Player) leaves its class one reference too many: the class outlives the
++# add-on's interpreter, and with it every function's globals, which is the whole
++# add-on module and everything it imported.
++#
++# BEFORE:
++#   if (PyType_IS_GC(Py_TYPE(a))) {
++#     PyObject_GC_Del(a);
++#   } else {
++#     PyObject_Free(a);
++#   }
++# }
++#
++# AFTER:
++#   PyTypeObject *tp = Py_TYPE(a);
++#   if (PyType_IS_GC(tp)) {
++#     PyObject_GC_Del(a);
++#   } else {
++#     PyObject_Free(a);
++#   }
++#   if (tp->tp_flags & Py_TPFLAGS_HEAPTYPE)
++#     SWIG_Py_DECREF((PyObject *)tp);
++# }
++set(_orig_free "  if (PyType_IS_GC(Py_TYPE(a))) {
++    PyObject_GC_Del(a);
++  } else {
++    PyObject_Free(a);
++  }
++}")
++set(_fixed_free "  PyTypeObject *tp = Py_TYPE(a);
++  if (PyType_IS_GC(tp)) {
++    PyObject_GC_Del(a);
++  } else {
++    PyObject_Free(a);
++  }
++  if (tp->tp_flags & Py_TPFLAGS_HEAPTYPE)
++    SWIG_Py_DECREF((PyObject *)tp);
++}")
++string(FIND "${_content}" "${_orig_free}" _pos)
++if(_pos EQUAL -1)
++  message(FATAL_ERROR "fix-swig-3535.cmake: builtin destructor pattern not found in ${FILE}")
++endif()
++string(REPLACE "${_orig_free}" "${_fixed_free}" _content "${_content}")
++
+ file(WRITE "${FILE}" "${_content}")

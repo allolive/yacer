@@ -1,0 +1,624 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 12:00:00 -0500
+Subject: [PATCH] AML: a caps change is told at once; a film is paused only for
+ a reopen that waits
+
+Virtual Sound On or Off while a film played (box, batch 5): the engine's
+device advertised other capabilities, 29_17's watcher told ActiveAE
+only once no player played, so the add-on paused the film a second
+for every switch, and since 29_20 ActiveAE kept its sink at most of
+those pauses: a pause with nothing to wait for.
+
+Now every move is told at once, playing or not. A listing is no gap
+(the ALSA probe of the engine's device is a HELLO to its holder, no
+stream attached; ActiveAE's thread spends some 25 ms in it). ActiveAE
+keeps a sink the device still offers; a reopen that is needed is made
+only with no player playing: asked while one plays it answers that it
+waits, and the watcher asks again at the pause or the stop. Each ask is
+numbered and answered with its number (ActiveAE to the watcher, one
+word), so an answer to an earlier move is not taken for the latest. The
+watcher writes the answer for the add-on, /run/yse/kodi-caps: one line,
+"<caps generation> <listed|asked|kept|waits|reopened>"; the add-on
+pauses only on "waits" and plays on at "reopened". Where nothing is open
+to keep (waiting for the init, after an error, suspended) ActiveAE
+answers too, a suspended one listing the devices for the open after it,
+and a queued caps change is no longer purged unanswered.
+
+Whenever the sink reopens or waits to, the reason is logged with what
+was asked and opened (CapsReopenWhy, CapsReopenName).
+
+Shared code: ActiveAE owns the sink, the reconfigure and its message
+loop, so the decision to wait, the answers and the message's payload
+(MsgCapsChange) are there; IAE::DeviceCapsChange takes whether it may
+reopen and the ask's number. The follower, the answer word, the file
+and the reasons are in AMLSyncEngine.*, AMLSyncEngineCaps.h and the ALSA
+sink's AML block.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index c39afbf..1e67547 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -41,6 +41,12 @@ using namespace std::chrono_literals;
+ 
+ namespace
+ {
++//! The sync engine's caps change answered where nothing is open to keep.
++void AnswerCapsChange(const Message* msg, AMLSyncEngine::CapsAnswer answer)
++{
++  AMLSyncEngine::AnswerCaps(reinterpret_cast<const MsgCapsChange*>(msg->data)->ask, answer);
++}
++
+ constexpr float MAX_CACHE_LEVEL = 0.4f; // total cache time of stream in seconds;
+ constexpr float MAX_WATER_LEVEL = 0.2f; // buffered time after stream stages in seconds;
+ constexpr float MIN_WATER_LEVEL = 0.02f; // min buffer time to prevent underrun
+@@ -536,10 +542,13 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             }
+             return;
+ 
++          case CActiveAEControlProtocol::DEVICECAPSCHANGE:
++            // nothing is open: the init lists the devices
++            AnswerCapsChange(msg, AMLSyncEngine::CapsAnswer::REOPENED);
++            [[fallthrough]];
+           case CActiveAEControlProtocol::DEVICECHANGE:
+           case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+-          case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+             LoadSettings();
+             if (!m_settings.device.empty() && CAESinkFactory::HasSinks())
+             {
+@@ -558,10 +567,13 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+       {
+         switch (signal)
+         {
++          case CActiveAEControlProtocol::DEVICECAPSCHANGE:
++            // nothing is open: the retry lists the devices
++            AnswerCapsChange(msg, AMLSyncEngine::CapsAnswer::REOPENED);
++            [[fallthrough]];
+           case CActiveAEControlProtocol::DEVICECHANGE:
+           case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+-          case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+             if (m_extTimeout != 0ms)
+             {
+               m_sink.EnumerateSinkList(true, "");
+@@ -763,8 +775,11 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           HandleDeviceCountChange(reinterpret_cast<const char*>(msg->data), false);
+           return;
+         case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+-          HandleEngineCapsChange();
++        {
++          const auto* caps = reinterpret_cast<const MsgCapsChange*>(msg->data);
++          HandleEngineCapsChange(caps->mayReopen, caps->ask);
+           return;
++        }
+         case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+           HandleDeviceCountChange("", true);
+           return;
+@@ -993,7 +1008,6 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
+             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
+             m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE);
+-            m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECAPSCHANGE);
+             m_sink.EnumerateSinkList(true, "");
+             LoadSettings();
+             ValidateOutputDevices(false);
+@@ -1030,10 +1044,14 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+           m_stats.SetSuspended(false);
+           m_extDeferData = false;
+           return;
++        case CActiveAEControlProtocol::DEVICECAPSCHANGE:
++          // the sink is closed: listed now, the open after the suspend takes it
++          m_sink.EnumerateSinkList(true, "");
++          AnswerCapsChange(msg, AMLSyncEngine::CapsAnswer::REOPENED);
++          return;
+         case CActiveAEControlProtocol::DEVICECHANGE:
+         case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
+         case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
+-        case CActiveAEControlProtocol::DEVICECAPSCHANGE:
+           return;
+         default:
+           break;
+@@ -3196,12 +3214,13 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+   }
+ }
+ 
+-void CActiveAE::HandleEngineCapsChange()
++void CActiveAE::HandleEngineCapsChange(bool mayReopen, unsigned int ask)
+ {
+   // The sync engine's device advertises other capabilities (29_17): listed again, for the next open.
+   // The sink open now reopens only when what it opened needs them: a reconfigure throws away what the
+   // stream had queued (its buffers flushed with the engine), so one that would open the same is not
+-  // made. A device change, which reopens whatever it finds, is the hotplug's.
++  // made, and one that is needed waits while a player plays (mayReopen false: asked again at its
++  // pause or stop). A device change, which reopens whatever it finds, is the hotplug's.
+   m_sink.EnumerateSinkList(true, "");
+   if (!m_streams.empty())
+   {
+@@ -3210,14 +3229,34 @@ void CActiveAE::HandleEngineCapsChange()
+         m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW ? m_settings.passthroughdevice
+                                                        : m_settings.device;
+     const bool listed = m_sink.DeviceInfo(device, info);
+-    if (!AMLSyncEngine::CapsReopenNeeded(m_sinkRequestFormat, m_sinkFormat,
+-                                         listed ? &info : nullptr))
++    const AMLSyncEngine::CapsReopen why =
++        AMLSyncEngine::CapsReopenWhy(m_sinkRequestFormat, m_sinkFormat, listed ? &info : nullptr);
++    if (why == AMLSyncEngine::CapsReopen::NONE)
+     {
+       CLog::Log(LOGINFO,
+                 "CActiveAE - the sync engine's device was listed again; the sink keeps what it "
+                 "opened ({} channels, {} Hz, {}): it still offers it",
+                 m_sinkFormat.m_channelLayout.Count(), m_sinkFormat.m_sampleRate,
+                 CAEUtil::DataFormatToStr(m_sinkFormat.m_dataFormat));
++      AMLSyncEngine::AnswerCaps(ask, AMLSyncEngine::CapsAnswer::KEPT);
++      return;
++    }
++    CLog::Log(LOGINFO,
++              "CActiveAE - the sync engine's device was listed again; the sink reopens: {} "
++              "(asked {} {} channels {} Hz {}, opened {} channels {} Hz {}, {}){}",
++              AMLSyncEngine::CapsReopenName(why),
++              CAEUtil::DataFormatToStr(m_sinkRequestFormat.m_dataFormat),
++              m_sinkRequestFormat.m_channelLayout.Count(), m_sinkRequestFormat.m_sampleRate,
++              m_sinkRequestFormat.m_dataFormat == AE_FMT_RAW
++                  ? std::string(CAEUtil::StreamTypeToStr(m_sinkRequestFormat.m_streamInfo.m_type))
++                  : std::string(m_sinkRequestFormat.m_channelLayout),
++              m_sinkFormat.m_channelLayout.Count(), m_sinkFormat.m_sampleRate,
++              CAEUtil::DataFormatToStr(m_sinkFormat.m_dataFormat),
++              listed ? "the device listed" : "the device not listed",
++              mayReopen ? "" : "; a player plays: at its pause or stop");
++    if (!mayReopen)
++    {
++      AMLSyncEngine::AnswerCaps(ask, AMLSyncEngine::CapsAnswer::WAITS);
+       return;
+     }
+   }
+@@ -3227,6 +3266,7 @@ void CActiveAE::HandleEngineCapsChange()
+   m_extErrorRetries = 0;
+   m_extError = false;
+   Configure();
++  AMLSyncEngine::AnswerCaps(ask, AMLSyncEngine::CapsAnswer::REOPENED);
+   if (!m_extError)
+   {
+     m_state = AE_TOP_CONFIGURED_PLAY;
+@@ -3551,9 +3591,10 @@ void CActiveAE::DeviceChange()
+   m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
+ }
+ 
+-void CActiveAE::DeviceCapsChange()
++void CActiveAE::DeviceCapsChange(bool mayReopen, unsigned int ask)
+ {
+-  m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECAPSCHANGE);
++  const MsgCapsChange caps{mayReopen, ask};
++  m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECAPSCHANGE, &caps, sizeof(caps));
+ }
+ 
+ void CActiveAE::DefaultDeviceChange()
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index f33c025..f7a5971 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -145,6 +145,13 @@ struct MsgStreamNew
+   IAEClockCallback *clock;
+ };
+ 
++//! The sync engine's caps change (IAE::DeviceCapsChange): reopen only if mayReopen, answer ask.
++struct MsgCapsChange
++{
++  bool mayReopen;
++  unsigned int ask;
++};
++
+ struct MsgStreamFree
+ {
+   CActiveAEStream *stream;
+@@ -278,7 +285,7 @@ public:
+   bool IsSettingVisible(const std::string &settingId) override;
+   void KeepConfiguration(unsigned int millis) override;
+   void DeviceChange() override;
+-  void DeviceCapsChange() override;
++  void DeviceCapsChange(bool mayReopen, unsigned int ask) override;
+   void DefaultDeviceChange() override;
+   void DeviceCountChange(const std::string& driver) override;
+   bool GetCurrentSinkFormat(AEAudioFormat &SinkFormat) override;
+@@ -325,7 +332,7 @@ protected:
+   void LoadSettings(AEAudioFormat *format = NULL);
+   void ValidateOutputDevices(bool saveChanges);
+   void HandleDeviceCountChange(const std::string& driver, bool defaultDeviceChanged);
+-  void HandleEngineCapsChange();
++  void HandleEngineCapsChange(bool mayReopen, unsigned int ask);
+   bool NeedReconfigureBuffers();
+   bool NeedReconfigureSink();
+   void ApplySettingsToFormat(AEAudioFormat& format,
+diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
+index 6ec4b04..f4c43a7 100644
+--- a/xbmc/cores/AudioEngine/Interfaces/AE.h
++++ b/xbmc/cores/AudioEngine/Interfaces/AE.h
+@@ -273,9 +273,10 @@ public:
+ 
+   /*!
+    * \brief The sync engine's device advertises other capabilities: list the devices again and
+-   * reconfigure only where what is open needs them (an engine without it: DeviceChange)
++   * reconfigure only where what is open needs them, and only if mayReopen (no player plays); the
++   * answer goes to AMLSyncEngine::AnswerCaps with ask (an engine without it: DeviceChange)
+    */
+-  virtual void DeviceCapsChange() { DeviceChange(); }
++  virtual void DeviceCapsChange(bool /*mayReopen*/, unsigned int /*ask*/) { DeviceChange(); }
+ 
+   /*!
+    * \brief Notify AE that the system default output device changed
+diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+index 62d97e3..f879a2a 100644
+--- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
++++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
+@@ -192,10 +192,13 @@ namespace
+ // Virtual Sound on or off: the sync engine's device advertises other
+ // capabilities (the renderer's channel maps and layouts whatever the TV's ELD
+ // offers, then the TV's again). Kodi listed them when it enumerated and opened
+-// its sink with them, and keeps an idle sink open, so it lists the devices
+-// again and reconfigures, as at an HDMI hotplug (the ELD monitor), once no
+-// player plays. The engine moves a count in its renderer page; there is no
+-// control on the engine's card to monitor, so the page is looked at here.
++// its sink with them, and keeps an idle sink open, so it is told at once to list
++// the devices again; ActiveAE keeps a sink the device still offers, and makes a
++// reopen it needs only once no player plays (asked again at the pause or the
++// stop). What it answered is written for the add-on, which pauses a film only
++// when a reopen waits (CAPS_ANSWER_PATH). The engine moves a count in its
++// renderer page; there is no control on the engine's card to monitor, so the
++// page is looked at here.
+ class CEngineCapsWatcher
+ {
+ public:
+@@ -214,23 +217,37 @@ private:
+   void Run()
+   {
+     AMLSyncEngine::CCapsFollower follower;
++    std::string written;
+     std::unique_lock lock(m_lock);
+     while (!m_wake.wait_for(lock, std::chrono::milliseconds(200), [this] { return m_stop; }))
+     {
++      const auto [ask, answer] = AMLSyncEngine::TakeCapsAnswer();
++      follower.Answered(ask, answer);
+       const unsigned int generation =
+           AMLSyncEngine::CRendererState::GetInstance().CapsGeneration();
+       const auto appPlayer =
+           CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
+       const bool playing =
+           appPlayer && appPlayer->IsPlaying() && !appPlayer->IsPausedPlayback();
+-      if (!follower.Due(generation, playing))
+-        continue;
+-      if (IAE* ae = CServiceBroker::GetActiveAE())
++      const AMLSyncEngine::CCapsFollower::Ask due = follower.Due(generation, playing);
++      if (due.due)
++      {
++        if (IAE* ae = CServiceBroker::GetActiveAE())
++        {
++          CLog::Log(LOGINFO,
++                    "CAESinkALSA - the sync engine's device advertises other capabilities "
++                    "(Virtual Sound on or off): listing the devices again ({})",
++                    due.mayReopen ? "the sink reopens if what it opened needs them"
++                                  : "a player plays: a reopen it needs waits for its pause");
++          ae->DeviceCapsChange(due.mayReopen, due.number);
++        }
++      }
++      // once per line: a write that failed (said) is not tried again until there is more to say
++      const std::string line = follower.Line();
++      if (line != written)
+       {
+-        CLog::Log(LOGINFO, "CAESinkALSA - the sync engine's device advertises other "
+-                           "capabilities (Virtual Sound on or off): listing the devices again "
+-                           "(the sink reopens only if what it opened needs them)");
+-        ae->DeviceCapsChange();
++        written = line;
++        AMLSyncEngine::WriteCapsLine(line);
+       }
+     }
+   }
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 487be5c..1d4b46e 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -10,6 +10,7 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cerrno>
+ #include <cmath>
+ #include <cstring>
+@@ -238,7 +239,51 @@ unsigned int CRendererState::CapsGeneration()
+   return page ? __atomic_load_n(&page->capsGeneration, __ATOMIC_ACQUIRE) : 0u;
+ }
+ 
+-bool CCapsFollower::Due(unsigned int generation, bool playing)
++namespace
++{
++// the ask's number above the answer, in one word: the two are taken together
++std::atomic<uint64_t> capsAnswer{0};
++}
++
++void AnswerCaps(unsigned int ask, CapsAnswer answer)
++{
++  capsAnswer.store(static_cast<uint64_t>(ask) << 8 | static_cast<uint64_t>(answer),
++                   std::memory_order_release);
++}
++
++std::pair<unsigned int, CapsAnswer> TakeCapsAnswer()
++{
++  const uint64_t v = capsAnswer.exchange(0, std::memory_order_acq_rel);
++  return {static_cast<unsigned int>(v >> 8), static_cast<CapsAnswer>(v & 0xff)};
++}
++
++bool WriteCapsLine(const std::string& line, const std::string& path)
++{
++  const std::string dir = path.substr(0, path.rfind('/'));
++  if (!dir.empty() && mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST)
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot create {}: {}", dir, strerror(errno));
++    return false;
++  }
++  const std::string tmp = path + ".new";
++  {
++    std::ofstream file(tmp, std::ios::trunc);
++    if (!(file << line << '\n') || !file.flush())
++    {
++      CLog::Log(LOGERROR, "AMLSyncEngine: cannot write {}", tmp);
++      return false;
++    }
++  }
++  if (rename(tmp.c_str(), path.c_str()) != 0)
++  {
++    CLog::Log(LOGERROR, "AMLSyncEngine: cannot rename {}: {}", tmp, strerror(errno));
++    unlink(tmp.c_str());
++    return false;
++  }
++  return true;
++}
++
++CCapsFollower::Ask CCapsFollower::Due(unsigned int generation, bool playing)
+ {
+   // the first look is where Kodi listed the devices from
+   if (!m_seen)
+@@ -248,10 +293,49 @@ bool CCapsFollower::Due(unsigned int generation, bool playing)
+     m_seen = generation;
+     m_pending = true;
+   }
+-  if (!m_pending || playing)
+-    return false;
+-  m_pending = false;
+-  return true;
++  if (m_pending)
++  {
++    // told at once, playing or not: what a reopen waited for before is asked again with it
++    m_pending = false;
++    m_asked = true;
++    m_waits = false;
++    m_said = "asked";
++    return {true, !playing, ++m_asks};
++  }
++  if (m_waits && !m_asked && !playing)
++  {
++    m_asked = true;
++    m_waits = false;
++    return {true, true, ++m_asks};
++  }
++  return {};
++}
++
++void CCapsFollower::Answered(unsigned int ask, CapsAnswer answer)
++{
++  if (ask != m_asks)
++    return;
++  switch (answer)
++  {
++    case CapsAnswer::NONE:
++      return;
++    case CapsAnswer::KEPT:
++      m_said = "kept";
++      break;
++    case CapsAnswer::WAITS:
++      m_said = "waits";
++      break;
++    case CapsAnswer::REOPENED:
++      m_said = "reopened";
++      break;
++  }
++  m_asked = false;
++  m_waits = answer == CapsAnswer::WAITS;
++}
++
++std::string CCapsFollower::Line() const
++{
++  return std::to_string(m_seen.value_or(0)) + " " + m_said;
+ }
+ 
+ bool CRendererState::Decodes(Codec codec)
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 59843e9..560a4cd 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -249,23 +249,59 @@ enum class Take
+ };
+ Take RendererTakes(CRendererState& state, const std::string& device, CAEStreamInfo::DataType type);
+ 
+-//! \brief When the engine's device has to be listed again and reopened: its
+-//! capabilities moved for the renderer (Virtual Sound on: the renderer's
+-//! layouts whatever the TV offers; off: the TV's again). Kodi lists a device's
+-//! capabilities and opens its sink with what the device offered then, and
+-//! keeps an idle sink open: neither sees the move without a device change.
+-//! Never while a player plays: the reopen is a gap. A move seen then waits for
+-//! a pause or the stop (the add-on pauses around a switch mid-film).
++//! \brief What ActiveAE did with a caps change it was asked (IAE::DeviceCapsChange): listed the
++//! devices again and kept the sink (what it opened is still offered), or a reopen that is needed
++//! waits for a pause (asked while a player played), or reopened (or had no stream to keep).
++enum class CapsAnswer
++{
++  NONE = 0,
++  KEPT,
++  WAITS,
++  REOPENED,
++};
++//! \brief ActiveAE answers ask number `ask` (any thread); the watcher takes the last answer given
++//! (NONE: none since), with the ask it answers.
++void AnswerCaps(unsigned int ask, CapsAnswer answer);
++std::pair<unsigned int, CapsAnswer> TakeCapsAnswer();
++
++//! \brief Where Kodi says what it did with the latest move, for the add-on that pauses a film
++//! around Virtual Sound on or off: one line, "<caps generation> <asked|kept|waits|reopened>",
++//! written whole. "listed" before any move (the devices as Kodi listed them at its start).
++constexpr const char* CAPS_ANSWER_PATH = "/run/yse/kodi-caps";
++bool WriteCapsLine(const std::string& line, const std::string& path = CAPS_ANSWER_PATH);
++
++//! \brief When the engine's device has to be listed again: its capabilities moved for the
++//! renderer (Virtual Sound on: the renderer's layouts whatever the TV offers; off: the TV's again).
++//! Kodi lists a device's capabilities and opens its sink with what the device offered then, and
++//! keeps an idle sink open: neither sees the move without being told. Every move is told at once,
++//! playing or not: listing is no gap, and ActiveAE keeps a sink the device still offers
++//! (CapsReopenWhy). A reopen is a gap, so one that is needed is made only with no player playing:
++//! asked while one plays, ActiveAE answers that it waits, and it is asked again at the pause or the
++//! stop (the add-on pauses for it, told by CAPS_ANSWER_PATH).
+ class CCapsFollower
+ {
+ public:
++  struct Ask
++  {
++    bool due = false; //!< list the devices again now (IAE::DeviceCapsChange)
++    bool mayReopen = false; //!< and reopen if what is open needs it
++    unsigned int number = 0; //!< the ask's number, which its answer carries
++  };
+   //! \brief generation: CapsGeneration() now; playing: a player plays, not paused.
+-  //! True: list the devices again and reopen now.
+-  bool Due(unsigned int generation, bool playing);
++  Ask Due(unsigned int generation, bool playing);
++  //! \brief What ActiveAE answered ask number `ask` (an answer to an earlier ask than the last is
++  //! not the answer to the last).
++  void Answered(unsigned int ask, CapsAnswer answer);
++  //! \brief The line for CAPS_ANSWER_PATH.
++  std::string Line() const;
+ 
+ private:
+   std::optional<unsigned int> m_seen;
+-  bool m_pending = false;
++  unsigned int m_asks = 0; //!< the last ask's number
++  bool m_pending = false; //!< a move not asked about yet
++  bool m_asked = false; //!< asked, no answer yet
++  bool m_waits = false; //!< a reopen waits for the player to stop playing
++  const char* m_said = "listed";
+ };
+ Take RendererTakes(const std::string& device, CAEStreamInfo::DataType type);
+ 
+diff --git a/xbmc/utils/AMLSyncEngineCaps.h b/xbmc/utils/AMLSyncEngineCaps.h
+index 73c14be..8aba1b6 100644
+--- a/xbmc/utils/AMLSyncEngineCaps.h
++++ b/xbmc/utils/AMLSyncEngineCaps.h
+@@ -17,21 +17,55 @@
+ namespace AMLSyncEngine
+ {
+ 
++//! \brief Why the sink open on the engine's device has to reopen (NONE: it keeps what it opened).
++enum class CapsReopen
++{
++  NONE,
++  NOT_LISTED, //!< the device is not listed now
++  FEWER_CHANNELS, //!< the sink got fewer channels than it asked for
++  OTHER_RATE, //!< the sink got another rate than it asked for
++  CHANNELS_GONE, //!< the device no longer offers the channels opened
++  RATE_GONE, //!< nor the rate opened
++  FORMAT_GONE, //!< nor the sample format opened
++  RAW_GONE, //!< a bitstream: the device no longer takes bitstreams
++  STREAM_GONE, //!< nor this bitstream
++  CARRIER_RATE_GONE, //!< nor its carrier's rate
++  CARRIER_CHANNELS_GONE, //!< nor as many channels as its carrier
++};
++
++inline const char* CapsReopenName(CapsReopen why)
++{
++  switch (why)
++  {
++    case CapsReopen::NONE: return "none";
++    case CapsReopen::NOT_LISTED: return "the device is not listed";
++    case CapsReopen::FEWER_CHANNELS: return "the sink got fewer channels than asked";
++    case CapsReopen::OTHER_RATE: return "the sink got another rate than asked";
++    case CapsReopen::CHANNELS_GONE: return "the device no longer offers its channels";
++    case CapsReopen::RATE_GONE: return "the device no longer offers its rate";
++    case CapsReopen::FORMAT_GONE: return "the device no longer offers its sample format";
++    case CapsReopen::RAW_GONE: return "the device no longer takes bitstreams";
++    case CapsReopen::STREAM_GONE: return "the device no longer takes its bitstream";
++    case CapsReopen::CARRIER_RATE_GONE: return "the device no longer offers its carrier's rate";
++    case CapsReopen::CARRIER_CHANNELS_GONE: return "the device has fewer channels than its carrier";
++  }
++  return "?";
++}
++
+ //! \brief The sink open on the engine's device reopens only when what it opened needs the device's
+ //! new capabilities: the device is not listed now; the sink did not get what it asked for (fewer
+ //! channels or another rate: what the new capabilities may give); or the device no longer offers
+ //! what it opened (its channels, rate and sample format, or its bitstream and its carrier's rate and
+-//! channel count).
+-//! Otherwise a reopen would open the same and throw away what the stream had queued (the engine's
+-//! reconfigure flushes it): nothing is reopened, the new list serves the next open.
++//! channel count). Otherwise a reopen would open the same and throw away what the stream had queued
++//! (the engine's reconfigure flushes it): nothing is reopened, the new list serves the next open.
+ //! \param requested what the sink was asked for (after the settings), \param opened what it opened,
+ //! \param now the device's capabilities as listed again (nullptr: not listed).
+-inline bool CapsReopenNeeded(const AEAudioFormat& requested,
+-                             const AEAudioFormat& opened,
+-                             const CAEDeviceInfo* now)
++inline CapsReopen CapsReopenWhy(const AEAudioFormat& requested,
++                                const AEAudioFormat& opened,
++                                const CAEDeviceInfo* now)
+ {
+   if (!now)
+-    return true;
++    return CapsReopen::NOT_LISTED;
+   const auto offers = [](const auto& list, const auto& v)
+   { return std::find(list.begin(), list.end(), v) != list.end(); };
+   // a bitstream is opened as the 16-bit PCM that carries it (CAESinkALSA::Initialize): what was asked
+@@ -39,17 +73,37 @@ inline bool CapsReopenNeeded(const AEAudioFormat& requested,
+   // no device lists (they print as FL, FR, ...): the device offers the carrier when it has as many
+   // channels
+   if (requested.m_dataFormat == AE_FMT_RAW)
+-    return !offers(now->m_dataFormats, AE_FMT_RAW) ||
+-           !offers(now->m_streamTypes, requested.m_streamInfo.m_type) ||
+-           !offers(now->m_sampleRates, opened.m_sampleRate) ||
+-           now->m_channels.Count() < opened.m_channelLayout.Count();
++  {
++    if (!offers(now->m_dataFormats, AE_FMT_RAW))
++      return CapsReopen::RAW_GONE;
++    if (!offers(now->m_streamTypes, requested.m_streamInfo.m_type))
++      return CapsReopen::STREAM_GONE;
++    if (!offers(now->m_sampleRates, opened.m_sampleRate))
++      return CapsReopen::CARRIER_RATE_GONE;
++    if (now->m_channels.Count() < opened.m_channelLayout.Count())
++      return CapsReopen::CARRIER_CHANNELS_GONE;
++    return CapsReopen::NONE;
++  }
+   // the sample format asked for is the engine's float, which a device answers with its own: only
+   // the one opened has to stay offered
+-  return !opened.m_channelLayout.ContainsChannels(requested.m_channelLayout) ||
+-         opened.m_sampleRate != requested.m_sampleRate ||
+-         !now->m_channels.ContainsChannels(opened.m_channelLayout) ||
+-         !offers(now->m_sampleRates, opened.m_sampleRate) ||
+-         !offers(now->m_dataFormats, opened.m_dataFormat);
++  if (!opened.m_channelLayout.ContainsChannels(requested.m_channelLayout))
++    return CapsReopen::FEWER_CHANNELS;
++  if (opened.m_sampleRate != requested.m_sampleRate)
++    return CapsReopen::OTHER_RATE;
++  if (!now->m_channels.ContainsChannels(opened.m_channelLayout))
++    return CapsReopen::CHANNELS_GONE;
++  if (!offers(now->m_sampleRates, opened.m_sampleRate))
++    return CapsReopen::RATE_GONE;
++  if (!offers(now->m_dataFormats, opened.m_dataFormat))
++    return CapsReopen::FORMAT_GONE;
++  return CapsReopen::NONE;
++}
++
++inline bool CapsReopenNeeded(const AEAudioFormat& requested,
++                             const AEAudioFormat& opened,
++                             const CAEDeviceInfo* now)
++{
++  return CapsReopenWhy(requested, opened, now) != CapsReopen::NONE;
+ }
+ 
+ } // namespace AMLSyncEngine

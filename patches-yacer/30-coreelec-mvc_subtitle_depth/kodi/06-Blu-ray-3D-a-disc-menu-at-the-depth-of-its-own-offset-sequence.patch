@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 21:00:00 -0500
+Subject: [PATCH] Blu-ray 3D: a disc menu at the depth of its own offset sequence
+
+A 3D Blu-ray gives its HDMV menu (the interactive graphics stream) its
+own offset sequence, next to the PG streams' (STN_table_SS:
+IG_offset_sequence_id_ref, which CoreELEC's libbluray patch reads into
+MPLS_STREAM::ss_offset_sequence_id). Upstream draws a menu flat, and
+before this a menu took the subtitle depth setting; either way not
+where the disc puts it.
+
+The Blu-ray input stream keeps the IG stream libbluray reports
+(BD_EVENT_IG_STREAM, sent at every title start and change) and gives
+that stream's sequence in the play item playing (Get3dMenuPlane). The
+player hands it to the decoder with each video packet, as upstream does
+the subtitle's (DemuxPacket::menuPlane); the AML codec reads that
+sequence from upstream's parsed offsets for each picture
+(VideoPicture::m_3dMenuDepth) and ProcessOverlays gives a menu overlay
+that depth. Where the disc gives none - no sequence, or a playlist that
+fixes the menu's offset (Fixed_offset_during_PopUp_flag, which the
+libbluray patch does not read) - the menu is flat, as the disc draws it
+without one, never at the subtitle setting. A menu follows its sequence
+frame by frame, as the disc moves it: it is not held (04) and takes no
+film offset (05).
+
+BD-J menus stay flat: a Java program sets its graphics depth through
+the BD-J 3D API (HGraphicsConfigurationS3D.setOffsetValue,
+GraphicsOffsetSequenceControl), which libbluray leaves unimplemented
+(setOffsetValue only logs "unimplemented", getOffsetValue returns 0,
+and nothing implements GraphicsOffsetSequenceControl), so the depth the
+program asks for never leaves libbluray.
+
+Shared code, and why it cannot be AML code: the IG stream and the
+playlist are only known to the Blu-ray input stream, the player is what
+hands the decoder its packets, and the menu/subtitle choice is made
+where the player gives each overlay its picture's depth (one
+condition, in ProcessOverlays).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 8bba958..c80be2b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -44,6 +44,7 @@ void VideoPicture::Reset()
+   stereoMode.clear();
+ 
+   m_3dSubtitleDepth.reset();
++  m_3dMenuDepth = 0;
+ 
+   qp_table = nullptr;
+   qstride = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 7cad8a7..a009618 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -72,6 +72,8 @@ public:
+ 
+   //! the depth a 3D disc gives its subtitles at this picture; none: the depth setting
+   std::optional<int> m_3dSubtitleDepth;
++  //! the depth a 3D disc gives its menu at this picture
++  int m_3dMenuDepth = 0;
+ 
+   int8_t* qp_table;                //< Quantization parameters, primarily used by filters
+   int qstride;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index 885fe9f..4e9cc9a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -851,6 +851,7 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+     {
+       m_mvcOffsets->Parse(pData, iSize);
+       m_subtitlePlane = packet.subtitlePlane;
++      m_menuPlane = packet.menuPlane;
+     }
+ 
+     if (m_frameNumRewriter &&
+@@ -1085,6 +1086,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+                   "subtitles their depth from {:.3f} s",
+                   m_subtitlePlane, pVideoPicture->pts / DVD_TIME_BASE);
+     }
++    // a disc menu as the disc sets it: its own sequence, flat without one
++    pVideoPicture->m_3dMenuDepth =
++        m_mvcOffsets && m_menuPlane != CMVCOffsetMetadata::NO_PLANE
++            ? m_mvcOffsets->GetDepth(static_cast<double>(m_Codec->GetOMXPts()), m_menuPlane)
++            : 0;
+ 
+     if (m_seekPreroll.ShouldDrop(m_videobuffer.pts != DVD_NOPTS_VALUE
+                                      ? std::optional<double>{m_videobuffer.pts}
+@@ -1168,6 +1174,7 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::Reorder(VideoPicture* pVideoPict
+               __MODULE_NAME__, m_held.pts / DVD_TIME_BASE, pVideoPicture->pts / DVD_TIME_BASE);
+     std::swap(m_held.pts, pVideoPicture->pts);
+     std::swap(m_held.m_3dSubtitleDepth, pVideoPicture->m_3dSubtitleDepth);
++    std::swap(m_held.m_3dMenuDepth, pVideoPicture->m_3dMenuDepth);
+     // the seek preroll judged the label, so its verdict goes with it
+     if ((m_held.iFlags ^ pVideoPicture->iFlags) & DVP_FLAG_DROPPED)
+     {
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+index f180d3b..d07ff72 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+@@ -137,6 +137,7 @@ protected:
+   std::unique_ptr<CMVCOffsetMetadata> m_mvcOffsets;
+   int m_subtitlePlane{CMVCOffsetMetadata::NO_PLANE};
+   CAMLSubtitleDepthRule m_subtitleDepthRule;
++  int m_menuPlane{CMVCOffsetMetadata::NO_PLANE};
+ private:
+   void OpenAsInbandDovi();
+   void MarkHdr10PlusRemoved();
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+index a54b831..c1f586a 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
+@@ -765,6 +765,9 @@ void CDVDInputStreamBluray::ProcessEvent() {
+   }
+ 
+   case BD_EVENT_IG_STREAM:
++    m_igStream = m_event.param;
++    break;
++
+   case BD_EVENT_SECONDARY_AUDIO:
+   case BD_EVENT_SECONDARY_AUDIO_STREAM:
+   case BD_EVENT_SECONDARY_VIDEO:
+@@ -1972,6 +1975,19 @@ int CDVDInputStreamBluray::Get3dSubtitlePlane(uint16_t pid)
+   return -1;
+ }
+ 
++int CDVDInputStreamBluray::Get3dMenuPlane() const
++{
++  // BD-3D STN_table_SS: the IG stream's offset sequence in the play item; 0xff when the
++  // playlist fixes the menu's offset instead
++  const MPLS_PL* mpls = m_bMVCDisabled ? nullptr : bd_get_title_mpls(m_bd);
++  const int item = BaseClip();
++  if (!mpls || item < 0 || item >= mpls->list_count || m_igStream == 0 ||
++      m_igStream > mpls->play_item[item].stn.num_ig)
++    return -1;
++  const uint8_t sequence = mpls->play_item[item].stn.ig[m_igStream - 1].ss_offset_sequence_id;
++  return sequence == 0xff ? -1 : sequence;
++}
++
+ // At the end of its file the extension goes on to the next play item, if the base view has moved
+ // past the one it was in; without a file it joins the base view.
+ bool CDVDInputStreamBluray::OpenNextStream()
+diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+index 935c222..ef8cdfc 100644
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
+@@ -148,6 +148,8 @@ public:
+   void GetStreamInfo(int pid, std::string &language);
+ 
+   int Get3dSubtitlePlane(uint16_t pid);
++  //! the offset sequence of the disc menu (the interactive graphics stream in use), -1 if none
++  int Get3dMenuPlane() const;
+ 
+   /*!
+    * \brief Check whether a stream is the default of the playlist being played, ie. audio stream
+@@ -251,6 +253,8 @@ protected:
+   BLURAY_TITLE_INFO* m_titleInfo = nullptr;
+   uint32_t m_playlist = MAX_PLAYLIST_ID + 1;
+   BLURAY_CLIP_INFO* m_clip = nullptr;
++  //! the interactive graphics stream in use, as BD_EVENT_IG_STREAM numbers it
++  uint32_t m_igStream = 0;
+ 
+   //! The clip information of the play item being played, ie. every stream its m2ts carries (see
+   //! GetStreamInfo). Owned, and only valid while m_clip refers to the same play item.
+diff --git a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+index 932858b..6911917 100644
+--- a/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
++++ b/xbmc/cores/VideoPlayer/Interface/DemuxPacket.h
+@@ -31,6 +31,7 @@ extern "C"
+       demuxerId = -1;
+       iGroupId = -1;
+       subtitlePlane = -1;
++      menuPlane = -1;
+ 
+       pSideData = nullptr;
+       iSideDataElems = 0;
+@@ -55,6 +56,8 @@ extern "C"
+     int elSize;
+     /// @brief The 3D MVC subtitle plane
+     int subtitlePlane;
++    /// @brief The 3D MVC plane of the disc menu
++    int menuPlane;
+   };
+ 
+ #ifdef __cplusplus
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 91aba64..44cc473 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2133,6 +2133,11 @@ void CVideoPlayer::Process()
+     // if it's a video packet then set the 3D MVC subtitle plane
+     if (CheckIsCurrent(m_CurrentVideo, pStream, pPacket)) {
+       pPacket->subtitlePlane = m_CurrentSubtitle.hint.m_3dSubtitlePlane;
++#if defined(HAVE_LIBBLURAY)
++      if (m_pInputStream->IsStreamType(DVDSTREAM_TYPE_BLURAY))
++        pPacket->menuPlane =
++            static_cast<CDVDInputStreamBluray*>(m_pInputStream.get())->Get3dMenuPlane();
++#endif
+     }
+ 
+     // demux video stream
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 548e01b..d93fd2b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -1015,7 +1015,8 @@ void CVideoPlayerVideo::ProcessOverlays(const VideoPicture* pSource, double pts)
+           overlays.push_back(pOverlay);
+ 
+         depths.resize(overlays.size(),
+-                      pOverlay->IsDiscMenu() ? std::nullopt : pSource->m_3dSubtitleDepth);
++                      pOverlay->IsDiscMenu() ? std::optional<int>(pSource->m_3dMenuDepth)
++                                             : pSource->m_3dSubtitleDepth);
+       }
+     }
+ 
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
+index a3d4a95..ec8b274 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/OverlayStereoDepth.cpp
+@@ -27,6 +27,10 @@ CDepthLatches<CDVDOverlay>& Latches()
+ std::optional<int> SubtitleDrawDepth(const std::shared_ptr<CDVDOverlay>& overlay,
+                                      std::optional<int> pictureDepth)
+ {
++  // a disc menu moves as the disc moves it, and the film's subtitle offset is not its
++  if (overlay->IsDiscMenu())
++    return pictureDepth;
++
+   std::optional<int> depth = Latches().Take(overlay, pictureDepth);
+   // the disc's depth is held, the film's offset follows the add-on at once
+   if (depth)

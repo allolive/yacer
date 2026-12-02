@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 22 Nov 2026 20:00:00 -0500
+Subject: [PATCH] video sink: pic_probe, the picture on screen from each vsync
+ and its time, for an A/V delta from the driver alone
+
+Kodi's alignment and the sync engine's delta pair pts_video with a DRM
+vblank read. pts_video names the frame the toggle chose, which RDMA puts on
+screen at the next vsync; emulating frame packing, the toggle runs at a
+group's last vsync, one real refresh before the virtual vblank its frame
+shows at. A reader's pairing is then right or a whole frame out depending on
+where in the period it reads. Nothing in the driver says which frame is on
+screen from which vsync, and when.
+
+/sys/class/video/pic_probe gives it, one line per real vsync, blocking as
+fa_sync does:
+
+  <real> <ns> <pts> <g> <k> <n> <how>
+
+- real: the av_probe vsync count.
+- ns: the frame's first active line leaving the encoder, CLOCK_MONOTONIC_RAW
+  (the clock of the AML PCM's htstamp, the audio side), timed as fa_sync.
+- pts: the frame on screen from that vsync, the vframe's 90 kHz pts, which
+  is Kodi's checked-in pts times 9/100 wrapping at 32 bits; 0 when none:
+  what the pass before chose if this pass's writes went by RDMA, what this
+  one chose if they went directly (fs3d_pic_shown, host-tested). pts_us64 is not published: the amlvideo
+  stage reuses it as a buffer index before the frame reaches the video sink.
+- g, k, n: emulating, the frame-packed group, the place in it and the
+  vsyncs per group; else real, 0, 1. Emulating, the pts moves at k 0 only.
+- how: how that vsync's pass wrote its registers, recorded by the pass
+  itself (is_vsync_rdma_writing(), added to rdma.c: the same test
+  VSYNC_WR_MPEG_REG makes): r, queued to RDMA, its choice shows from the
+  next vsync; d, written directly, it shows from this one; -, no pass ran
+  and the picture stays. Every video layer write goes through that writer,
+  the MVC eye loads and the 3D-to-2D setup included, so one mode per pass
+  is exact.
+
+Every output mode, 2D included, and every vsync: published after the frame
+logic, and on the passes the handler drops (an overlapped pass, the
+overrun recovery, suspend, the debug no-op), where the picture stays. Once
+per vsync under a raw spinlock: a pass that overlapped a dropped one ends
+after the dropped one published, and a toggle it made then shows in the
+stamps a vsync late. The first-line helper moves out of the 3D-only block
+to serve it.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/drivers/media/common/rdma/rdma.c b/drivers/media/common/rdma/rdma.c
+index 0d883eb..1aa37a1 100644
+--- a/drivers/media/common/rdma/rdma.c
++++ b/drivers/media/common/rdma/rdma.c
+@@ -1001,6 +1001,14 @@ bool is_vsync_rdma_enable(void)
+ }
+ EXPORT_SYMBOL(is_vsync_rdma_enable);
+ 
++/* what VSYNC_WR_MPEG_REG does with a write now: RDMA, or directly */
++bool is_vsync_rdma_writing(void)
++{
++	return (cur_enable[cur_vsync_handle_id] & 0xf) != 0 &&
++	       vsync_rdma_handle[cur_vsync_handle_id] > 0;
++}
++EXPORT_SYMBOL(is_vsync_rdma_writing);
++
+ bool is_vsync_vpp1_rdma_enable(void)
+ {
+ 	bool ret;
+diff --git a/drivers/media/common/rdma/rdma.h b/drivers/media/common/rdma/rdma.h
+index 80fef50..6b2ae7c 100644
+--- a/drivers/media/common/rdma/rdma.h
++++ b/drivers/media/common/rdma/rdma.h
+@@ -44,6 +44,8 @@ void vsync_rdma_vpp2_config_pre(void);
+ int pre_vsync_rdma_config(void);
+ void pre_vsync_rdma_config_pre(void);
+ bool is_vsync_rdma_enable(void);
++/* the vsync handle's register writes go out by RDMA now (else directly) */
++bool is_vsync_rdma_writing(void);
+ bool is_vsync_vpp1_rdma_enable(void);
+ bool is_vsync_vpp2_rdma_enable(void);
+ bool is_pre_vsync_rdma_enable(void);
+diff --git a/drivers/media/video_sink/video.c b/drivers/media/video_sink/video.c
+index 6f232e2..f58545d 100644
+--- a/drivers/media/video_sink/video.c
++++ b/drivers/media/video_sink/video.c
+@@ -5431,6 +5431,23 @@ static u32 av_probe_vsync;
+ static u32 av_probe_isr_line;
+ static u64 av_probe_isr_ns;
+ 
++/*
++ * From the interrupt (av_probe_stamp) to the frame's first active line leaving the encoder: the
++ * lines between the one the interrupt came in on and the first active one, at
++ * the mode's line time. 0 if the interrupt came in later than that line.
++ */
++static u64 fa_first_line_ns(void)
++{
++	const struct vinfo_s *vinfo = get_current_vinfo();
++	u32 start = get_active_start_line();
++
++	if (!vinfo || !vinfo->htotal || !vinfo->video_clk ||
++	    av_probe_isr_line >= start || start - av_probe_isr_line >= vinfo->vtotal)
++		return 0;
++	return div_u64((u64)(start - av_probe_isr_line) * vinfo->htotal * 1000000,
++		       vinfo->video_clk);
++}
++
+ static void av_probe_stamp(void)
+ {
+ 	raw_write_seqcount_begin(&av_probe_seq);
+@@ -5708,22 +5725,6 @@ void fs3d_axis_store(struct disp_info_s *layer, int *p)
+ 
+ #ifdef TV_3D_FUNCTION_OPEN
+ 
+-/*
+- * From the interrupt to the frame's first active line leaving the encoder: the
+- * lines between the one the interrupt came in on and the first active one, at
+- * the mode's line time. 0 if the interrupt came in later than that line.
+- */
+-static u64 fa_first_line_ns(void)
+-{
+-	const struct vinfo_s *vinfo = get_current_vinfo();
+-	u32 start = get_active_start_line();
+-
+-	if (!vinfo || !vinfo->htotal || !vinfo->video_clk ||
+-	    av_probe_isr_line >= start || start - av_probe_isr_line >= vinfo->vtotal)
+-		return 0;
+-	return div_u64((u64)(start - av_probe_isr_line) * vinfo->htotal * 1000000,
+-		       vinfo->video_clk);
+-}
+ 
+ static void fa_sync_publish(void)
+ {
+@@ -5827,6 +5828,145 @@ void amvideo_set_fa_notify(void (*fn)(void))
+ EXPORT_SYMBOL(amvideo_get_fa_eye);
+ EXPORT_SYMBOL(amvideo_set_fa_notify);
+ 
++/*
++ * pic_probe: what the output shows from each real vsync, in every output mode,
++ * for an A/V delta taken from the driver alone: the pts of the frame on screen
++ * from that vsync (90 kHz, the value Kodi's checked-in pts makes, wrapping at
++ * 32 bits; pts_us64 is not used, the amlvideo stage reuses it as a buffer
++ * index) and the time its first active line leaves the encoder, on
++ * CLOCK_MONOTONIC_RAW (the audio side's htstamp clock), as fa_sync times it.
++ * Published from the vsync interrupt after the frame logic ran, and on every
++ * vsync it skipped or dropped too: the picture then stays, and the stamp says
++ * so. Emulating frame packing, the frame logic runs at a group's last vsync
++ * only, so the pts moves on a group's first (k 0).
++ *
++ * Which frame is on screen follows from how each pass's register writes went
++ * out, recorded by the pass itself (pic_probe_pass): queued to RDMA, they take
++ * effect at the next vsync; written directly, at this one. Every video layer
++ * write of the pass goes the same way (rdma_func's writer is
++ * VSYNC_WR_MPEG_REG, which tests the same RDMA state), the MVC eye loads and
++ * the 3D-to-2D setup included.
++ */
++static DECLARE_WAIT_QUEUE_HEAD(pic_probe_wq);
++static seqcount_t pic_probe_seq = SEQCNT_ZERO(pic_probe_seq);
++static struct fs3d_pic_track pic_track;
++static u32 pic_real, pic_g, pic_k, pic_n = 1, pic_pts;
++static u64 pic_ns;
++/* the frame logic ran this vsync, and how its writes went out */
++static bool pic_pass_ran, pic_pass_rdma;
++/* 'r' RDMA, 'd' direct, '-' no pass ran (the picture stays) */
++static char pic_how = '-';
++
++void pic_probe_pass(bool rdma)
++{
++	pic_pass_ran = true;
++	pic_pass_rdma = rdma;
++}
++#ifndef FIQ_VSYNC
++/* a dropped pass publishes while the pass it overlapped still runs */
++static DEFINE_RAW_SPINLOCK(pic_probe_lock);
++#endif
++
++static void pic_probe_publish(void)
++{
++	struct vframe_s *vf = READ_ONCE(cur_dispbuf[0]);
++	struct fs3d_snapshot fs;
++	u32 pts = 0, shown;
++	u64 ns;
++#ifndef FIQ_VSYNC
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&pic_probe_lock, flags);
++#endif
++	/*
++	 * Once per vsync: a pass that overlapped a dropped one ends after the
++	 * dropped one published the vsync now counted. A toggle that pass made
++	 * then shows in the stamps a vsync late.
++	 */
++	if (pic_real == av_probe_vsync && pic_ns)
++		goto out;
++	/* what this vsync chose: the frame the layer holds, if it is on */
++	if (vf && get_video_enabled(0))
++		pts = READ_ONCE(vf->pts);
++	/* a pass that did not run wrote nothing: what was chosen stays */
++	shown = fs3d_pic_shown(&pic_track, !pic_pass_ran || pic_pass_rdma, pts);
++	ns = av_probe_isr_ns + fa_first_line_ns() +
++	     (ktime_get_raw_fast_ns() - ktime_get_mono_fast_ns());
++	amvideo_fs3d_snapshot(&fs);
++
++	raw_write_seqcount_begin(&pic_probe_seq);
++	pic_real = av_probe_vsync;
++	pic_ns = ns;
++	pic_pts = shown;
++	pic_how = !pic_pass_ran ? '-' : pic_pass_rdma ? 'r' : 'd';
++	if (fs.active && fs.phase.started) {
++		pic_g = fs.phase.g;
++		pic_k = fs.phase.k;
++		pic_n = fs.phase.n;
++	} else {
++		pic_g = av_probe_vsync;
++		pic_k = 0;
++		pic_n = 1;
++	}
++	raw_write_seqcount_end(&pic_probe_seq);
++#ifndef FIQ_VSYNC
++	if (wq_has_sleeper(&pic_probe_wq))
++		wake_up_interruptible(&pic_probe_wq);
++#endif
++out:
++	pic_pass_ran = false;
++#ifndef FIQ_VSYNC
++	raw_spin_unlock_irqrestore(&pic_probe_lock, flags);
++#endif
++	return;
++}
++
++/*
++ * One line per real vsync:
++ *
++ *   <real> <ns> <pts> <g> <k> <n> <how>
++ *
++ * real the av_probe vsync count; ns the time (CLOCK_MONOTONIC_RAW) the frame's
++ * first active line leaves the encoder; pts the frame on screen from that
++ * vsync, 90 kHz (0: none); g, k, n the frame-packed group, the place in it
++ * and the vsyncs per group while emulating, else real, 0, 1; how this vsync's
++ * pass wrote: r (RDMA, its frame shows from the next vsync, so pts is the one
++ * before's choice), d (directly, pts is this pass's choice), - (no pass ran,
++ * the picture stays). A read blocks until
++ * the next vsync and returns "off" after 100 ms without one; the count shows
++ * any vsync a reader missed.
++ */
++static ssize_t pic_probe_show
++	(struct class *cla,
++	struct class_attribute *attr,
++	char *buf)
++{
++	u32 from = READ_ONCE(pic_real);
++	u32 real, pts, g, k, n;
++	u64 ns;
++	unsigned int seq;
++	long left;
++	char how;
++
++	left = wait_event_interruptible_timeout(pic_probe_wq,
++		READ_ONCE(pic_real) != from, msecs_to_jiffies(100));
++	if (left < 0)
++		return left;
++	if (!left)
++		return sysfs_emit(buf, "off\n");
++	do {
++		seq = read_seqcount_begin(&pic_probe_seq);
++		real = pic_real;
++		ns = pic_ns;
++		pts = pic_pts;
++		g = pic_g;
++		k = pic_k;
++		n = pic_n;
++		how = pic_how;
++	} while (read_seqcount_retry(&pic_probe_seq, seq));
++	return sysfs_emit(buf, "%u %llu %u %u %u %u %c\n", real, ns, pts, g, k, n, how);
++}
++
+ #ifdef FIQ_VSYNC
+ void vsync_fisr_in(void)
+ #else
+@@ -5858,6 +5998,7 @@ void vsync_fisr(void)
+ 	atomic_set(&video_inirq_flag, 1);
+ 	vsync_fisr_in();
+ 	atomic_set(&video_inirq_flag, 0);
++	pic_probe_publish();
+ }
+ #else
+ static irqreturn_t vsync_isr(int irq, void *dev_id)
+@@ -5873,6 +6014,7 @@ static irqreturn_t vsync_isr(int irq, void *dev_id)
+ 		vsync_proc_drop++;
+ 		atomic_dec(&video_proc_lock);
+ 		vsync_cnt[VPP0]++;
++		pic_probe_publish();
+ 		return 0;
+ 	}
+ 	if (overrun_flag) {
+@@ -5881,12 +6023,14 @@ static irqreturn_t vsync_isr(int irq, void *dev_id)
+ 		lowlatency_overrun_recovery_cnt++;
+ 		atomic_dec(&video_proc_lock);
+ 		vsync_cnt[VPP0]++;
++		pic_probe_publish();
+ 		return 0;
+ 	}
+ 	atomic_set(&video_inirq_flag, 1);
+ 	ret = vsync_isr_in(irq, dev_id);
+ 	atomic_set(&video_inirq_flag, 0);
+ 	atomic_dec(&video_proc_lock);
++	pic_probe_publish();
+ 	return ret;
+ }
+ #endif
+@@ -14031,6 +14175,7 @@ static struct class_attribute amvideo_class_attrs[] = {
+ 	       path_select_show,
+ 	       path_select_store),
+ 	__ATTR_RO(av_probe),
++	__ATTR_RO(pic_probe),
+ #ifdef TV_3D_FUNCTION_OPEN
+ 	__ATTR_RO(fa_sync),
+ #endif
+diff --git a/drivers/media/video_sink/video_func.c b/drivers/media/video_sink/video_func.c
+index 9eb3b2a..972d2d1 100644
+--- a/drivers/media/video_sink/video_func.c
++++ b/drivers/media/video_sink/video_func.c
+@@ -4404,6 +4404,8 @@ static int misc_early_proc(void)
+ #endif
+ 
+ 	rdma_enable = is_vsync_rdma_enable();
++	/* how this pass's video register writes go out, for pic_probe */
++	pic_probe_pass(is_vsync_rdma_writing());
+ 	_rdma_enable_pre = rdma_enable_pre;
+ 	for (i = 0; i < cur_dev->max_vd_layers; i++)
+ 		if (vd_layer[i].vd_func.vd_misc_early_proc)
+diff --git a/drivers/media/video_sink/video_priv.h b/drivers/media/video_sink/video_priv.h
+index 08e45a5..0ca7bac 100644
+--- a/drivers/media/video_sink/video_priv.h
++++ b/drivers/media/video_sink/video_priv.h
+@@ -1031,6 +1031,8 @@ struct video_layer_s *get_vd_layer(u8 layer_id);
+ void _set_video_mirror(struct disp_info_s *layer, int mirror);
+ void _set_video_window(struct disp_info_s *layer, int *p);
+ void _set_video_window_raw(struct disp_info_s *layer, int *p);
++/* pic_probe: how the vsync pass's register writes go out (video.c) */
++void pic_probe_pass(bool rdma);
+ /* frame-sequential 3D emulation: fs3d.c, and its video-layer side in video.c */
+ extern bool fs3d_on;
+ void fs3d_tick_at(u64 isr_ns, u32 line);

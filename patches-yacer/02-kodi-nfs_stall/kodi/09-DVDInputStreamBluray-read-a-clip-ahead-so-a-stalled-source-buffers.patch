@@ -80,7 +80,7 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayClipReader.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayClipReader.cpp
 new file mode 100644
-index 00000000..2615d45a
+index 0000000..2615d45
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayClipReader.cpp
 @@ -0,0 +1,377 @@
@@ -463,7 +463,7 @@ index 00000000..2615d45a
 +}
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayClipReader.h b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayClipReader.h
 new file mode 100644
-index 00000000..e1b6094e
+index 0000000..e1b6094
 --- /dev/null
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayClipReader.h
 @@ -0,0 +1,129 @@
@@ -597,7 +597,7 @@ index 00000000..e1b6094e
 +  std::shared_ptr<PrefetchJob> m_prefetchJob;
 +};
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
-index 1cb7b333..4c19d604 100644
+index 1cb7b33..4c19d60 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/CMakeLists.txt
 @@ -29,8 +29,10 @@ set(HEADERS BlurayStateSerializer.h
@@ -614,7 +614,7 @@ index 1cb7b333..4c19d604 100644
  
  core_add_library(dvdinputstreams)
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
-index 32f6b8c6..f3e27ffe 100644
+index 32f6b8c..f3e27ff 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.cpp
 @@ -65,6 +65,16 @@ static int read_blocks(void* handle, void* buf, int lba, int num_blocks)
@@ -698,7 +698,7 @@ index 32f6b8c6..f3e27ffe 100644
        UpdateClipInfo(m_event.param);
        OpenClipSpan();
 diff --git a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
-index c7873f4c..52ce39d1 100644
+index c7873f4..03f3bc1 100644
 --- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
 +++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDInputStreamBluray.h
 @@ -9,6 +9,7 @@
@@ -717,15 +717,7 @@ index c7873f4c..52ce39d1 100644
  #include <libbluray/keys.h>
  #include <libbluray/overlay.h>
  #include <libbluray/player_settings.h>
-@@ -54,6 +56,7 @@ class CDVDOverlayImage;
- class IVideoPlayer;
- class CDVDDemux;
- 
-+
- class CDVDInputStreamBluray
-   : public CDVDInputStream
-   , public CDVDInputStream::IDisplayTime
-@@ -76,6 +79,12 @@ public:
+@@ -76,6 +78,12 @@ public:
    int64_t GetLength() override;
    int GetBlockSize() override { return 6144; }
    ENextStream NextStream() override;
@@ -738,7 +730,7 @@ index c7873f4c..52ce39d1 100644
  
  
    /* IMenus */
-@@ -313,6 +322,8 @@ protected:
+@@ -313,6 +321,8 @@ protected:
  
      std::unique_ptr<CDVDInputStreamFile> m_pstream;
      std::string m_rootPath;
@@ -748,7 +740,7 @@ index c7873f4c..52ce39d1 100644
  #if defined(HAS_UDFREAD)
      // Keeps a disc image's UDF volume mounted for as long as the disc is open
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index c71fb9fe..29e0a6f7 100644
+index c71fb9f..29e0a6f 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -1037,7 +1037,7 @@ bool CVideoPlayer::OpenDemuxStream()
@@ -770,7 +762,7 @@ index c71fb9fe..29e0a6f7 100644
  
    info.level = 0.0;
 diff --git a/xbmc/filesystem/BlurayCallback.cpp b/xbmc/filesystem/BlurayCallback.cpp
-index 1aa683eb..0b3913f5 100644
+index 1aa683e..0b3913f 100644
 --- a/xbmc/filesystem/BlurayCallback.cpp
 +++ b/xbmc/filesystem/BlurayCallback.cpp
 @@ -15,8 +15,26 @@
@@ -934,7 +926,7 @@ index 1aa683eb..0b3913f5 100644
 +  return static_cast<int64_t>(GetCFile(file).Write(buf, static_cast<size_t>(size)));
  }
 diff --git a/xbmc/filesystem/BlurayCallback.h b/xbmc/filesystem/BlurayCallback.h
-index 181b0566..320700d9 100644
+index 181b056..320700d 100644
 --- a/xbmc/filesystem/BlurayCallback.h
 +++ b/xbmc/filesystem/BlurayCallback.h
 @@ -8,8 +8,17 @@

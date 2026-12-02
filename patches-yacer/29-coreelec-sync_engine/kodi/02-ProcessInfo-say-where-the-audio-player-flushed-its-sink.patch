@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 +0100
+Subject: [PATCH] ProcessInfo: say where the audio player flushed its sink
+
+An audio output that holds more than the sink's own buffer - an engine behind
+the ALSA device, which still has a tail queued when ActiveAE's flush returns -
+has to drop that tail at exactly the point the player flushed, or the pre-seek
+sound plays after a seek. Nothing outside the player knows that point.
+
+A process-wide listener on CProcessInfo, called on the audio player's thread
+once m_audioSink.Flush() has returned, at every flush of the sink: the flush
+and reset handlers, a resync that flushes, a close without a drain, and a
+dropped packet's flush. No post-flush audio can reach the sink before the
+call, so the listener sees the boundary in order.
+
+Shared code because it cannot be anywhere else: only CVideoPlayerAudio knows
+when its sink's flush returned, and CProcessInfo is the blackboard the AML
+code already reaches the player through. The footprint is a generic accessor
+and one line per flush.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+index a32efaa5db..f3f91ffdff 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+@@ -100,6 +100,24 @@ public:
+   void SetAudioSyncError(double error) { m_audioSyncError.store(error); }
+   double GetAudioSyncError() const { return m_audioSyncError.load(); }
+ 
++  //! \brief The audio player flushed its sink: nothing written before this
++  //! plays any more, and nothing after it has been written yet. A platform
++  //! whose audio output holds more than the sink's own buffer (an engine behind
++  //! the ALSA device) listens, to drop the tail it still holds at exactly this
++  //! point. Called on the audio player's thread, synchronously, once the flush
++  //! has returned; process-wide, as there is one audio output.
++  using AudioFlushListener = std::function<void()>;
++  static void SetAudioFlushListener(AudioFlushListener listener)
++  {
++    std::unique_lock lock(AudioFlushLock());
++    AudioFlushSlot() = std::move(listener);
++  }
++  static void AudioFlushed()
++  {
++    std::unique_lock lock(AudioFlushLock());
++    if (AudioFlushSlot())
++      AudioFlushSlot()();
++  }
+   // Where in the display's refresh a frame would land for a given clock, from a
+   // platform that can say; the player takes it out of the clock at a start.
+   using PresentationPhase = std::function<std::optional<double>(double clock, double pts)>;
+@@ -218,6 +236,16 @@ protected:
+   std::atomic<double> m_audioSyncError{DVD_NOPTS_VALUE};
+   mutable std::mutex m_presentationPhaseLock;
+   PresentationPhase m_presentationPhase;
++  static std::mutex& AudioFlushLock()
++  {
++    static std::mutex lock;
++    return lock;
++  }
++  static AudioFlushListener& AudioFlushSlot()
++  {
++    static AudioFlushListener listener;
++    return listener;
++  }
+   CCriticalSection m_audioCodecSection;
+ 
+   // player subtitle info
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index 2beba80..3e03c85 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -236,6 +236,7 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
+   else
+   {
+     m_audioSink.Flush();
++    CProcessInfo::AudioFlushed();
+   }
+ 
+   m_audioSink.Destroy(true);
+@@ -406,6 +407,7 @@ void CVideoPlayerAudio::Process()
+       if (pts > m_audioClock - delay + 0.5 * DVD_TIME_BASE)
+       {
+         m_audioSink.Flush();
++        CProcessInfo::AudioFlushed();
+         // what is still to come from before pts is dropped before the sink
+         m_preroll.Arm(pts);
+       }
+@@ -420,6 +422,7 @@ void CVideoPlayerAudio::Process()
+       if (m_pAudioCodec)
+         m_pAudioCodec->Reset();
+       m_audioSink.Flush();
++      CProcessInfo::AudioFlushed();
+       m_preroll.Disarm();
+       m_stalled = true;
+       m_audioClock = 0;
+@@ -434,6 +437,7 @@ void CVideoPlayerAudio::Process()
+     {
+       bool sync = std::static_pointer_cast<CDVDMsgBool>(pMsg)->m_value;
+       m_audioSink.Flush();
++      CProcessInfo::AudioFlushed();
+       m_preroll.Disarm();
+       m_stalled = true;
+       m_audioClock = 0;
+@@ -508,6 +512,7 @@ void CVideoPlayerAudio::Process()
+         {
+           m_audioSink.Drain();
+           m_audioSink.Flush();
++          CProcessInfo::AudioFlushed();
+           audioframe.nb_frames = 0;
+         }
+         m_preroll.Disarm();

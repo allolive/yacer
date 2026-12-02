@@ -10,7 +10,7 @@ its averaged error is under 30ms. Measure and report the audio too.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 9f9a4c0..8c9e64a 100644
+index 44d3bcdab5..c3ad39d39f 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -45,6 +45,9 @@ constexpr float MIN_WATER_LEVEL_RESAMPLE = 0.1f; // min buffer time in resample
@@ -51,7 +51,7 @@ index 9f9a4c0..8c9e64a 100644
        info.errortime = str.m_errorTime;
        info.state = str.m_syncState;
        info.rr = str.m_resampleRatio;
-@@ -1626,6 +1636,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
+@@ -1641,6 +1651,7 @@ void CActiveAE::SFlushStream(CActiveAEStream *stream)
    stream->m_paused = false;
    stream->m_syncState = CAESyncInfo::AESyncState::SYNC_START;
    stream->m_syncError.Flush();
@@ -59,7 +59,7 @@ index 9f9a4c0..8c9e64a 100644
    stream->ResetFreeBuffers();
  
    // Reset Logic State Variables to revive Servo
-@@ -2161,10 +2172,15 @@ bool CActiveAE::RunStages()
+@@ -2171,10 +2182,15 @@ bool CActiveAE::RunStages()
          double maxError = ((*it)->m_syncState == CAESyncInfo::SYNC_INSYNC) ? 1000 : 5000;
          double error = playingPts - (*it)->m_pClock->GetClock();
  
@@ -76,7 +76,7 @@ index 9f9a4c0..8c9e64a 100644
  
          if (error > maxError)
          {
-@@ -2177,6 +2193,7 @@ bool CActiveAE::RunStages()
+@@ -2187,6 +2203,7 @@ bool CActiveAE::RunStages()
            error = -maxError;
          }
          (*it)->m_syncError.Add(error);
@@ -84,7 +84,7 @@ index 9f9a4c0..8c9e64a 100644
        }
      }
  
-@@ -2566,6 +2583,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2578,6 +2595,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
    {
      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
      stream->m_syncError.Flush(100ms);
@@ -92,7 +92,7 @@ index 9f9a4c0..8c9e64a 100644
      stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
      stream->m_resampleIntegral = 0;
      stream->m_lateStartHandedOver = false;
-@@ -2589,6 +2607,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2604,6 +2622,8 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
                                            ? 100ms
                                            : stream->GetErrorInterval();
    bool newerror = stream->m_syncError.Get(error, timeout);
@@ -101,7 +101,7 @@ index 9f9a4c0..8c9e64a 100644
  
    if (newerror && stream->m_lateStartHandedOver)
    {
-@@ -2688,11 +2708,13 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2705,11 +2725,13 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
              ret->pkt->pause_burst_ms = stream->m_format.m_streamInfo.GetDuration();
  
            stream->m_syncError.Correction(-ret->pkt->pause_burst_ms);
@@ -115,7 +115,7 @@ index 9f9a4c0..8c9e64a 100644
            error -= framesToDelay*1000/ret->pkt->config.sample_rate;
            for(int i=0; i<ret->pkt->planes; i++)
            {
-@@ -2726,6 +2748,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2743,6 +2765,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
          if (-error > stream->m_format.m_streamInfo.GetDuration() / 2)
          {
            stream->m_syncError.Correction(stream->m_format.m_streamInfo.GetDuration());
@@ -123,7 +123,7 @@ index 9f9a4c0..8c9e64a 100644
            error += stream->m_format.m_streamInfo.GetDuration();
            buf->pkt->nb_samples = 0;
          }
-@@ -2740,6 +2763,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2757,6 +2780,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
          }
          buf->pkt->nb_samples -= framesToSkip;
          stream->m_syncError.Correction((double)framesToSkip * 1000 / buf->pkt->config.sample_rate);
@@ -131,7 +131,7 @@ index 9f9a4c0..8c9e64a 100644
          error += (double)framesToSkip * 1000 / buf->pkt->config.sample_rate;
        }
        CLog::Log(LOGDEBUG, LOGAUDIO, "ActiveAE::SyncStream - skip frames:{:d} error {:.0f}ms", framesToSkip, error);
-@@ -2751,6 +2775,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2768,6 +2792,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
        {
          stream->m_syncState = CAESyncInfo::AESyncState::SYNC_MUTE;
          stream->m_syncError.Flush(100ms);
@@ -139,7 +139,7 @@ index 9f9a4c0..8c9e64a 100644
          CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error {:f}, last average error: {:f}",
                    error, stream->m_lastSyncError);
          stream->m_lastSyncError = error;
-@@ -2759,6 +2784,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2776,6 +2801,7 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
        {
          stream->m_syncState = CAESyncInfo::AESyncState::SYNC_INSYNC;
          stream->m_syncError.Flush(1000ms);
@@ -147,7 +147,7 @@ index 9f9a4c0..8c9e64a 100644
          stream->m_resampleIntegral = 0;
          stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
          CLog::Log(LOGDEBUG, "ActiveAE::SyncStream - average error {:f} below threshold of {:f}",
-@@ -2784,7 +2810,10 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2801,7 +2827,10 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
      stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
    }
  
@@ -160,7 +160,7 @@ index 9f9a4c0..8c9e64a 100644
    return ret;
  }
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
-index b57b849..ddfea7e 100644
+index 405ff45c04..8f822646e3 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 @@ -223,6 +223,8 @@ protected:
@@ -173,7 +173,7 @@ index b57b849..ddfea7e 100644
      CAESyncInfo::AESyncState m_syncState;
    };
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
-index e0771bc..8e5adcb 100644
+index e0771bc2bc..8e5adcbd96 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
 @@ -39,6 +39,7 @@ public:
@@ -243,7 +243,7 @@ index e0771bc..8e5adcb 100644
    CAESyncInfo::AESyncState m_syncState;
    // Whether late audio was left to the player's clock and no error was averaged since
 diff --git a/xbmc/cores/AudioEngine/Interfaces/AEStream.h b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
-index c0f20f6..741c09b 100644
+index c0f20f68bc..741c09b362 100644
 --- a/xbmc/cores/AudioEngine/Interfaces/AEStream.h
 +++ b/xbmc/cores/AudioEngine/Interfaces/AEStream.h
 @@ -44,6 +44,17 @@ public:
@@ -265,10 +265,10 @@ index c0f20f6..741c09b 100644
  
  /**
 diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
-index 982525d..d6d5190 100644
+index b38d13ab55..34fb277444 100644
 --- a/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
 +++ b/xbmc/cores/VideoPlayer/AudioSinkAE.cpp
-@@ -92,6 +92,13 @@ void CAudioSinkAE::Destroy(bool finish)
+@@ -90,6 +90,13 @@ void CAudioSinkAE::Destroy(bool finish)
    m_bPassthrough = false;
    m_bPaused = true;
    m_playingPts = DVD_NOPTS_VALUE;
@@ -282,7 +282,7 @@ index 982525d..d6d5190 100644
  }
  
  unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
-@@ -111,6 +118,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+@@ -109,6 +116,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
      {
        m_syncErrorTime = info.errortime;
        m_syncError = info.error / 1000 * DVD_TIME_BASE;
@@ -291,7 +291,7 @@ index 982525d..d6d5190 100644
        m_resampleRatio = info.rr;
      }
    }
-@@ -118,6 +127,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
+@@ -116,6 +125,8 @@ unsigned int CAudioSinkAE::AddPackets(const DVDAudioFrame &audioframe)
    {
      m_syncErrorTime = 0;
      m_syncError = 0.0;
@@ -300,7 +300,7 @@ index 982525d..d6d5190 100644
    }
  
    // Use wall-clock deadline independent of playback speed (fixes dimensional error
-@@ -231,6 +242,8 @@ void CAudioSinkAE::Flush()
+@@ -227,6 +238,8 @@ void CAudioSinkAE::Flush()
    }
    m_playingPts = DVD_NOPTS_VALUE;
    m_syncError = 0.0;
@@ -309,7 +309,7 @@ index 982525d..d6d5190 100644
    m_syncErrorTime = 0;
  }
  
-@@ -383,6 +396,9 @@ void CAudioSinkAE::DiscardSyncErrorWindow()
+@@ -309,6 +322,9 @@ double CAudioSinkAE::GetSyncError()
  void CAudioSinkAE::SetSyncErrorCorrection(double correction)
  {
    m_syncError += correction;
@@ -320,10 +320,10 @@ index 982525d..d6d5190 100644
  
  double CAudioSinkAE::GetResampleRatio()
 diff --git a/xbmc/cores/VideoPlayer/AudioSinkAE.h b/xbmc/cores/VideoPlayer/AudioSinkAE.h
-index 4ed2446..82ced52 100644
+index e2aff528aa..f28801d5fc 100644
 --- a/xbmc/cores/VideoPlayer/AudioSinkAE.h
 +++ b/xbmc/cores/VideoPlayer/AudioSinkAE.h
-@@ -47,6 +47,16 @@ public:
+@@ -46,6 +46,16 @@ public:
    double GetMaxDelay(); // returns total time of audio in AE for the stream
    double GetDelay(); // returns the time it takes to play a packet if we add one at this time
    double GetSyncError();
@@ -340,7 +340,7 @@ index 4ed2446..82ced52 100644
    void SetSyncErrorCorrection(double correction);
  
    /*!
-@@ -75,6 +85,8 @@ protected:
+@@ -68,6 +78,8 @@ protected:
    double m_playingPts;
    double m_timeOfPts;
    double m_syncError;
@@ -350,7 +350,7 @@ index 4ed2446..82ced52 100644
    double m_resampleRatio = 0.0; // invalid
    CCriticalSection m_critSection;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 4030337..73dab15 100644
+index 6d47a3f4f1..890d9edd94 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -3276,7 +3276,8 @@ void CAMLCodec::LatencyTick(uint64_t omxPts)
@@ -364,20 +364,10 @@ index 4030337..73dab15 100644
  
  void CAMLCodec::GenlockTick(uint64_t omxPts)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-index 0a9e535..1942583 100644
+index 0a9e535393..c8f3346224 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.cpp
-@@ -100,6 +100,9 @@ void CAMLLatency::Rearm()
-   m_pollValid = false;
-   m_reports = 0;
-   m_alignSum = 0.0;
-+  m_audioReports = 0;
-+  m_audioSum = 0.0;
-+  m_leadSum = 0.0;
-   m_cadenceSeq = 0;
-   m_ratioIsOne = false;
-   m_classArmed = false;
-@@ -448,7 +451,7 @@ void CAMLLatency::Poll()
+@@ -448,7 +448,7 @@ void CAMLLatency::Poll()
    m_haveShown = true;
  }
  
@@ -386,77 +376,8 @@ index 0a9e535..1942583 100644
  {
    if (!m_pollValid || m_period <= 0.0)
      return;
-@@ -528,6 +531,24 @@ void CAMLLatency::Update(CDVDClock& clock, uint64_t ptsUs, double fps)
-     m_alignSum += alignment;
-     ++m_reports;
- 
-+    // Sampled here rather than on every frame so the two summaries cover the
-+    // same refreshes and can be subtracted. The reading behind it only changes
-+    // about once a second - ActiveAE averages over that interval - so this is a
-+    // time weighting of those, and the spread is theirs, not this loop's.
-+    if (audioSyncError != DVD_NOPTS_VALUE)
-+    {
-+      if (m_audioReports == 0)
-+        m_audioMin = m_audioMax = audioSyncError;
-+      else
-+      {
-+        m_audioMin = std::min(m_audioMin, audioSyncError);
-+        m_audioMax = std::max(m_audioMax, audioSyncError);
-+      }
-+      m_audioSum += audioSyncError;
-+      m_leadSum += audioSyncError + alignment;
-+      ++m_audioReports;
-+    }
-+
-     if (absolute - m_since >= TIME_BETWEEN_REPORTS)
-     {
-       const double mean = m_alignSum / m_reports;
-@@ -539,6 +560,33 @@ void CAMLLatency::Update(CDVDClock& clock, uint64_t ptsUs, double fps)
-                     ? static_cast<double>(m_polls) / static_cast<double>(m_cadenceRefreshes)
-                     : 0.0);
- 
-+      // The picture's own figure says nothing about lip sync on its own - the
-+      // sound is left alone by ActiveAE once it is within 30ms and answered
-+      // after that by stepping the master clock, not the audio, and only past a
-+      // 50ms band - so the other half is said beside it, in the same units and
-+      // over the same window. Signs are opposite at source and reconciled here: the
-+      // alignment is how late the picture was, the audio error is how early the
-+      // sound was, so the lead is their sum. Said even when there is nothing to
-+      // say, because a line that goes missing reads as a clean sheet.
-+      if (m_audioReports > 0)
-+      {
-+        // The picture term is restated over the frames the audio was measured
-+        // on, not the whole window: the line above averages every frame, and
-+        // where the two counts differ - any window holding a start, a seek or a
-+        // track change - the three numbers would not add up and the report
-+        // would read as broken.
-+        CLog::Log(LOGDEBUG, LOGVIDEO,
-+                  "CAMLLatency: audio {:+.2f}ms [{:+.2f}..{:+.2f}] over {} frames, "
-+                  "picture {:+.2f}ms over those, {:+.2f}ms ahead at the connector",
-+                  m_audioSum / m_audioReports / 1000.0, m_audioMin / 1000.0, m_audioMax / 1000.0,
-+                  m_audioReports, (m_leadSum - m_audioSum) / m_audioReports / 1000.0,
-+                  m_leadSum / m_audioReports / 1000.0);
-+      }
-+      else
-+      {
-+        CLog::Log(LOGDEBUG, LOGVIDEO, "CAMLLatency: audio not measured");
-+      }
-+
-       // The span comes first because the faults mean nothing without it: a
-       // report that checked no refreshes has to read as exactly that, and not
-       // as a clean run.
-@@ -689,6 +737,9 @@ void CAMLLatency::Update(CDVDClock& clock, uint64_t ptsUs, double fps)
- 
-       m_reports = 0;
-       m_alignSum = 0.0;
-+      m_audioReports = 0;
-+      m_audioSum = 0.0;
-+      m_leadSum = 0.0;
-       m_polls = 0;
-       m_cadenceRefreshes = 0;
-     }
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
-index 8784594..aad2d1d 100644
+index 8784594ac9..c763ff7049 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLLatency.h
 @@ -81,7 +81,9 @@ public:
@@ -470,30 +391,8 @@ index 8784594..aad2d1d 100644
  
    //! \brief Re-arm the matcher. A seek moves which frame is on screen, not the
    //! path it travels, so the measured answer still stands.
-@@ -213,5 +215,21 @@ private:
-   double m_alignSum{0.0};
-   double m_alignMin{0.0};
-   double m_alignMax{0.0};
-+
-+  //! \brief Where the audio landed over the same window. The alignment above is
-+  //! the picture's answer to "did this land when its timestamp said"; this is
-+  //! the sound's, read from the player rather than measured here, and the two
-+  //! together are the A/V offset. Sampled on the frames the alignment is taken
-+  //! on, so both cover the same refreshes. Read by the AML latency work.
-+  unsigned int m_audioReports{0};
-+  double m_audioSum{0.0};
-+  double m_audioMin{0.0};
-+  double m_audioMax{0.0};
-+
-+  //! \brief The two summed frame by frame, so the lead is a mean of differences
-+  //! taken together rather than a difference of two means over windows that need
-+  //! not be the same. They part company whenever the audio arrives late or stops
-+  //! early, which is every window holding a start, a seek or a track change.
-+  double m_leadSum{0.0};
- };
- 
 diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp b/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
-index 48ac1d3..64c5138 100644
+index 48ac1d3a47..64c5138710 100644
 --- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
 +++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.cpp
 @@ -436,6 +436,7 @@ void CProcessInfo::ResetAudioCodecInfo()
@@ -505,7 +404,7 @@ index 48ac1d3..64c5138 100644
    if (m_dataCache)
    {
 diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
-index 76a1e4c..1ce5323 100644
+index 76a1e4c457..1ce5323c46 100644
 --- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
 +++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
 @@ -9,6 +9,7 @@
@@ -540,7 +439,7 @@ index 76a1e4c..1ce5323 100644
  
    // player subtitle info
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
-index 7006c12..da6a0d3 100644
+index 6780b8476a..e704200b8e 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
 @@ -163,6 +163,10 @@ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
@@ -554,7 +453,7 @@ index 7006c12..da6a0d3 100644
    // destroy audio device
    CLog::Log(LOGINFO, "Closing audio device");
    if (bWait)
-@@ -366,6 +370,10 @@ void CVideoPlayerAudio::Process()
+@@ -310,6 +314,10 @@ void CVideoPlayerAudio::Process()
          {
            CLog::Log(LOGINFO, "CVideoPlayerAudio::Process - stream stalled");
            m_stalled = true;
@@ -565,7 +464,7 @@ index 7006c12..da6a0d3 100644
          }
        }
        if (timeout == 0ms)
-@@ -490,6 +498,10 @@ void CVideoPlayerAudio::Process()
+@@ -352,6 +360,10 @@ void CVideoPlayerAudio::Process()
        m_audioClock = 0;
        audioframe.nb_frames = 0;
        m_syncState = IDVDStreamPlayer::SYNC_STARTING;
@@ -576,7 +475,7 @@ index 7006c12..da6a0d3 100644
      }
      else if (pMsg->IsType(CDVDMsg::GENERAL_FLUSH))
      {
-@@ -499,6 +511,10 @@ void CVideoPlayerAudio::Process()
+@@ -360,6 +372,10 @@ void CVideoPlayerAudio::Process()
        m_stalled = true;
        m_audioClock = 0;
        audioframe.nb_frames = 0;
@@ -587,7 +486,7 @@ index 7006c12..da6a0d3 100644
  
        if (sync)
        {
-@@ -705,6 +721,16 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+@@ -541,6 +557,16 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
      audioframe.hasDownmix = true;
    }
  

@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sat, 14 Nov 2026 04:15:22 -0500
+Subject: [PATCH] Blu-ray 3D: a film opened over another keeps its second view
+
+A 3D Blu-ray opened while another film was playing sometimes played in
+2D: its streams were opened twice within a few milliseconds and the
+picture came out as plain H.264, the display staying 2D.
+
+When the player sets the video stream up it asks the video stream
+player whether its codec decodes the second view, and turns the
+extension off for the whole disc if not. The answer came from the
+video thread's codec pointer, which the player thread read while the
+video thread, still running from the film before, was handing the new
+codec over: it empties the pointer first and closes the old decoder,
+so a read meanwhile found no codec and said no. The extension was
+turned off without a word, the stream was set up again for the base
+view alone, and the player opened every stream again for that setup.
+
+The video stream player now answers for the codec its OpenStream has
+just created, which is the one the video thread takes over (no codec
+reconfigures an old instance in its place), and says no once its
+stream is closed.
+
+Measured on the box, a 3D disc opened over a playing film, before /
+after: 4 of 105 in 2D (3 of 35 over another 3D disc), each with the
+codec pointer found empty / 0 of 75. With the handover held 200 ms and
+the question asked 50 ms late (test build only): 15 of 15 / 0 of 24.
+Start-to-settled times unchanged (2.81-2.92 / 2.78 s for a 3D disc
+opened over a film); a disc whose second view cannot be read still
+plays its base view (18_31).
+
+Shared code, unavoidable: the question is asked by CVideoPlayer of
+CVideoPlayerVideo and the race is between their two threads; no AML
+file takes part in it.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+index 6e45b28..5f02128 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.cpp
+@@ -145,6 +145,8 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
+       CLog::Log(LOGINFO, "CVideoPlayerVideo::OpenStream - could not open video codec");
+     }
+ 
++    // the video thread takes the codec over later, closing the one playing first
++    m_supportsExtention = codec && codec->SupportsExtention();
+     SendMessage(std::make_shared<CDVDMsgVideoCodecChange>(hint, std::move(codec)), 0);
+   }
+   else
+@@ -159,6 +161,7 @@ bool CVideoPlayerVideo::OpenStream(CDVDStreamInfo hint)
+       return false;
+     }
+ 
++    m_supportsExtention = codec->SupportsExtention();
+     OpenStream(hint, std::move(codec));
+     CLog::Log(LOGINFO, "Creating video thread");
+     m_messageQueue.Init();
+@@ -272,6 +275,7 @@ void CVideoPlayerVideo::CloseStream(bool bWaitForBuffers)
+   m_messageQueue.End();
+ 
+   CLog::Log(LOGINFO, "deleting video codec");
++  m_supportsExtention = false;
+   m_pVideoCodec.reset();
+ 
+   if (m_picture.videoBuffer)
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+index 9b5215f..2d3d4ca 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerVideo.h
+@@ -74,7 +74,9 @@ public:
+   std::string GetPlayerInfo() override;
+   int GetVideoBitrate() override;
+   void SetSpeed(int iSpeed) override;
+-  bool SupportsExtention() const override { return m_pVideoCodec && m_pVideoCodec->SupportsExtention(); }
++  //! the codec the last OpenStream created decodes a Blu-ray's second view, read before the video
++  //! thread has taken that codec over
++  bool SupportsExtention() const override { return m_supportsExtention; }
+ 
+   int  GetDataLevel() const { return m_messageQueue.GetLevel(true); }
+   void SetMaxDataSize(int iMaxDataSize) { m_messageQueue.SetMaxDataSize(iMaxDataSize); }
+@@ -152,6 +154,7 @@ protected:
+   CDVDMessageQueue& m_messageParent;
+   CDVDStreamInfo m_hints;
+   std::unique_ptr<CDVDVideoCodec> m_pVideoCodec;
++  std::atomic<bool> m_supportsExtention{false};
+   CPtsTracker m_ptsTracker;
+   std::list<DVDMessageListItem> m_packets;
+   CDroppingStats m_droppingStats;

@@ -37,7 +37,20 @@ itself. That needs no mocking framework and no production change.
 
 `tests/check-patch-stack.py` applies each package's patch stack to its pinned
 source - kodi, common_drivers, media_modules-aml, gpu-aml, bluez and
-CoreELEC-settings - and reports which apply.
+CoreELEC-settings - and reports which apply. A stack does not stop at its
+first failure: every patch that does not apply is listed, as a CONFLICT (not
+even at fuzz 3), FUZZ-ONLY (fits at fuzz 3, not at our zero) or UPSTREAM-HAS
+(applies in reverse). `--yacer <branch>` checks another branch's patches,
+`--coreelec <tree or commit>` another CoreELEC, and `--since <tree, commit or
+pin>` names the upstream commits behind each failure: those between the two
+source pins that touch the failing file, the ones whose removed lines meet a
+failing hunk first. CoreELEC/xbmc is rebased, so commits are paired by
+subject, and a rebased one is named only when its change differs from its old
+twin's. The daily upstream sync runs it for every branch in
+`YACER_CHECK_BRANCHES` (or `main`) against the upstream tip:
+
+    python3 tests/check-patch-stack.py --yacer integ/b21 \
+        --coreelec <tip sha> --since pin --git kodi=../xbmc
 
 `scripts/yacer-reanchor.py` carries the stacks to a newer upstream when they
 stop applying: per package, a git repository with one commit per patch, rebased

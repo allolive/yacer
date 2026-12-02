@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 23 Nov 2026 12:00:00 +0100
+Subject: [PATCH] AESinkFactory: a renderer takes the bitstreams it decodes
+
+A device can be a renderer rather than a way to a receiver: it decodes some
+bitstreams itself. The passthrough settings describe what a receiver behind
+the output is sent, so they do not apply to what such a device decodes. Let a
+sink driver say which bitstreams a device decodes now, and move a count when
+that changes:
+
+- CActiveAE::SupportsRaw takes a bitstream the passthrough device decodes
+  whatever the passthrough settings say, and refuses one a rendering device
+  does not decode (Kodi decodes it, the renderer takes the PCM). With no
+  renderer rendering, everything is decided as before.
+- CVideoPlayerAudio checks again whether its stream should pass through when
+  the count moves, as it does after a display reset: the codec switches, the
+  sink drains and opens again in the other format.
+
+Shared code because the decision is ActiveAE's and the switch the audio
+player's; neither has a platform hook. Drivers that set neither function
+change nothing.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/xbmc/cores/AudioEngine/AESinkFactory.cpp b/xbmc/cores/AudioEngine/AESinkFactory.cpp
+index f1ef4554f7..63be141a30 100644
+--- a/xbmc/cores/AudioEngine/AESinkFactory.cpp
++++ b/xbmc/cores/AudioEngine/AESinkFactory.cpp
+@@ -129,3 +129,25 @@ void CAESinkFactory::Cleanup()
+       reg.second.cleanupFunc();
+   }
+ }
++
++RendererTake CAESinkFactory::RendererDecodes(const std::string& device, const AEAudioFormat& format)
++{
++  const AESinkDevice dev = ParseDevice(device);
++  for (const auto& reg : m_AESinkRegEntry)
++  {
++    if (reg.second.rendererDecodesFunc && StringUtils::EqualsNoCase(dev.driver, reg.second.sinkName))
++      return reg.second.rendererDecodesFunc(dev.name, format);
++  }
++  return RendererTake::NONE;
++}
++
++unsigned int CAESinkFactory::RendererGeneration()
++{
++  unsigned int generation = 0;
++  for (const auto& reg : m_AESinkRegEntry)
++  {
++    if (reg.second.rendererGenerationFunc)
++      generation += reg.second.rendererGenerationFunc();
++  }
++  return generation;
++}
+diff --git a/xbmc/cores/AudioEngine/AESinkFactory.h b/xbmc/cores/AudioEngine/AESinkFactory.h
+index 888647df2a..d623fb195a 100644
+--- a/xbmc/cores/AudioEngine/AESinkFactory.h
++++ b/xbmc/cores/AudioEngine/AESinkFactory.h
+@@ -33,6 +33,19 @@ using CreateSink =
+     std::function<std::unique_ptr<IAESink>(std::string& device, AEAudioFormat& desiredFormat)>;
+ using Enumerate = std::function<void(AEDeviceInfoList& list, bool force)>;
+ using Cleanup = std::function<void()>;
++//! A device that decodes some bitstreams itself - a renderer, not a receiver -
++//! says what it does with one now, and moves a count whenever that changes:
++//! not rendering (Kodi's settings decide), decodes it (passed through), or
++//! renders but not this one (Kodi decodes it: the renderer takes the PCM).
++enum class RendererTake
++{
++  NONE = 0,
++  DECODES = 1,
++  REFUSES = 2,
++};
++using RendererDecodes =
++    std::function<RendererTake(const std::string& device, const AEAudioFormat& format)>;
++using RendererGeneration = std::function<unsigned int()>;
+ 
+ struct AESinkRegEntry
+ {
+@@ -40,6 +53,8 @@ struct AESinkRegEntry
+   CreateSink createFunc;
+   Enumerate enumerateFunc;
+   Cleanup cleanupFunc;
++  RendererDecodes rendererDecodesFunc;
++  RendererGeneration rendererGenerationFunc;
+ };
+ 
+ struct AESinkDevice
+@@ -66,6 +81,13 @@ public:
+   static void EnumerateEx(std::vector<AESinkInfo>& list, bool force, const std::string& driver);
+   static void Cleanup();
+ 
++  //! \brief What the device does with this bitstream now: the passthrough
++  //! settings describe what a receiver is sent; a renderer takes the
++  //! bitstreams it decodes whatever they say, and the PCM of the others.
++  static RendererTake RendererDecodes(const std::string& device, const AEAudioFormat& format);
++  //! \brief Moves whenever what a renderer decodes changes.
++  static unsigned int RendererGeneration();
++
+ protected:
+   static std::map<std::string, AESinkRegEntry> m_AESinkRegEntry;
+ };
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index a516cfa1fa..fb0eb4971c 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -3166,6 +3166,16 @@ bool CActiveAE::SupportsFormat(AEAudioFormat &format, std::string *device)
+ 
+ bool CActiveAE::SupportsRaw(AEAudioFormat &format)
+ {
++  // a device that decodes the bitstream itself takes it whatever the settings
++  // below say: they describe what a receiver behind the output is sent; one
++  // that renders but does not decode it takes its PCM
++  const std::string passthroughDevice = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGHDEVICE);
++  const RendererTake take = CAESinkFactory::RendererDecodes(passthroughDevice, format);
++  if (take == RendererTake::DECODES && m_sink.SupportsFormat(passthroughDevice, format))
++    return true;
++  if (take == RendererTake::REFUSES)
++    return false;
++
+   // check if passthrough is enabled
+   if (!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_AUDIOOUTPUT_PASSTHROUGH))
+     return false;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index bdddc2c457..762abab8a9 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -11,6 +11,7 @@
+ #include "DVDCodecs/Audio/DVDAudioCodec.h"
+ #include "DVDCodecs/DVDFactoryCodec.h"
+ #include "ServiceBroker.h"
++#include "cores/AudioEngine/AESinkFactory.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
+ #include "cores/VideoPlayer/Interface/DemuxPacket.h"
+@@ -141,6 +142,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+   CLog::Log(LOGINFO, "Finding audio codec for: {}", hints.codec);
+   bool allowpassthrough = !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_VIDEOPLAYER_USEDISPLAYASCLOCK);
+ 
++  m_rendererGenChosen = AE::CAESinkFactory::RendererGeneration();
+   CAEStreamInfo::DataType streamType =
+       m_audioSink.GetPassthroughStreamType(hints.codec, hints.samplerate, hints.profile);
+   std::unique_ptr<CDVDAudioCodec> codec = CDVDFactoryCodec::CreateAudioCodec(
+@@ -166,6 +168,7 @@ bool CVideoPlayerAudio::OpenStream(CDVDStreamInfo hints)
+ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAudioCodec> codec)
+ {
+   m_pAudioCodec = std::move(codec);
++  m_rendererGen = m_rendererGenChosen;
+ 
+ 
+   /* store our stream hints */
+@@ -575,10 +578,12 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       }
+     }
+ 
+-    // Display reset event has occurred
+-    // See if we should enable passthrough
+-    if (m_displayReset)
++    // Display reset event has occurred, or the output's renderer took or gave
++    // up formats: see if we should enable passthrough
++    const unsigned int rendererGen = AE::CAESinkFactory::RendererGeneration();
++    if (m_displayReset || rendererGen != m_rendererGen)
+     {
++      m_rendererGen = rendererGen;
+       if (SwitchCodecIfNeeded())
+       {
+         audioframe.nb_frames = 0;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index b81fde92b8..ff97b87943 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -18,6 +18,7 @@
+ #include "threads/Thread.h"
+ #include "utils/BitstreamStats.h"
+ 
++#include <atomic>
+ #include <list>
+ #include <mutex>
+ #include <utility>
+@@ -129,6 +130,9 @@ protected:
+   SInfo            m_info;
+ 
+   bool m_displayReset = false;
++  // what the output's renderer decodes, when the codec was chosen
++  std::atomic<unsigned int> m_rendererGenChosen{0};
++  unsigned int m_rendererGen = 0;
+   unsigned int m_disconAdjustTimeMs = 50; // maximum sync-off before adjusting
+   int m_disconAdjustCounter = 0;
+ };
