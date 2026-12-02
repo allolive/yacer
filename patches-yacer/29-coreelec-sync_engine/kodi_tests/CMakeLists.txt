@@ -127,3 +127,25 @@ yacer_add_test(
   INCLUDES ${YACER_SHIMS} ${KODI_SOURCE}/xbmc/platform/posix
   DEFINES KODI_SOURCE_DIR="${KODI_SOURCE}"
 )
+
+# A buffering hold mid-film ends on the display's grid: SetCaching, extracted
+# unchanged from the patched tree, through the source underrun hold's states
+# against a stand-in clock and platform; the picture keeps its phase against
+# the display's refresh across each hold the box measured, and nothing asks for
+# the engine's lead-in. The grid instant and the wait are AMLSyncEngine.cpp's.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${KODI_SOURCE}/xbmc/cores/VideoPlayer/VideoPlayer.cpp"
+  "${KODI_SOURCE}/xbmc/cores/VideoPlayer/VideoPlayer.h"
+  "${CMAKE_SOURCE_DIR}/videoplayer_caching_sections.py")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/videoplayer_caching_sections.py"
+  "${KODI_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/caching"
+  COMMAND_ERROR_IS_FATAL ANY)
+yacer_add_test(
+  NAME CachingResume
+  STANDARD 20
+  SOURCES TestCachingResume.cpp
+  KODI_SOURCES xbmc/utils/AMLSyncEngine.cpp
+  INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}/caching
+  LIBRARIES pthread
+)

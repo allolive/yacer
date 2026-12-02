@@ -143,6 +143,21 @@ only what the engine cannot learn from the stream itself:
   film its 5.1, Off gets the receiver the setting's layout again. With
   no renderer, nothing changes. Shared code: the layout is ActiveAE's
   decision, the reopen its caps change handler's.
+- **23** a buffering hold mid-film ends on the display's grid: the source
+  underrun hold (`02-kodi-nfs_stall` 06), or any buffering that stopped
+  the running clock, restarted it at the instant the cache came back, off
+  the display's grid, and the picture moved against the clock by the
+  hold's length modulo the refresh (box 12-02: +17.1 to -12.5 ms at seven
+  holds, the trim then taking minutes at 50 ppm). Its end on
+  CACHESTATE_PLAY is now held, the clock still stopped, to the first grid
+  instant at which the picture keeps its phase (16's grid, at most one
+  refresh, slept to its last millisecond and read the rest of the way),
+  and the AML codec writes the restart to the page at that instant, so the
+  engine releases the sound there and not when the video thread's SetSpeed
+  publishes (0.3 to 6.0 ms later on the box). No lead-in, nothing played
+  again. A flush, a start, a seek, the end or a stream closing ask
+  nothing. Shared code: one CProcessInfo accessor, asked in SetCaching
+  right before the player restarts the clock.
 
 What the engine side provides: the "Audio Codec" control on the YSE card, and
 `/run/yse/renderer` (`magic 0x31525359 "YSR1"`, `proto 1`, `generation`,

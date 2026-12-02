@@ -1,0 +1,262 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 10:00:00 -0500
+Subject: [PATCH] VideoPlayer: a buffering hold mid-film ends on the display's
+ grid
+
+The source underrun hold (02_06) stops the clock, the sound and the
+picture, and its end started the clock again at once, at whatever
+instant the cache came back. That instant is off the display's refresh
+grid, and the picture can only move by whole refreshes, so every frame
+after it landed against the clock by the hold's length modulo the
+refresh. The sound restarts with the clock, so it is the picture that
+moved against it. Box, 12-02 (2160p23.976, Virtual Sound on the
+renderer route): seven holds of 554 to 1663 ms in ten minutes moved the
+picture's residual by +17.1, -9.9, +13.4, -6.2, -12.5, +5.1 and +11.1
+ms, each within 0.75 ms of the hold's length taken to the nearest whole
+refresh. The engine saw a step with no generation each time, and the
+clock trim took it back at 50 ppm over minutes: picture and sound up to
+11 ms apart meanwhile.
+
+A buffering hold that stopped the running clock mid-film (CACHESTATE_FULL
+entered from playing, not through a flush) now ends on CACHESTATE_PLAY
+held to the display's grid: right before the restart the player asks
+the platform (CProcessInfo::WaitForGridResume), which keeps it there,
+the clock still stopped, until the first instant at which the clock
+reading where it stopped puts the picture at the phase it had (the AML
+codec: the genlock's phase for the clock where it stopped and the frame
+last presented, as 29_16 takes it; at most one refresh). The clock, the
+sound and the picture then start together on that instant. Nothing is
+played again (no lead-in, unlike an un-pause), nothing is inserted:
+the only addition is under one refresh more of the pause itself. The
+wait sleeps on CLOCK_MONOTONIC to a millisecond before the instant and
+reads CLOCK_MONOTONIC_RAW the rest of the way, so the restart is not left
+to when the scheduler wakes the thread and no core is held for the
+refresh.
+
+The engine released the sound when the page said the clock ran again,
+and the page said so from CAMLCodec::SetSpeed on the video thread: 0.3
+to 6.0 ms after the player's restart on the box (the engine's hold
+length against the pause in the clock's own mapping, at the same seven
+holds). The AML codec now writes the restart to the page itself at the
+instant it ends the wait, with the clock reading where it stopped, so
+the sound restarts on the same instant as the clock.
+
+A flush, a start, a seek, the end or a stream closing are no resume and
+ask nothing. Without a phase (no frame presented yet, no display rate)
+the clock starts at once, as before.
+
+Shared code, unavoidable: only the player restarts the master clock, in
+SetCaching. The touch is one generic CProcessInfo accessor (as 29_15's)
+asked right before that restart, and the hold's own flag; the grid, the
+wait and the page are AML code.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 977121b..69a82eb 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2399,6 +2399,31 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         }
+         return AMLSyncEngine::TimedUnpause(grid, period);
+       });
++  // buffering mid-film ends on the display's grid, with nothing played again: the
++  // clock stays stopped until the instant at which its restart puts the picture
++  // at the phase it had, then the page says the clock reads where it stopped
++  // there, so the engine releases the sound on that instant and not when the
++  // video thread gets to SetSpeed (0.3 to 6.0 ms later on the box)
++  m_processInfo.SetGridResume(
++      [this]
++      {
++        const double rate = static_cast<double>(aml_resolution_rate());
++        const double pts = m_presentedPts.load(std::memory_order_relaxed);
++        CDVDClock* clock = m_clock;
++        if (!clock || rate <= 0.0 || pts == DVD_NOPTS_VALUE)
++          return;
++        const double stoppedAt = clock->GetClock();
++        const int64_t now = AMLSyncEngine::RawNowNs();
++        const auto phase =
++            CAMLGenlock::Phase(rate, stoppedAt, m_processInfo, m_hints.hdrType, pts);
++        if (!phase)
++          return;
++        const int64_t at = AMLSyncEngine::NextGridNs(AMLSyncEngine::StartGridNs(now, *phase),
++                                                     std::llround(1e9 / rate), now);
++        const int64_t restart = AMLSyncEngine::WaitForRawNs(at);
++        AMLSyncEngine::CPageWriter::GetInstance().ClockChanged(std::llround(stoppedAt), restart,
++                                                               clock->GetClockSpeed());
++      });
+ }
+ 
+ 
+@@ -2406,6 +2431,7 @@ CAMLCodec::~CAMLCodec()
+ {
+   m_processInfo.SetPresentationPhase(nullptr);
+   m_processInfo.SetTimedResume(nullptr);
++  m_processInfo.SetGridResume(nullptr);
+   delete am_private;
+   am_private = NULL;
+   delete m_dll, m_dll = NULL;
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+index b576520..d6e09eb 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+@@ -153,6 +153,23 @@ public:
+     return m_timedResume();
+   }
+ 
++  // Leaving buffering that stopped the clock mid-film, a platform whose picture
++  // lands on a display's refresh grid holds the player, the clock still stopped,
++  // until restarting it keeps the picture's phase against that grid. Called on
++  // the player's thread right before the restart; it waits at most one refresh.
++  using GridResume = std::function<void()>;
++  void SetGridResume(GridResume resume)
++  {
++    std::unique_lock lock(m_gridResumeLock);
++    m_gridResume = std::move(resume);
++  }
++  void WaitForGridResume() const
++  {
++    std::unique_lock lock(m_gridResumeLock);
++    if (m_gridResume)
++      m_gridResume();
++  }
++
+   virtual bool AllowDTSHDDecode();
+   virtual bool WantsRawPassthrough() { return false; }
+ 
+@@ -257,6 +274,8 @@ protected:
+   PresentationPhase m_presentationPhase;
+   mutable std::mutex m_timedResumeLock;
+   TimedResume m_timedResume;
++  mutable std::mutex m_gridResumeLock;
++  GridResume m_gridResume;
+   static std::mutex& AudioFlushLock()
+   {
+     static std::mutex lock;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index f593372..014214b 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -4388,6 +4388,7 @@ void CVideoPlayer::SetCaching(ECacheState state)
+   if (state == CACHESTATE_DONE || state == CACHESTATE_FULL || state == CACHESTATE_FLUSH)
+     m_srcUnderrunResuming = false;
+ 
++  const bool flush = state == CACHESTATE_FLUSH;
+   if(state == CACHESTATE_FLUSH)
+   {
+     CacheInfo cache = GetCachingTimes();
+@@ -4405,6 +4406,17 @@ void CVideoPlayer::SetCaching(ECacheState state)
+   if(m_caching == state)
+     return;
+ 
++  // Buffering that stops the running clock mid-film ends on CACHESTATE_PLAY,
++  // through CACHESTATE_INIT. A flush, a start or a seek set the clock on their
++  // sync instead, and the other ways to CACHESTATE_DONE (the end, a stream
++  // closing) are no resume.
++  if (flush)
++    m_cachingStoppedClock = false;
++  else if (state == CACHESTATE_FULL)
++    m_cachingStoppedClock = m_caching == CACHESTATE_DONE || m_caching == CACHESTATE_PLAY;
++  else if (state == CACHESTATE_DONE || (state == CACHESTATE_INIT && m_caching != CACHESTATE_FULL))
++    m_cachingStoppedClock = false;
++
+   CLog::Log(LOGDEBUG, LOGVIDEO, "CVideoPlayer::SetCaching - caching state {:d} clock:{:.3f} start pts:{:.3f}",
+     state, m_clock.GetClock() / 1000000.0,
+     m_CurrentVideo.starttime == DVD_NOPTS_VALUE ? -1.0 : m_CurrentVideo.starttime / 1000000.0);
+@@ -4423,6 +4435,14 @@ void CVideoPlayer::SetCaching(ECacheState state)
+   if (state == CACHESTATE_PLAY ||
+      (state == CACHESTATE_DONE && m_caching != CACHESTATE_PLAY))
+   {
++    // Started at once, the clock moves every frame after it against the clock by
++    // the hold's length modulo the display's refresh, which the picture's
++    // placement (whole refreshes only) cannot take out. The platform holds the
++    // restart, the clock still stopped, until the grid instant (at most one
++    // refresh); the clock, the sound and the picture then start on it together.
++    if (std::exchange(m_cachingStoppedClock, false) && state == CACHESTATE_PLAY &&
++        m_playSpeed == DVD_PLAYSPEED_NORMAL)
++      m_processInfo->WaitForGridResume();
+     m_clock.SetSpeed(m_playSpeed);
+     m_VideoPlayerAudio->SetSpeed(m_playSpeed);
+     m_VideoPlayerVideo->SetSpeed(m_playSpeed);
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index a966d0a..bea62e5 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -611,6 +611,8 @@ protected:
+   XbmcThreads::EndTime<> m_cachingTimer;
+   bool m_srcUnderrunHold{false};
+   bool m_srcUnderrunResuming{false};
++  //! buffering stopped the running clock mid-film: it restarts on the display's grid
++  bool m_cachingStoppedClock{false};
+   CacheInfo m_srcCache{};
+   XbmcThreads::EndTime<> m_srcUnderrunCooldown;
+   XbmcThreads::EndTime<> m_srcUnderrunProbe;
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 1d4b46e..92fc1b7 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -722,6 +722,45 @@ int64_t StartGridNs(int64_t rawNowNs, double phaseUs)
+   return rawNowNs + std::llround(phaseUs * 1000.0);
+ }
+ 
++int64_t NextGridNs(int64_t gridNs, int64_t periodNs, int64_t nowNs)
++{
++  if (periodNs <= 0)
++    return nowNs;
++  // whole periods from the grid instant to now, rounded up (division truncates
++  // toward zero: up already when the grid instant is ahead)
++  const int64_t since = nowNs - gridNs;
++  int64_t k = since / periodNs;
++  if (k * periodNs < since)
++    ++k;
++  return gridNs + k * periodNs;
++}
++
++int64_t WaitForRawNs(int64_t atNs)
++{
++  // Asleep until a millisecond before the instant, on CLOCK_MONOTONIC (no sleep
++  // takes CLOCK_MONOTONIC_RAW; over a refresh the two part by nanoseconds), then
++  // the last stretch read on the raw clock: the precision of a spin without
++  // holding a core for the whole refresh.
++  constexpr int64_t SPIN_NS = 1'000'000;
++  int64_t now = RawNowNs();
++  if (atNs - now > SPIN_NS)
++  {
++    struct timespec mono{};
++    clock_gettime(CLOCK_MONOTONIC, &mono);
++    const int64_t wake =
++        static_cast<int64_t>(mono.tv_sec) * 1'000'000'000 + mono.tv_nsec + (atNs - now - SPIN_NS);
++    const struct timespec until{static_cast<time_t>(wake / 1'000'000'000),
++                                static_cast<long>(wake % 1'000'000'000)};
++    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, nullptr) == EINTR)
++    {
++    }
++    now = RawNowNs();
++  }
++  while (now < atNs)
++    now = RawNowNs();
++  return now;
++}
++
+ namespace
+ {
+ std::atomic<bool> engineStreamOpen{false};
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 560a4cd..a332dcf 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -470,4 +470,13 @@ std::optional<double> TimedUnpause(int64_t gridNs,
+ int64_t StartGridNs(int64_t rawNowNs, double phaseUs);
+ int64_t RawNowNs();
+ 
++//! \brief The first instant of the grid (\p gridNs and every whole \p periodNs from
++//! it, CLOCK_MONOTONIC_RAW) at or after \p nowNs: less than one period ahead.
++int64_t NextGridNs(int64_t gridNs, int64_t periodNs, int64_t nowNs);
++
++//! \brief Returns once CLOCK_MONOTONIC_RAW has reached \p atNs: asleep until a
++//! millisecond before it, then read without sleeping (a sleep wakes when the
++//! scheduler gets to it), so the instant is not left to the wake. The instant read.
++int64_t WaitForRawNs(int64_t atNs);
++
+ } // namespace AMLSyncEngine
