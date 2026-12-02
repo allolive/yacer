@@ -88,10 +88,10 @@ index 0000000..b5c7151
 +  bool m_usePictureCount{false};
 +};
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-index 84b4cd6..53240c0 100644
+index 8996f7c..bf48f76 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-@@ -504,6 +504,7 @@ void CDVDVideoCodecAmlogic::Close(void)
+@@ -542,6 +542,7 @@ void CDVDVideoCodecAmlogic::Close(void)
      m_Codec->CloseDecoder(), m_Codec = nullptr;
  
    m_videobuffer.iFlags = 0;
@@ -99,7 +99,7 @@ index 84b4cd6..53240c0 100644
  
    if (m_mpeg2_sequence)
      delete m_mpeg2_sequence, m_mpeg2_sequence = NULL;
-@@ -521,6 +522,8 @@ void CDVDVideoCodecAmlogic::Close(void)
+@@ -564,6 +565,8 @@ void CDVDVideoCodecAmlogic::Close(void)
  
  bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
  {
@@ -108,7 +108,7 @@ index 84b4cd6..53240c0 100644
    // Handle Input, add demuxer packet to input queue, we must accept it or
    // it will be discarded as VideoPlayerVideo has no concept of "try again".
  
-@@ -695,6 +698,10 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -780,6 +783,10 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
    {
      if (m_mvcOffsets)
        m_mvcOffsets->Commit(m_hints.ptsinvalid ? DVD_NOPTS_VALUE : packet.pts);
@@ -119,15 +119,15 @@ index 84b4cd6..53240c0 100644
  
      m_pendingMeta.Inherit(*m_lastMeta);
      // consecutive frames with equal values share one copy
-@@ -721,6 +728,7 @@ void CDVDVideoCodecAmlogic::Reset(void)
-     m_frameNumRewriter->ResetState();
+@@ -822,6 +829,7 @@ void CDVDVideoCodecAmlogic::Reset(void)
+     m_mvRewriter->ResetState();
    if (m_mvcOffsets)
      m_mvcOffsets->Reset();
 +  m_seekPreroll.Reset();
    m_metadataSequencer.Reset();
    m_pendingMeta = m_streamMeta;
    if (m_bitstream)
-@@ -762,6 +770,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+@@ -863,6 +871,11 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
                                                m_subtitlePlane)
                       : 0;
  
@@ -139,7 +139,7 @@ index 84b4cd6..53240c0 100644
      m_metadataSequencer.Consume(static_cast<double>(m_Codec->GetOMXPts()), m_frameMeta);
      pVideoPicture->videoBuffer = m_videoBufferPool->Get();
      static_cast<CAMLVideoBuffer*>(pVideoPicture->videoBuffer)->Set(this, m_Codec,
-@@ -799,10 +812,8 @@ void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
+@@ -900,10 +913,8 @@ void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
      CLog::Log(LOGDEBUG, LOGVIDEO, "{} {:x}->{:x}",  __func__, m_codecControlFlags, flags);
      m_codecControlFlags = flags;
  
@@ -153,7 +153,7 @@ index 84b4cd6..53240c0 100644
      if (m_Codec)
        m_Codec->SetDrain((flags & DVD_CODEC_CTRL_DRAIN) != 0);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-index b4fffc3..b985510 100644
+index 2a39c89..faebbb8 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 @@ -9,6 +9,7 @@
@@ -164,7 +164,7 @@ index b4fffc3..b985510 100644
  #include "DVDVideoCodec.h"
  #include "DVDStreamInfo.h"
  #include "threads/CriticalSection.h"
-@@ -131,6 +132,8 @@ private:
+@@ -139,6 +140,8 @@ private:
    bool m_stripHdr10Plus{false};
    bool m_dualLayer{false};
    int m_nalLengthSize{0};

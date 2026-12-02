@@ -18,13 +18,13 @@ Annex-B it does on exactly that test.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-index 3116579..b4fde8c 100644
+index edcf0a4..f47e441 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-@@ -359,15 +359,14 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+@@ -375,15 +375,14 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
        }
-       m_pFormatName = "am-h265";
        m_bitstream = new CBitstreamConverter();
+       m_bitstream->SetKeepHevcLayers(m_hevcMvPairDoubleWrite != 0);
 -      m_bitstream->Open(m_hints.codec, m_hints.extradata.GetData(), m_hints.extradata.GetSize(), true);
 +      // it opens on hvcC extradata only; the length-prefix size is read before the extradata
 +      // below becomes Annex-B, and stays 0 for Annex-B input

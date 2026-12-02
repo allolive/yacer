@@ -85,10 +85,10 @@ index b1a3c90..a7f7e0e 100644
  
  core_add_library(dvdvideocodecs)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-index b098c18..885fe9f 100644
+index 8e27d19..42d6f8c 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-@@ -1074,8 +1074,17 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+@@ -1175,8 +1175,17 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
      // none where the stream has no depth for the subtitle: the setting stands in
      pVideoPicture->m_3dSubtitleDepth.reset();
      if (m_mvcOffsets && m_subtitlePlane != CMVCOffsetMetadata::NO_PLANE)
@@ -109,7 +109,7 @@ index b098c18..885fe9f 100644
      if (m_seekPreroll.ShouldDrop(m_videobuffer.pts != DVD_NOPTS_VALUE
                                       ? std::optional<double>{m_videobuffer.pts}
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-index fdcaa38..f180d3b 100644
+index 2a7c7a3..eadf811 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 @@ -12,6 +12,7 @@
@@ -120,8 +120,8 @@ index fdcaa38..f180d3b 100644
  #include "DVDVideoCodec.h"
  #include "DVDStreamInfo.h"
  #include "threads/CriticalSection.h"
-@@ -135,6 +136,7 @@ protected:
-   std::vector<uint8_t> m_frameNumBuffer;
+@@ -143,6 +144,7 @@ protected:
+   bool m_mvStartRejected{false};
    std::unique_ptr<CMVCOffsetMetadata> m_mvcOffsets;
    int m_subtitlePlane{CMVCOffsetMetadata::NO_PLANE};
 +  CAMLSubtitleDepthRule m_subtitleDepthRule;

@@ -26,6 +26,10 @@ On kodi 326cbc50 it is also exclusive with the new "Tone map Dolby
 Vision/HDR to SDR" and "Tone map Dolby Vision to HDR" settings, and the
 conversion does not arm while either is stored on.
 
+On kodi 3d94e74e the SEI helper that removes the HDR10+ message returns
+whether it found one along with the stripped NAL; the stripped NAL is
+what is kept, as before.
+
 Co-authored-by: cpm-code <162544069+cpm-code@users.noreply.github.com>
 Co-authored-by: pannal <1359593+pannal@users.noreply.github.com>
 Co-authored-by: doppingkoala <doppingkoala@users.noreply.github.com>
@@ -1538,11 +1542,11 @@ index 0000000..bcc8600
 +    // must not keep the HDR10+ SEI even when its body was rejected.
 +    if (CHevcSei::FindHdr10PlusSeiMessage(clearBuf, messages))
 +    {
-+      auto stripped = CHevcSei::RemoveHdr10PlusFromSeiNalu(nal, nals[n].size);
++      std::vector<uint8_t> stripped = CHevcSei::RemoveHdr10PlusFromSeiNalu(nal, nals[n].size).second;
 +      // The shared helper removes one message, not every matching message.
 +      // Repeat only while another HDR10+ header remains; preserve other SEIs.
 +      while (!stripped.empty() && CHevcSei::ContainsHdr10Plus(stripped.data(), stripped.size()))
-+        stripped = CHevcSei::RemoveHdr10PlusFromSeiNalu(stripped.data(), stripped.size());
++        stripped = CHevcSei::RemoveHdr10PlusFromSeiNalu(stripped.data(), stripped.size()).second;
 +      strippedSeis.emplace_back(n, std::move(stripped));
 +      if (const auto meta = ExtractHdr10Plus(messages, clearBuf))
 +        hdr10plus = *meta;

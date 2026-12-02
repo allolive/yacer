@@ -119,6 +119,7 @@ jobs:
       # Also stages FFmpeg's declaration headers from the pinned tarball, which
       # is why nothing here installs libav packages.
       - name: Apply every patch to the pinned Kodi
+        id: tree
         timeout-minutes: 10
         run: python3 CoreELEC-yacer/tests/prepare-tree.py --out "${RUNNER_TEMP}/kodi"
 
@@ -158,8 +159,11 @@ jobs:
 
       # A second, instrumented build. It is deliberately not a gate: a coverage
       # threshold buys assertion-free tests written to reach lines, not safety.
+      # It runs after a failing test, but not on a tree the patches did not
+      # finish: there the suites' source extractions miss code our later
+      # patches add, and that error would hide the patch that did not apply.
       - name: Coverage
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tree.outcome == 'success' }}
         timeout-minutes: 15
         run: |
           cmake -S CoreELEC-yacer/tests -B "${RUNNER_TEMP}/coverage" \

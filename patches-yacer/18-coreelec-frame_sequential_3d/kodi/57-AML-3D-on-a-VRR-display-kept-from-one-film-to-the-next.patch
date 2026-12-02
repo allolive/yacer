@@ -34,7 +34,7 @@ every 200 ms on a timer of CAMLDisplay's; nothing outside the AML files.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 7d92984..1005303 100644
+index 326020c..cabfb5a 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -75,6 +75,22 @@ void RestoreDvdBlackout()
@@ -58,9 +58,9 @@ index 7d92984..1005303 100644
 +  }
 +}
  
- std::mutex pollSyncMutex;
- 
-@@ -2313,6 +2329,9 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo)
+ constexpr const char* MVHEVC_SWAP_VIEWS{"/sys/module/amvdec_h265/parameters/mvhevc_swap_views"};
+ // vh265 packs the two views of a mv-hevc stream as 1080p frame packing: eye, gap, eye; the
+@@ -2323,6 +2339,9 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo)
    , m_processInfo(processInfo)
  {
    am_private = new am_private_t();
@@ -70,7 +70,7 @@ index 7d92984..1005303 100644
    m_dll = new DllLibAmCodec;
    if(!m_dll->Load())
      CLog::Log(LOGWARNING, "CAMLCodec::CAMLCodec libamcodec.so not found");
-@@ -2372,6 +2391,8 @@ void CAMLCodec::SetDoviZeroLevel5(bool value)
+@@ -2382,6 +2401,8 @@ void CAMLCodec::SetDoviZeroLevel5(bool value)
  bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType outputHdrType)
  {
    m_stillPicture.clear();
@@ -79,7 +79,7 @@ index 7d92984..1005303 100644
    m_speed = DVD_PLAYSPEED_NORMAL;
    m_drain = false;
    m_cur_pts = DVD_NOPTS_VALUE;
-@@ -2891,8 +2912,11 @@ void CAMLCodec::SetVfmMap(const std::string &name, const std::string &map)
+@@ -2916,8 +2937,11 @@ void CAMLCodec::SetVfmMap(const std::string &name, const std::string &map)
  
  void CAMLCodec::CloseDecoder()
  {
@@ -92,10 +92,10 @@ index 7d92984..1005303 100644
    // A failed read (-1, e.g. connector not connected) is not an enabled core.
    bool dv_enabled(AmlDisplay->aml_get_drmProperty("dv_enable", DRM_MODE_OBJECT_CRTC) > 0);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-index a1b58bf..c418720 100644
+index c27b2c7..a3b07d7 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-@@ -109,6 +109,14 @@ public:
+@@ -116,6 +116,14 @@ public:
  
    static int    PollFrame();
    static void   SetPollDevice(int device);
@@ -110,7 +110,7 @@ index a1b58bf..c418720 100644
  
    enum class VsyncWake
    {
-@@ -201,6 +209,7 @@ private:
+@@ -213,6 +221,7 @@ private:
    std::string      m_defaultVfmMap;
  
    static std::atomic_flag  m_pollSync;
@@ -119,7 +119,7 @@ index a1b58bf..c418720 100644
    static double m_ttd;
    CProcessInfo &m_processInfo;
 diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
-index efc80fd..f637273 100644
+index 1f4e2c6..b61d1d5 100644
 --- a/xbmc/windowing/amlogic/AMLDisplay.cpp
 +++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
 @@ -12,6 +12,9 @@

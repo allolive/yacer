@@ -21,7 +21,8 @@ applies on every display as it did with Active 3D.
     follows the film's rate whatever the setting;
   - Invert is part of its change test (on every display), so it applies at
     once, and while emulating swaps the GUI's halves (osd_eye_invert) with
-    the video's;
+    the video's (a two-view MV-HEVC stream's views are swapped by upstream's
+    own mvhevc_swap_views; its packed picture takes no halves here);
   - a side-by-side or top-and-bottom file alternates its halves (the
     kernel's own LR/TB values; Kodi's are stale), its right-eye-first order
     and Invert through fa_swap_eyes;
@@ -32,10 +33,10 @@ applies on every display as it did with Active 3D.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index a8e322c..9f2df33 100644
+index 5c14580..326020c 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -34,6 +34,10 @@
+@@ -33,6 +33,10 @@
  #include "windowing/WinSystem.h"
  
  #include "platform/linux/SysfsPath.h"
@@ -46,7 +47,7 @@ index a8e322c..9f2df33 100644
  
  #include <unistd.h>
  #include <algorithm>
-@@ -2879,6 +2883,8 @@ void CAMLCodec::CloseDecoder()
+@@ -2918,6 +2922,8 @@ void CAMLCodec::CloseDecoder()
    // A failed read (-1, e.g. connector not connected) is not an enabled core.
    bool dv_enabled(AmlDisplay->aml_get_drmProperty("dv_enable", DRM_MODE_OBJECT_CRTC) > 0);
    CLog::Log(LOGDEBUG, "CAMLCodec::CloseDecoder");
@@ -55,10 +56,10 @@ index a8e322c..9f2df33 100644
  
    SetPollDevice(-1);
  
-@@ -4063,6 +4069,49 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
-     m_guiStereoMode = guiStereoMode;
-     update = true;
+@@ -3984,6 +3990,50 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+     }
    }
+ 
 +  auto* amlDisplay =
 +      static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->GetAmlDisplay();
 +  // the viewer's left/right swap (Invert) applies at once
@@ -102,10 +103,11 @@ index a8e322c..9f2df33 100644
 +  }
 +  else
 +    m_fpRepicked = false;
++
    RenderStereoView guiStereoView = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView();
    if (m_guiStereoView != guiStereoView)
    {
-@@ -4151,7 +4200,47 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+@@ -4080,7 +4130,47 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
      dst_rect.y2 = dst_rect.y1 + info.iHeight * 2 + info.iBlanking;
    }
  
@@ -155,10 +157,10 @@ index a8e322c..9f2df33 100644
      int mvc_view_mode = 3;
      switch (am_private->video_format)
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-index 9da8097..664cfaa 100644
+index 5642b50..c27b2c7 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-@@ -184,6 +184,13 @@ private:
+@@ -183,6 +183,13 @@ private:
    int              m_view_mode = -1;
    RenderStereoMode m_guiStereoMode = RenderStereoMode::OFF;
    RenderStereoView m_guiStereoView = RenderStereoView::OFF;
@@ -173,7 +175,7 @@ index 9da8097..664cfaa 100644
    int              m_contrast = -1;
    int              m_brightness = -1;
 diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
-index 7e1c780..a53ab06 100644
+index 8ec266c..9373d59 100644
 --- a/xbmc/windowing/amlogic/AMLDisplay.cpp
 +++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
 @@ -1022,6 +1022,12 @@ void CAMLDisplay::aml_fs3d_switch(bool on)
@@ -201,7 +203,7 @@ index 7e1c780..a53ab06 100644
 +      !(res.dwFlags & D3DPRESENTFLAG_MODE3DFP))
 +    mode = RenderStereoMode::OFF;
 +
-   if (aml_get_cpufamily_id() < AML_T7)
+   if (aml_get_cpufamily_id() < AML_T7 || aml_get_cpufamily_id() == AML_S4)
    {
 -    handle_display_stereo_mode(stereo_mode);
 +    handle_display_stereo_mode(mode);
@@ -213,17 +215,17 @@ index 7e1c780..a53ab06 100644
    else
    {
 -    if (stereo_mode == RenderStereoMode::HARDWAREBASED ||
--        stereo_mode == RenderStereoMode::OFF)
+-        stereo_mode == RenderStereoMode::OFF || stereo_mode == RenderStereoMode::MONO)
 -      handle_display_stereo_mode(stereo_mode);
 +    if (mode == RenderStereoMode::HARDWAREBASED ||
-+        mode == RenderStereoMode::OFF)
++        mode == RenderStereoMode::OFF || mode == RenderStereoMode::MONO)
 +      handle_display_stereo_mode(mode);
      result = set_display_resolution(res, framebuffer_name, force_mode_switch, hotplug_mode_switch);
 -    if (stereo_mode != RenderStereoMode::HARDWAREBASED &&
--        stereo_mode != RenderStereoMode::OFF)
+-        stereo_mode != RenderStereoMode::OFF && stereo_mode != RenderStereoMode::MONO)
 -      handle_display_stereo_mode(stereo_mode);
 +    if (mode != RenderStereoMode::HARDWAREBASED &&
-+        mode != RenderStereoMode::OFF)
++        mode != RenderStereoMode::OFF && mode != RenderStereoMode::MONO)
 +      handle_display_stereo_mode(mode);
    }
  
@@ -247,10 +249,10 @@ index 129df8c..226a34e 100644
    std::unique_ptr<CAMLDRMUtils> m_amlDRMUtils;
    bool aml_mode_to_resolution(const char *mode, RESOLUTION_INFO *res);
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-index c35cb9b..c98fc29 100644
+index dd54f9d..ba4398a 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-@@ -137,6 +137,15 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+@@ -142,6 +142,15 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
      SetPresentationReady(false);
      return false;
    }

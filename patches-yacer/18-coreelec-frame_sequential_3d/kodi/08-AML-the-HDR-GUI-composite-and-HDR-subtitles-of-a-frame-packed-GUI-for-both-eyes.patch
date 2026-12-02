@@ -11,8 +11,9 @@ viewport and the clear covered only that eye's scissor, so the frame was
 squeezed into the upper eye; and the HDR subtitles were drawn once, with
 no eye.
 
-- The clear and the composite now cover the whole surface (AML window
-  system): the viewport and the scissor are set for it and put back.
+- The clear and the composite cover the whole surface: upstream's
+  a7e2209e65 (AML window system) does this now, so this patch no longer
+  touches it.
 - In the hardware-based mode the render manager draws the HDR subtitles
   for each eye, as the GUI is drawn.
 - Subtitles drawn once for both eyes (no eye view set: the HDR subtitles
@@ -69,45 +70,3 @@ index 10fa5f3..572ed48 100644
    }
  
    if (gui)
-diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-index aa2e1ed..374120d 100644
---- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-+++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
-@@ -632,9 +632,12 @@ void CWinSystemAmlogicGLESContext::EndGuiComposite()
-   // video renders in the RenderEx pass with clear=false, so DrawBlackBars is
-   // never called. Without this clear, letterbox areas retain stale content
-   // from the swap chain when the display resolution doesn't change between
--  // GUI and video playback.
-+  // GUI and video playback. The whole surface: a frame-packed GUI is left
-+  // with the scissor on one eye.
-+  glDisable(GL_SCISSOR_TEST);
-   glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-   glClear(GL_COLOR_BUFFER_BIT);
-+  glEnable(GL_SCISSOR_TEST);
- }
- 
- // CompositeGui is the last GL operation in the frame (called just before EndRender).
-@@ -660,6 +663,13 @@ void CWinSystemAmlogicGLESContext::CompositeGui()
-     return;
-   }
- 
-+  // the whole surface, both eyes of a frame-packed GUI included: the
-+  // viewport is left on one eye's
-+  GLint viewport[4];
-+  glGetIntegerv(GL_VIEWPORT, viewport);
-+  glViewport(0, 0, m_guiFboWidth, m_guiFboHeight);
-+  glDisable(GL_SCISSOR_TEST);
-+
-   glActiveTexture(GL_TEXTURE0);
-   glBindTexture(GL_TEXTURE_2D, m_guiFbo.Texture());
- 
-@@ -696,6 +706,9 @@ void CWinSystemAmlogicGLESContext::CompositeGui()
-   glDisableVertexAttribArray(texLoc);
- 
-   m_compositeShader->Disable();
-+
-+  glEnable(GL_SCISSOR_TEST);
-+  glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
- }
- 
- EGLDisplay CWinSystemAmlogicGLESContext::GetEGLDisplay() const

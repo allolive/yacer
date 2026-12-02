@@ -49,7 +49,7 @@ codecs keep what a seek gives them, as before.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
-index c4f1edc..8bf5b78 100644
+index 498cb4c..8257ab8 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 @@ -90,6 +90,7 @@ public:
@@ -58,9 +58,9 @@ index c4f1edc..8bf5b78 100644
    void          SetDrain(bool drain){m_drain = drain;};
 +  void          RestartDecoderTimeout();
    void          SetDoviZeroLevel5(bool value);
-   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect);
-   void          SetVideoRate(int videoRate);
-@@ -205,7 +206,6 @@ private:
+   void          SetHevcMvPair(int doubleWriteMode, int pocOffset)
+   {
+@@ -216,7 +217,6 @@ private:
    std::chrono::steady_clock::time_point m_tp_no_progress;
    std::chrono::steady_clock::time_point m_tp_last_call;
    int m_last_data_len{0};
@@ -207,10 +207,10 @@ index 4b416ae..0b50b1d 100644
    SEI_PAYLOAD_CONTENT_LIGHT_LEVEL_INFO = 144
  };
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-index e2f1c39..728d99a 100644
+index 49412e2..b09f6d5 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-@@ -122,6 +122,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+@@ -123,6 +123,8 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
    m_mvcParamsSkipped = 0;
    m_refedAfterReset = false;
    m_retrySource = nullptr;
@@ -219,7 +219,7 @@ index e2f1c39..728d99a 100644
    m_nalLengthSize = 0;
    m_streamMeta = {};
    m_stripHdr10Plus = false;
-@@ -549,11 +551,16 @@ void CDVDVideoCodecAmlogic::Close(void)
+@@ -592,11 +594,16 @@ void CDVDVideoCodecAmlogic::Close(void)
   * file whose sets match the header, or that has none, loses nothing on a seek.
   */
  int CDVDVideoCodecAmlogic::MvcParamsWaitLimit(const CDVDStreamInfo& hints)
@@ -237,7 +237,7 @@ index e2f1c39..728d99a 100644
  }
  
  // Whether the picture carries SPS, subset SPS and PPS; notes whether they are
-@@ -616,6 +623,30 @@ bool CDVDVideoCodecAmlogic::MvcParamsReady(const uint8_t* data, uint32_t size)
+@@ -659,6 +666,30 @@ bool CDVDVideoCodecAmlogic::MvcParamsReady(const uint8_t* data, uint32_t size)
    return false;
  }
  
@@ -268,7 +268,7 @@ index e2f1c39..728d99a 100644
  bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
  {
    m_seekPreroll.SetDrop((m_codecControlFlags & DVD_CODEC_CTRL_DROP) != 0);
-@@ -625,6 +656,13 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -668,6 +699,13 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
    if (!packet.pData || packet.iSize <= 0)
      return true;
  
@@ -282,7 +282,7 @@ index e2f1c39..728d99a 100644
    // a full decoder: refused before anything runs on the packet
    if (m_opened && m_Codec && !m_Codec->AcceptsInput(packet.iSize + packet.elSize))
      return false;
-@@ -841,14 +879,14 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -926,14 +964,14 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
        m_retryPts = packet.pts;
        return false;
      case CAMLCodec::AddResult::RESET_NEEDED:
@@ -299,7 +299,7 @@ index e2f1c39..728d99a 100644
        return true;
    }
  
-@@ -876,6 +914,16 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -975,6 +1013,16 @@ void CDVDVideoCodecAmlogic::PlayHevcBaseView()
  }
  
  void CDVDVideoCodecAmlogic::Reset(void)
@@ -316,7 +316,7 @@ index e2f1c39..728d99a 100644
  {
    if (m_Codec)
      m_Codec->Reset();
-@@ -892,7 +940,6 @@ void CDVDVideoCodecAmlogic::Reset(void)
+@@ -993,7 +1041,6 @@ void CDVDVideoCodecAmlogic::Reset(void)
      m_mvcParamsSkipped = 0;
    }
    m_seekPreroll.Reset();
@@ -324,7 +324,7 @@ index e2f1c39..728d99a 100644
    m_retrySource = nullptr;
    std::vector<uint8_t>().swap(m_retryData);
    m_metadataSequencer.Reset();
-@@ -923,7 +970,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+@@ -1024,7 +1071,14 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
    if (!m_Codec)
      return VC_ERROR;
  
@@ -339,7 +339,7 @@ index e2f1c39..728d99a 100644
  
    if (retVal == VC_PICTURE)
    {
-@@ -973,6 +1027,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
+@@ -1074,6 +1128,8 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecAmlogic::GetPicture(VideoPicture* pVideoP
  
  void CDVDVideoCodecAmlogic::SetCodecControl(int flags)
  {
@@ -349,10 +349,10 @@ index e2f1c39..728d99a 100644
    {
      CLog::Log(LOGDEBUG, LOGVIDEO, "{} {:x}->{:x}",  __func__, m_codecControlFlags, flags);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-index 3ada4ae..7f37c5d 100644
+index e42a453..5f9fec2 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-@@ -156,6 +156,19 @@ private:
+@@ -164,6 +164,19 @@ private:
    int m_mvcParamsSkipped{0};
    std::vector<uint8_t> m_mvcHeader;
    static int MvcParamsWaitLimit(const CDVDStreamInfo& hints);

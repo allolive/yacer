@@ -3,10 +3,10 @@ From: allolive <160342668+allolive@users.noreply.github.com>
 Date: Sat, 10 Oct 2026 00:30:13 -0400
 Subject: [PATCH] AML MVC: start at a picture with its own SPS and PPS
 
-A resume or a seek in Pacific Rim (3D Blu-ray remux, mk3d) that landed at
-12:11.773 never showed a picture: the MVC decoder took the IDR and the
-pictures after it but output none, and the player waited on it for good.
-The same film resumed half a second earlier played.
+A resume or a seek in a 3D Blu-ray remux (mk3d) that landed on one
+particular IDR never showed a picture: the MVC decoder took the IDR and
+the pictures after it but output none, and the player waited on it for
+good. The same file resumed half a second earlier played.
 
 The file's header (avcC + mvcC) carries a PPS for each view that differs
 from the ones in the stream (28ea805fcc03 / 284aadf300c0 against
@@ -29,10 +29,10 @@ start at.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-index 1f3fe39..1a2584e 100644
+index f070fcb..5326ba6 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
-@@ -117,6 +117,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+@@ -118,6 +118,9 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
    m_hints = hints;
    m_hints.pClock = hints.pClock;
  
@@ -42,7 +42,7 @@ index 1f3fe39..1a2584e 100644
    m_nalLengthSize = 0;
    m_streamMeta = {};
    m_stripHdr10Plus = false;
-@@ -234,6 +237,15 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+@@ -235,6 +238,15 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
            m_hints.codec_tag == MKTAG('M', 'V', 'C', '1'))
        {
          m_pFormatName = "am-h264mvc";
@@ -58,7 +58,7 @@ index 1f3fe39..1a2584e 100644
          m_frameNumRewriter = std::make_unique<CMVCFrameNumRewriter>();
          m_mvcOffsets = std::make_unique<CMVCOffsetMetadata>();
          if (m_hints.extradata && m_frameNumRewriter->ProcessAnnexB(m_hints.extradata.GetData(),
-@@ -520,6 +532,93 @@ void CDVDVideoCodecAmlogic::Close(void)
+@@ -563,6 +575,93 @@ void CDVDVideoCodecAmlogic::Close(void)
    m_opened = false;
  }
  
@@ -152,7 +152,7 @@ index 1f3fe39..1a2584e 100644
  bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
  {
    m_seekPreroll.SetDrop((m_codecControlFlags & DVD_CODEC_CTRL_DROP) != 0);
-@@ -580,6 +679,17 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+@@ -623,6 +722,17 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
        }
        else
        {
@@ -170,8 +170,8 @@ index 1f3fe39..1a2584e 100644
          if (!m_bitstream->Convert(pData, iSize))
          {
            m_pendingMeta = m_streamMeta;
-@@ -728,6 +838,11 @@ void CDVDVideoCodecAmlogic::Reset(void)
-     m_frameNumRewriter->ResetState();
+@@ -829,6 +939,11 @@ void CDVDVideoCodecAmlogic::Reset(void)
+     m_mvRewriter->ResetState();
    if (m_mvcOffsets)
      m_mvcOffsets->Reset();
 +  if (m_hints.codec_tag == MKTAG('M', 'V', 'C', '1') && m_mvcParams == MvcParams::OWN)
@@ -183,10 +183,10 @@ index 1f3fe39..1a2584e 100644
    m_metadataSequencer.Reset();
    m_pendingMeta = m_streamMeta;
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-index b985510..fc59f2d 100644
+index faebbb8..2a0a3a0 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
-@@ -132,6 +132,24 @@ private:
+@@ -140,6 +140,24 @@ private:
    bool m_stripHdr10Plus{false};
    bool m_dualLayer{false};
    int m_nalLengthSize{0};
