@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 PKG_NAME="skin.estuary.allolive"
-PKG_VERSION="4.1.0_237"
-PKG_SHA256="0bb82bf4e895d7e1c8251e22e729f11e930be54006b6ac567862034c05521c97"
+PKG_VERSION="4.1.0_238"
+PKG_SHA256="d6db1944d60c3e18542bf3baa7fd4cbce80a4549d942c393c163a6bbec7e2cda"
 PKG_LICENSE="GPL-2.0-only AND CC-BY-SA-4.0"
 PKG_SITE="https://github.com/allolive/kodi_addons"
 PKG_URL="https://github.com/allolive/kodi_addons/releases/download/ce22/${PKG_NAME}-${PKG_VERSION}/${PKG_NAME}-${PKG_VERSION}.zip"

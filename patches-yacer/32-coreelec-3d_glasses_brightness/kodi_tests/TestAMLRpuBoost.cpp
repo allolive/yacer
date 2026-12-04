@@ -3130,6 +3130,19 @@ TEST(TestAMLRpuBoost, ATintGoesIntoAUnitThatReusesTheMapping)
   EXPECT_NE(out, plain);
 }
 
+TEST(TestAMLRpuBoost, ATintWithoutABoostLeavesTheLightAsAuthored)
+{
+  const std::vector<uint8_t> in = Make(Graded());
+  std::vector<uint8_t> out;
+  ASSERT_TRUE(
+      AMLRpuBoost::Apply(in.data(), in.size(), 1.0, 1.0, 0.0, out, 0.0, 0.0, {1.0, 0.91, 1.05}));
+  const Decoded a = Decode(in);
+  const Decoded b = Decode(out);
+  EXPECT_NE(b.column[1], a.column[1]);
+  EXPECT_EQ(a.sourceMax, b.sourceMax);
+  CheckCurve(in, out, 1.0, 0.0);
+}
+
 TEST(TestAMLRpuBoost, RefusesATintItCannotApply)
 {
   std::vector<uint8_t> out;

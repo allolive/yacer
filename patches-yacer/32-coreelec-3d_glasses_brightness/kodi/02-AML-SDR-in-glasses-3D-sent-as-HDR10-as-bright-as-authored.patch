@@ -1,0 +1,364 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] AML: SDR in glasses 3D sent as HDR10, as bright as authored
+
+While the drivers alternate the eyes for the glasses, and the shutter glasses
+add-on asks for it (/run/shutter3d/sdr_hdr "1"), an SDR stream is asked of the
+video driver as HDR10: SDR white at 100 nits times what the shut and the open
+lenses take, balanced to the lens tint, no channel above 70 % of the sink's
+peak (the Dolby VSVDB's, else the HDR10 static metadata's), whether or not
+Dolby Vision is enabled. Kodi keeps treating the stream
+as SDR, so menus and subtitles are drawn as ever; the driver converts them at
+the conversion's usual white, not brightened. Taken back when the decoder closes and when the next one
+opens, so a 3D held between two films shows SDR until the next one asks. A
+change made while paused is taken up on resume. A stream Kodi's tone mapping
+settings already convert is left to them.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+index 3e51d26..2395794 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+@@ -109,6 +109,78 @@ inline std::optional<double> LensTransmission(std::string_view text)
+   return share;
+ }
+ 
++//! The peak in nits from hdr_cap's HDR10 static metadata, for a sink with no
++//! Dolby VSVDB: its desired content maximum, coded as 50 * 2^(code / 32); none
++//! without PQ or a stated maximum.
++inline std::optional<double> SinkHdrPeakNits(std::string_view hdrCap)
++{
++  if (hdrCap.find("SMPTE ST 2084: 1") == std::string_view::npos)
++    return std::nullopt;
++  const size_t data = hdrCap.find("Luminance Data");
++  const size_t at = data == std::string_view::npos ? data : hdrCap.find("Max: ", data);
++  if (at == std::string_view::npos)
++    return std::nullopt;
++  const std::string rest{hdrCap.substr(at + 5, 8)};
++  char* end = nullptr;
++  const long code = std::strtol(rest.c_str(), &end, 10);
++  if (end == rest.c_str() || code < 1 || code > 255)
++    return std::nullopt;
++  return 50.0 * std::pow(2.0, code / 32.0);
++}
++
++//! A switch the glasses add-on writes: on only when it says "1".
++inline bool SwitchedOn(std::string_view text)
++{
++  return !text.empty() && text.front() == '1';
++}
++
++//! What SDR sent as HDR10 for the glasses is converted with: the nits of the
++//! strongest channel of white, each BT.2020 channel's share of them in
++//! thousandths, and the multiplier of SDR's 100 nits that makes.
++struct SdrAsHdr
++{
++  unsigned int white;
++  std::array<unsigned int, 3> shares;
++  double multiplier;
++};
++
++//! SDR white of 100 nits by the glasses' gain, balanced to the tint, with no
++//! channel above 70 % of the sink's peak: one multiplier for the whole picture.
++//! None without a gain to make up for, or for a peak too low to help.
++inline std::optional<SdrAsHdr> SdrHdr(double gain, double peakNits,
++                                      const std::array<double, 3>& tint)
++{
++  constexpr double SDR_WHITE = 100.0;
++  constexpr double PEAK_SHARE = 0.7;
++  constexpr double MOST = 10000.0;
++  if (!(gain > 1.0) || !(peakNits > 0.0) || !(tint[0] > 0.0 && tint[1] > 0.0 && tint[2] > 0.0))
++    return std::nullopt;
++  const double luminance = 0.2627 * tint[0] + 0.6780 * tint[1] + 0.0593 * tint[2];
++  const std::array<double, 3> balance{tint[0] / luminance, tint[1] / luminance,
++                                      tint[2] / luminance};
++  const double strongest = std::max({balance[0], balance[1], balance[2]});
++  const double cap = std::min(PEAK_SHARE * peakNits, MOST);
++  const double multiplier = std::min(gain, cap / (SDR_WHITE * strongest));
++  const double white = SDR_WHITE * multiplier * strongest;
++  if (!(multiplier > 1.0) || white < SDR_WHITE)
++    return std::nullopt;
++  SdrAsHdr out;
++  out.white = static_cast<unsigned int>(white);
++  for (int i = 0; i < 3; ++i)
++    out.shares[i] = static_cast<unsigned int>(std::lround(1000.0 * balance[i] / strongest));
++  out.multiplier = multiplier;
++  return out;
++}
++
++//! The line the video driver takes (fs3d_sdr_hdr): "0" for off.
++inline std::string SdrHdrLine(const std::optional<SdrAsHdr>& sdr)
++{
++  if (!sdr)
++    return "0";
++  return std::to_string(sdr->white) + " " + std::to_string(sdr->shares[0]) + " " +
++         std::to_string(sdr->shares[1]) + " " + std::to_string(sdr->shares[2]);
++}
++
+ //! What the lenses' colour is made up with, as the glasses add-on writes it:
+ //! red, green and blue gains, each 0.5 to 1.5; none for anything else.
+ inline std::optional<std::array<double, 3>> LensTint(std::string_view text)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp
+new file mode 100644
+index 0000000..0439954
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp
+@@ -0,0 +1,136 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AMLGlassesSdr.h"
++
++#include "AMLGlassesBoostMath.h"
++#include "utils/log.h"
++
++#include <array>
++#include <cstdio>
++#include <optional>
++
++namespace
++{
++constexpr const char* FS3D_STATE_PATH = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";
++constexpr const char* DV_CAP_PATH = "/sys/class/amhdmitx/amhdmitx0/dv_cap";
++constexpr const char* HDR_CAP_PATH = "/sys/class/amhdmitx/amhdmitx0/hdr_cap";
++//! the glasses add-on's: "1" while SDR films are to go out as HDR for them
++constexpr const char* WANTED_PATH = "/run/shutter3d/sdr_hdr";
++constexpr const char* LENS_PATH = "/run/shutter3d/lens";
++constexpr const char* TINT_PATH = "/run/shutter3d/tint";
++constexpr const char* TRANSMISSION_PATH = "/run/shutter3d/transmission";
++//! the video driver's; absent on one without the conversion
++constexpr const char* ASK_PATH = "/sys/module/aml_media/parameters/fs3d_sdr_hdr";
++//! access units between looks: few until 3D runs, then enough to follow a setting
++constexpr unsigned int POLL_IDLE = 4;
++constexpr unsigned int POLL_ASKED = 24;
++
++std::string ReadAll(const char* path)
++{
++  std::string text;
++  if (FILE* f = std::fopen(path, "r"))
++  {
++    char buf[512];
++    size_t n;
++    while (text.size() < 8192 && (n = std::fread(buf, 1, sizeof(buf), f)) > 0)
++      text.append(buf, n);
++    std::fclose(f);
++  }
++  return text;
++}
++
++bool Write(const char* path, const std::string& text)
++{
++  FILE* f = std::fopen(path, "r+");
++  if (!f)
++    return false;
++  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
++  return std::fclose(f) == 0 && wrote;
++}
++
++std::optional<AMLGlassesBoost::SdrAsHdr> Wanted()
++{
++  const auto refresh = AMLGlassesBoost::EmulatedRefresh(ReadAll(FS3D_STATE_PATH));
++  if (!refresh || !AMLGlassesBoost::SwitchedOn(ReadAll(WANTED_PATH)))
++    return std::nullopt;
++  // written for the glasses add-on's Pi only, and only in 3D
++  const auto opens = AMLGlassesBoost::LensOpensAfter(ReadAll(LENS_PATH));
++  auto peak = AMLGlassesBoost::SinkPeakNits(ReadAll(DV_CAP_PATH));
++  if (!peak)
++    peak = AMLGlassesBoost::SinkHdrPeakNits(ReadAll(HDR_CAP_PATH));
++  if (!opens || !peak)
++    return std::nullopt;
++  const auto shut = AMLGlassesBoost::Gain(*refresh, *opens);
++  if (!shut)
++    return std::nullopt;
++  const double passes =
++      AMLGlassesBoost::LensTransmission(ReadAll(TRANSMISSION_PATH)).value_or(1.0);
++  const auto tint = AMLGlassesBoost::LensTint(ReadAll(TINT_PATH));
++  return AMLGlassesBoost::SdrHdr(*shut / passes, *peak,
++                                 tint.value_or(std::array<double, 3>{1.0, 1.0, 1.0}));
++}
++} // namespace
++
++void CAMLGlassesSdr::Start()
++{
++  m_untilPoll = 0;
++  m_failed = false;
++  // a Kodi that died left it asked: take it back whatever we think we asked
++  Write(ASK_PATH, "0");
++  m_asked = "0";
++}
++
++void CAMLGlassesSdr::Poll(bool sdr)
++{
++  if (m_failed)
++    return;
++  if (m_untilPoll > 0)
++  {
++    --m_untilPoll;
++    return;
++  }
++  const auto wanted = sdr ? Wanted() : std::nullopt;
++  const std::string line = AMLGlassesBoost::SdrHdrLine(wanted);
++  if (line != m_asked)
++  {
++    if (!Ask(line))
++      return;
++    if (wanted)
++      CLog::Log(LOGINFO,
++                "CAMLGlassesSdr: SDR in 3D sent as HDR10, white {} nits (x{:.2f}), shares {} {} {}",
++                wanted->white, wanted->multiplier, wanted->shares[0], wanted->shares[1],
++                wanted->shares[2]);
++    else
++      CLog::Log(LOGINFO, "CAMLGlassesSdr: SDR as authored");
++  }
++  // the driver reads "0" for a value from an emulation since left, and another
++  // decoder closing after this one opened takes it back
++  else if (wanted && ReadAll(ASK_PATH).compare(0, line.size(), line) != 0 && !Ask(line))
++    return;
++  m_untilPoll = m_asked == "0" ? POLL_IDLE : POLL_ASKED;
++}
++
++void CAMLGlassesSdr::Stop()
++{
++  if (m_asked != "0" && Write(ASK_PATH, "0"))
++    m_asked = "0";
++}
++
++bool CAMLGlassesSdr::Ask(const std::string& line)
++{
++  if (Write(ASK_PATH, line))
++  {
++    m_asked = line;
++    return true;
++  }
++  // a driver without the conversion, or one refusing: said once for this stream
++  CLog::Log(LOGWARNING, "CAMLGlassesSdr: the video driver does not take \"{}\"", line);
++  m_failed = true;
++  return false;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h
+new file mode 100644
+index 0000000..975a239
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h
+@@ -0,0 +1,43 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <string>
++
++//! SDR while the drivers alternate the eyes for shutter glasses, with the
++//! add-on's switch for it on: the video driver is asked to send it as HDR10,
++//! 100 nit white brightened by what the glasses take and balanced to the lens
++//! tint, up to 70 % of the sink's peak. The driver does it only in the
++//! emulation it was asked in; Kodi keeps drawing SDR, and the driver converts
++//! the graphics at the conversion's usual white. Looked at as access units are
++//! fed: a change made while paused is taken up on resume. Taken back when the
++//! decoder closes, so a 3D held for the next episode shows SDR until that one
++//! asks again.
++class CAMLGlassesSdr
++{
++public:
++  CAMLGlassesSdr() = default;
++  CAMLGlassesSdr(const CAMLGlassesSdr&) = delete;
++  CAMLGlassesSdr& operator=(const CAMLGlassesSdr&) = delete;
++  ~CAMLGlassesSdr() { Stop(); }
++
++  //! A new stream: whatever was left asked for is taken back.
++  void Start();
++  //! For every access unit fed; sdr: the stream is shown as SDR.
++  void Poll(bool sdr);
++  //! Take back what was asked for.
++  void Stop();
++
++private:
++  bool Ask(const std::string& line);
++
++  unsigned int m_untilPoll{0};
++  std::string m_asked{"0"};
++  bool m_failed{false};
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index 4cf9277..d2113df 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -16,6 +16,7 @@ if(TARGET ${APP_NAME_LC}::AML)
+   list(APPEND SOURCES AMLCodec.cpp
+                       AMLGenlock.cpp
+                       AMLGlassesBooster.cpp
++                      AMLGlassesSdr.cpp
+                       AMLHdr10Plus.cpp
+                       AMLHdr10PlusToDv.cpp
+                       AMLHdr10PlusHook.cpp
+@@ -26,6 +27,7 @@ if(TARGET ${APP_NAME_LC}::AML)
+                       AMLGenlock.h
+                       AMLGlassesBoostMath.h
+                       AMLGlassesBooster.h
++                      AMLGlassesSdr.h
+                       AMLHdr10Plus.h
+                       AMLHdr10PlusToDv.h
+                       AMLHdr10PlusHook.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index 26af611..2aaa743 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -120,6 +120,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+   m_hints = hints;
+   m_hints.pClock = hints.pClock;
+   m_glassesBooster = {};
++  m_glassesSdr.Start();
+ 
+   m_mvcParams = MvcParams::UNKNOWN;
+   m_mvcParamsWait = 0;
+@@ -560,6 +561,7 @@ FAIL:
+ 
+ void CDVDVideoCodecAmlogic::Close(void)
+ {
++  m_glassesSdr.Stop();
+   m_retrySource = nullptr;
+   std::vector<uint8_t>().swap(m_retryData);
+   CLog::Log(LOGDEBUG, "{}::{}", __MODULE_NAME__, __FUNCTION__);
+@@ -969,6 +971,12 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+       iSize = static_cast<uint32_t>(m_glassesBuffer.size());
+     }
+ 
++    // SDR shown as SDR: the glasses' brightness comes from the video driver
++    m_glassesSdr.Poll(m_hints.hdrType == StreamHdrType::HDR_TYPE_NONE &&
++                      m_videobuffer.hdrType == StreamHdrType::HDR_TYPE_NONE &&
++                      m_videobuffer.color_primaries != AVCOL_PRI_BT2020 &&
++                      !m_hints.cryptoSession);
++
+     FrameRateTracking( pData, iSize, packet.dts, packet.pts);
+ 
+     if (!m_opened)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+index 2c4ad8d..e507772 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "AMLGlassesBooster.h"
++#include "AMLGlassesSdr.h"
+ #include "AMLFrameMetadata.h"
+ #include "AMLHdr10PlusHook.h"
+ #include "AMLInbandDovi.h"
+@@ -139,6 +140,7 @@ protected:
+   std::vector<uint8_t> m_frameNumBuffer;
+   // Dolby Vision brightened for shutter glasses while 3D alternates the eyes
+   CAMLGlassesBooster m_glassesBooster;
++  CAMLGlassesSdr m_glassesSdr;
+   std::vector<uint8_t> m_glassesBuffer;
+   std::unique_ptr<CHevcMultiviewRewriter> m_mvRewriter;
+   std::vector<uint8_t> m_mvBuffer;

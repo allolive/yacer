@@ -1,0 +1,469 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] AML: the brightness for glasses 3D can be switched off, and says its numbers
+
+The shutter glasses add-on may switch the brightening off
+(/run/shutter3d/boost "0"). Without that the multiplier is the calculated one,
+as before: what the shut and the open lenses take, within the same caps. With
+the boost off a Dolby Vision film still gets the lens tint, and SDR stays SDR.
+
+Kodi writes the numbers of the last boost it worked out to
+/run/shutter3d/boost_status, for the add-on to show how the boost is made, and
+/run/shutter3d/kodi_boost when it starts, so the add-on knows its switch is
+taken.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+ .../DVDCodecs/Video/AMLGlassesBoostMath.h          | 95 ++++++++++++++++++++--
+ .../DVDCodecs/Video/AMLGlassesBooster.cpp          | 46 +++++++----
+ .../DVDCodecs/Video/AMLGlassesBooster.h            | 15 +++-
+ .../VideoPlayer/DVDCodecs/Video/AMLGlassesFiles.h  | 46 +++++++++++
+ .../VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp  | 30 +++++--
+ .../VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h    |  5 +-
+ .../VideoPlayer/DVDCodecs/Video/CMakeLists.txt     |  1 +
+ .../DVDCodecs/Video/DVDVideoCodecAmlogic.cpp       |  1 +
+ 8 files changed, 204 insertions(+), 35 deletions(-)
+
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+index 2395794..8a12172 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+@@ -16,6 +16,7 @@
+ #include <cctype>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <optional>
+@@ -144,25 +145,31 @@ struct SdrAsHdr
+   double multiplier;
+ };
+ 
++//! SDR's own white, and the share of the sink's peak no channel of SDR sent as
++//! HDR goes past
++constexpr double SDR_WHITE_NITS = 100.0;
++constexpr double SDR_PEAK_SHARE = 0.7;
++
++inline double SdrCapNits(double peakNits)
++{
++  return std::min(SDR_PEAK_SHARE * peakNits, 10000.0);
++}
++
+ //! SDR white of 100 nits by the glasses' gain, balanced to the tint, with no
+ //! channel above 70 % of the sink's peak: one multiplier for the whole picture.
+ //! None without a gain to make up for, or for a peak too low to help.
+ inline std::optional<SdrAsHdr> SdrHdr(double gain, double peakNits,
+                                       const std::array<double, 3>& tint)
+ {
+-  constexpr double SDR_WHITE = 100.0;
+-  constexpr double PEAK_SHARE = 0.7;
+-  constexpr double MOST = 10000.0;
+   if (!(gain > 1.0) || !(peakNits > 0.0) || !(tint[0] > 0.0 && tint[1] > 0.0 && tint[2] > 0.0))
+     return std::nullopt;
+   const double luminance = 0.2627 * tint[0] + 0.6780 * tint[1] + 0.0593 * tint[2];
+   const std::array<double, 3> balance{tint[0] / luminance, tint[1] / luminance,
+                                       tint[2] / luminance};
+   const double strongest = std::max({balance[0], balance[1], balance[2]});
+-  const double cap = std::min(PEAK_SHARE * peakNits, MOST);
+-  const double multiplier = std::min(gain, cap / (SDR_WHITE * strongest));
+-  const double white = SDR_WHITE * multiplier * strongest;
+-  if (!(multiplier > 1.0) || white < SDR_WHITE)
++  const double multiplier = std::min(gain, SdrCapNits(peakNits) / (SDR_WHITE_NITS * strongest));
++  const double white = SDR_WHITE_NITS * multiplier * strongest;
++  if (!(multiplier > 1.0) || white < SDR_WHITE_NITS)
+     return std::nullopt;
+   SdrAsHdr out;
+   out.white = static_cast<unsigned int>(white);
+@@ -219,6 +226,80 @@ inline std::optional<double> Gain(double refreshHz, int opensAfterUs)
+   return std::max(1.0, 1.0 / open);
+ }
+ 
++//! Whether the glasses add-on has switched the brightening off: only when its
++//! file says "0".
++inline bool BoostOff(std::string_view text)
++{
++  return !text.empty() && text.front() == '0';
++}
++
++//! A boost and the numbers it is made of.
++struct Boost
++{
++  double open; //!< share of the time an eye's lens is open
++  double openUs; //!< how long it is open in each of that eye's refreshes
++  double transmission; //!< share of the light an open lens lets through
++  double calculated; //!< one over the two
++  bool on; //!< false: switched off
++  double multiplier; //!< what is brightened by: the calculated one, 1 when off
++};
++
++//! What to brighten by: the light the shut lenses and the open ones take, or
++//! nothing when switched off. None without a timing that is a glasses'.
++inline std::optional<Boost> Boosted(double refreshHz,
++                                    int opensAfterUs,
++                                    std::optional<double> transmission,
++                                    bool on = true)
++{
++  const auto shut = Gain(refreshHz, opensAfterUs);
++  if (!shut)
++    return std::nullopt;
++  Boost out;
++  out.openUs = 1e6 / refreshHz - opensAfterUs;
++  out.open = out.openUs / (2e6 / refreshHz);
++  out.transmission = transmission.value_or(1.0);
++  out.calculated = *shut / out.transmission;
++  out.on = on;
++  out.multiplier = on ? out.calculated : 1.0;
++  return out;
++}
++
++//! What the glasses add-on shows of the last boost worked out, one "name value"
++//! a line. film is "dv" or "sdr"; for SDR, sent is what the video driver was
++//! asked, none for SDR left as it is.
++inline std::string BoostStatus(std::string_view film,
++                               const Boost& boost,
++                               double peakNits,
++                               const std::optional<SdrAsHdr>& sent = std::nullopt)
++{
++  const auto line = [](const char* name, double value, int decimals)
++  {
++    char text[64];
++    std::snprintf(text, sizeof(text), "%s %.*f\n", name, decimals, value);
++    return std::string{text};
++  };
++  std::string out = "film " + std::string{film} + "\n";
++  out += line("open", 100.0 * boost.open, 1);
++  out += line("open_us", boost.openUs, 0);
++  out += line("transmission", 100.0 * boost.transmission, 0);
++  out += line("calculated", boost.calculated, 2);
++  out += line("boost", boost.on ? 1.0 : 0.0, 0);
++  out += line("multiplier", boost.multiplier, 2);
++  out += line("peak", peakNits, 0);
++  if (film == "sdr")
++  {
++    const double used = sent ? sent->multiplier : 1.0;
++    out += line("cap", SdrCapNits(peakNits), 0);
++    out += line("used", used, 2);
++    if (sent)
++    {
++      out += line("white", SDR_WHITE_NITS * used, 0);
++      out += line("strongest", sent->white, 0);
++    }
++  }
++  return out;
++}
++
+ //! How much the chroma is widened with the luma, so that colours keep their
+ //! strength: 1 at no gain, 1.10 at four times.
+ inline double Chroma(double gain)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp
+index 16a6e23..265eb00 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp
+@@ -9,6 +9,7 @@
+ #include "AMLGlassesBooster.h"
+ 
+ #include "AMLGlassesBoostMath.h"
++#include "AMLGlassesFiles.h"
+ #include "AMLRpuBoost.h"
+ #include "utils/log.h"
+ 
+@@ -44,9 +45,21 @@ std::string ReadAll(const char* path)
+ }
+ } // namespace
+ 
++void CAMLGlassesBooster::Announce()
++{
++  AMLGlassesBoost::WriteWhole(AMLGlassesBoost::BOOST_TAKEN_PATH, "1\n");
++}
++
++bool CAMLGlassesBooster::Changes() const
++{
++  return m_gain > 1.0 || m_tint.red != m_tint.green || m_tint.green != m_tint.blue;
++}
++
+ void CAMLGlassesBooster::Poll()
+ {
+   m_gain = 1.0;
++  m_tint = {};
++  m_ready = false;
+   const auto refresh = AMLGlassesBoost::EmulatedRefresh(ReadAll(FS3D_STATE_PATH));
+   if (refresh)
+   {
+@@ -54,25 +67,28 @@ void CAMLGlassesBooster::Poll()
+     const auto peak = AMLGlassesBoost::SinkPeakNits(ReadAll(DV_CAP_PATH));
+     if (opens && peak)
+     {
+-      if (const auto shut = AMLGlassesBoost::Gain(*refresh, *opens))
++      const auto boost = AMLGlassesBoost::Boosted(
++          *refresh, *opens, AMLGlassesBoost::LensTransmission(ReadAll(TRANSMISSION_PATH)),
++          !AMLGlassesBoost::BoostOff(ReadAll(AMLGlassesBoost::BOOST_PATH)));
++      if (boost)
+       {
+-        const auto passes = AMLGlassesBoost::LensTransmission(ReadAll(TRANSMISSION_PATH));
+-        m_gain = *shut / passes.value_or(1.0);
++        m_ready = true;
++        m_gain = boost->multiplier;
++        m_peak = *peak;
++        if (const auto tint = AMLGlassesBoost::LensTint(ReadAll(TINT_PATH)))
++          m_tint = {(*tint)[0], (*tint)[1], (*tint)[2]};
++        const std::string status = AMLGlassesBoost::BoostStatus("dv", *boost, *peak);
++        if (status != m_status &&
++            AMLGlassesBoost::WriteWhole(AMLGlassesBoost::BOOST_STATUS_PATH, status))
++          m_status = status;
+       }
+-      m_peak = *peak;
+     }
+   }
+-  m_tint = {};
+-  if (m_gain > 1.0)
+-  {
+-    if (const auto tint = AMLGlassesBoost::LensTint(ReadAll(TINT_PATH)))
+-      m_tint = {(*tint)[0], (*tint)[1], (*tint)[2]};
+-  }
+   const bool tintSaid = m_tint.red == m_saidTint.red && m_tint.green == m_saidTint.green &&
+                         m_tint.blue == m_saidTint.blue;
+   if (std::fabs(m_gain - m_saidGain) > 0.01 || !tintSaid)
+   {
+-    if (m_gain > 1.0)
++    if (Changes())
+       CLog::Log(LOGINFO,
+                 "CAMLGlassesBooster: Dolby Vision x{:.2f} for the glasses, up to {:.0f} nits, "
+                 "lens colour {:.2f} {:.2f} {:.2f}",
+@@ -92,9 +108,9 @@ bool CAMLGlassesBooster::Process(const uint8_t* data, size_t size, std::vector<u
+   if (!data || !AMLGlassesBoost::FindRpu(data, size, nal, end))
+     return false;
+ 
+-  // while as authored every unit looks: the queue holds what went in before
+-  // 3D started, so no more is let in than has to
+-  if (m_untilPoll == 0 || m_gain <= 1.0)
++  // until 3D runs every unit looks: the queue holds what went in before it
++  // started, so no more is let in as authored than has to
++  if (m_untilPoll == 0 || !m_ready)
+   {
+     Poll();
+     m_untilPoll = POLL_UNITS;
+@@ -104,7 +120,7 @@ bool CAMLGlassesBooster::Process(const uint8_t* data, size_t size, std::vector<u
+   // A unit reusing the mapping before it follows that mapping, with the gain it
+   // was written with, whatever 3D has done since
+   const bool reuses = AMLRpuBoost::ReusesMapping(data + nal, end - nal);
+-  if (reuses ? !m_mappingBoosted : m_gain <= 1.0)
++  if (reuses ? !m_mappingBoosted : !Changes())
+   {
+     if (!reuses)
+       m_mappingBoosted = false;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h
+index 3a4c2b5..26bc4da 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h
+@@ -12,22 +12,33 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <string>
+ #include <vector>
+ 
+ //! Dolby Vision while the drivers alternate the eyes for shutter glasses: each
+ //! access unit's RPU brightened by what the shut lenses take, and the open ones,
+-//! up to the sink's peak. Nothing outside that 3D, without the glasses add-on's lens timing, or
+-//! on a sink that states no peak: the stream goes on as it came.
++//! unless the add-on switches that off, up to the sink's peak, and given the lens
++//! tint, which stays either way. Nothing outside that 3D,
++//! without the glasses add-on's lens timing, or on a sink that states no peak:
++//! the stream goes on as it came.
+ class CAMLGlassesBooster
+ {
+ public:
+   //! An Annex B HEVC access unit. True with out holding it, its RPU replaced.
+   bool Process(const uint8_t* data, size_t size, std::vector<uint8_t>& out);
+ 
++  //! Tells the add-on that this Kodi takes its brightness switch.
++  static void Announce();
++
+ private:
+   void Poll();
++  //! something to change in an RPU: a boost or a tint
++  bool Changes() const;
+ 
+   unsigned int m_untilPoll{0};
++  //! 3D runs and the lens timing and the peak are known
++  bool m_ready{false};
++  std::string m_status;
+   double m_gain{1.0};
+   double m_peak{0.0};
+   double m_saidGain{1.0};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesFiles.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesFiles.h
+new file mode 100644
+index 0000000..ddd2acb
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesFiles.h
+@@ -0,0 +1,46 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// What passes between Kodi and the shutter glasses add-on about the boost, in
++// /run/shutter3d: no Kodi includes, so the host tests build it.
++
++#include <cstdio>
++#include <string>
++
++#include <sys/stat.h>
++
++namespace AMLGlassesBoost
++{
++//! the add-on's brightness switch: "0" off
++constexpr const char* BOOST_PATH = "/run/shutter3d/boost";
++//! Kodi's: that it takes the above and writes the below
++constexpr const char* BOOST_TAKEN_PATH = "/run/shutter3d/kodi_boost";
++//! Kodi's: the numbers of the last boost worked out
++constexpr const char* BOOST_STATUS_PATH = "/run/shutter3d/boost_status";
++
++//! A file written whole, its directory made if need be; false when it could not.
++inline bool WriteWhole(const std::string& path, const std::string& text)
++{
++  const size_t slash = path.rfind('/');
++  if (slash != std::string::npos && slash > 0)
++    ::mkdir(path.substr(0, slash).c_str(), 0755);
++  const std::string fresh = path + ".kodi";
++  FILE* f = std::fopen(fresh.c_str(), "w");
++  if (!f)
++    return false;
++  const bool wrote = std::fwrite(text.data(), 1, text.size(), f) == text.size();
++  if (std::fclose(f) != 0 || !wrote || std::rename(fresh.c_str(), path.c_str()) != 0)
++  {
++    std::remove(fresh.c_str());
++    return false;
++  }
++  return true;
++}
++} // namespace AMLGlassesBoost
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp
+index 0439954..4b23e51 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.cpp
+@@ -9,6 +9,7 @@
+ #include "AMLGlassesSdr.h"
+ 
+ #include "AMLGlassesBoostMath.h"
++#include "AMLGlassesFiles.h"
+ #include "utils/log.h"
+ 
+ #include <array>
+@@ -54,7 +55,9 @@ bool Write(const char* path, const std::string& text)
+   return std::fclose(f) == 0 && wrote;
+ }
+ 
+-std::optional<AMLGlassesBoost::SdrAsHdr> Wanted()
++//! What SDR is to be sent with, none to leave it; status gets the boost's
++//! numbers where they can be worked out.
++std::optional<AMLGlassesBoost::SdrAsHdr> Wanted(std::string& status)
+ {
+   const auto refresh = AMLGlassesBoost::EmulatedRefresh(ReadAll(FS3D_STATE_PATH));
+   if (!refresh || !AMLGlassesBoost::SwitchedOn(ReadAll(WANTED_PATH)))
+@@ -66,14 +69,17 @@ std::optional<AMLGlassesBoost::SdrAsHdr> Wanted()
+     peak = AMLGlassesBoost::SinkHdrPeakNits(ReadAll(HDR_CAP_PATH));
+   if (!opens || !peak)
+     return std::nullopt;
+-  const auto shut = AMLGlassesBoost::Gain(*refresh, *opens);
+-  if (!shut)
++  const auto boost = AMLGlassesBoost::Boosted(
++      *refresh, *opens, AMLGlassesBoost::LensTransmission(ReadAll(TRANSMISSION_PATH)),
++      !AMLGlassesBoost::BoostOff(ReadAll(AMLGlassesBoost::BOOST_PATH)));
++  if (!boost)
+     return std::nullopt;
+-  const double passes =
+-      AMLGlassesBoost::LensTransmission(ReadAll(TRANSMISSION_PATH)).value_or(1.0);
+   const auto tint = AMLGlassesBoost::LensTint(ReadAll(TINT_PATH));
+-  return AMLGlassesBoost::SdrHdr(*shut / passes, *peak,
+-                                 tint.value_or(std::array<double, 3>{1.0, 1.0, 1.0}));
++  // switched off, SDR stays SDR
++  const auto sdr = AMLGlassesBoost::SdrHdr(boost->multiplier, *peak,
++                                           tint.value_or(std::array<double, 3>{1.0, 1.0, 1.0}));
++  status = AMLGlassesBoost::BoostStatus("sdr", *boost, *peak, sdr);
++  return sdr;
+ }
+ } // namespace
+ 
+@@ -81,6 +87,7 @@ void CAMLGlassesSdr::Start()
+ {
+   m_untilPoll = 0;
+   m_failed = false;
++  m_status.clear();
+   // a Kodi that died left it asked: take it back whatever we think we asked
+   Write(ASK_PATH, "0");
+   m_asked = "0";
+@@ -95,7 +102,11 @@ void CAMLGlassesSdr::Poll(bool sdr)
+     --m_untilPoll;
+     return;
+   }
+-  const auto wanted = sdr ? Wanted() : std::nullopt;
++  std::string status;
++  const auto wanted = sdr ? Wanted(status) : std::nullopt;
++  if (!status.empty() && status != m_status &&
++      AMLGlassesBoost::WriteWhole(AMLGlassesBoost::BOOST_STATUS_PATH, status))
++    m_status = status;
+   const std::string line = AMLGlassesBoost::SdrHdrLine(wanted);
+   if (line != m_asked)
+   {
+@@ -113,7 +124,8 @@ void CAMLGlassesSdr::Poll(bool sdr)
+   // decoder closing after this one opened takes it back
+   else if (wanted && ReadAll(ASK_PATH).compare(0, line.size(), line) != 0 && !Ask(line))
+     return;
+-  m_untilPoll = m_asked == "0" ? POLL_IDLE : POLL_ASKED;
++  // with its numbers known there is no 3D to wait for, boost or not
++  m_untilPoll = m_asked == "0" && status.empty() ? POLL_IDLE : POLL_ASKED;
+ }
+ 
+ void CAMLGlassesSdr::Stop()
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h
+index 975a239..57f8e9a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesSdr.h
+@@ -11,8 +11,8 @@
+ #include <string>
+ 
+ //! SDR while the drivers alternate the eyes for shutter glasses, with the
+-//! add-on's switch for it on: the video driver is asked to send it as HDR10,
+-//! 100 nit white brightened by what the glasses take and balanced to the lens
++//! add-on's switch for it and its boost on: the video driver is asked to send it
++//! as HDR10, 100 nit white brightened by what the glasses take and balanced to the lens
+ //! tint, up to 70 % of the sink's peak. The driver does it only in the
+ //! emulation it was asked in; Kodi keeps drawing SDR, and the driver converts
+ //! the graphics at the conversion's usual white. Looked at as access units are
+@@ -39,5 +39,6 @@ private:
+ 
+   unsigned int m_untilPoll{0};
+   std::string m_asked{"0"};
++  std::string m_status;
+   bool m_failed{false};
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index d2113df..98de6a3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -26,6 +26,7 @@ if(TARGET ${APP_NAME_LC}::AML)
+   list(APPEND HEADERS AMLCodec.h
+                       AMLGenlock.h
+                       AMLGlassesBoostMath.h
++                      AMLGlassesFiles.h
+                       AMLGlassesBooster.h
+                       AMLGlassesSdr.h
+                       AMLHdr10Plus.h
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index 2aaa743..85f9e6d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -99,6 +99,7 @@ std::unique_ptr<CDVDVideoCodec> CDVDVideoCodecAmlogic::Create(CProcessInfo& proc
+ bool CDVDVideoCodecAmlogic::Register()
+ {
+   CDVDFactoryCodec::RegisterHWVideoCodec("amlogic_dec", CDVDVideoCodecAmlogic::Create);
++  CAMLGlassesBooster::Announce();
+   return true;
+ }
+ 

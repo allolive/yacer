@@ -7,7 +7,11 @@
  */
 
 #include "cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h"
+#include "cores/VideoPlayer/DVDCodecs/Video/AMLGlassesFiles.h"
 
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -114,4 +118,129 @@ TEST(AMLGlassesBoost, TheTransmissionIsOneShare)
   EXPECT_DOUBLE_EQ(LensTransmission("1").value(), 1.0);
   for (const char* text : {"", "0.19", "1.01", "40", "0.4 x", "nan", "-0.4"})
     EXPECT_FALSE(LensTransmission(text).has_value()) << text;
+}
+
+TEST(AMLGlassesBoost, SdrWhiteIsItsHundredNitsTimesTheGain)
+{
+  const auto sdr = SdrHdr(10.18, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(sdr.has_value());
+  EXPECT_EQ(sdr->white, 1018U);
+  EXPECT_EQ(sdr->shares[0], 1000U);
+  EXPECT_EQ(sdr->shares[2], 1000U);
+  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000");
+  EXPECT_EQ(SdrHdrLine(std::nullopt), "0");
+}
+
+TEST(AMLGlassesBoost, SdrStaysWithinSeventyPercentOfThePeak)
+{
+  const auto sdr = SdrHdr(30.0, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(sdr.has_value());
+  EXPECT_EQ(sdr->white, 1739U);
+  EXPECT_NEAR(sdr->multiplier, 17.395, 0.001);
+}
+
+TEST(AMLGlassesBoost, SdrTintKeepsLuminanceAndItsStrongestChannelUnderTheCap)
+{
+  const std::array<double, 3> tint{1.0, 0.91, 1.05};
+  for (const double gain : {10.18, 30.0})
+  {
+    const auto sdr = SdrHdr(gain, 2485.0, tint);
+    ASSERT_TRUE(sdr.has_value());
+    EXPECT_LE(sdr->white, 1739U);
+    EXPECT_EQ(sdr->shares[2], 1000U);
+    EXPECT_NEAR(sdr->shares[1], 867.0, 1.0);
+    const double luminance =
+        (0.2627 * sdr->shares[0] + 0.6780 * sdr->shares[1] + 0.0593 * sdr->shares[2]) / 1000.0 *
+        sdr->white;
+    EXPECT_NEAR(luminance, 100.0 * sdr->multiplier, 3.0);
+  }
+}
+
+TEST(AMLGlassesBoost, SdrIsLeftAloneWithoutTheSwitchAGainOrAPeak)
+{
+  EXPECT_FALSE(SwitchedOn(""));
+  EXPECT_FALSE(SwitchedOn("0\n"));
+  EXPECT_TRUE(SwitchedOn("1\n"));
+  EXPECT_FALSE(SdrHdr(1.0, 2485.0, {1.0, 1.0, 1.0}).has_value());
+  EXPECT_FALSE(SdrHdr(10.0, 0.0, {1.0, 1.0, 1.0}).has_value());
+  EXPECT_FALSE(SdrHdr(10.0, 120.0, {1.0, 1.0, 1.0}).has_value());
+}
+
+TEST(AMLGlassesBoost, TheHdrStaticMetadataStatesAPeak)
+{
+  const auto cap = [](const char* pq, const char* max) {
+    return std::string("HDR Static Metadata:\n    Supported EOTF:\n        SMPTE ST 2084: ") + pq +
+           "\n    Luminance Data\n        Max: " + max + "\n        Avg: 0\n        Min: 0\n";
+  };
+  // code 138: 50 * 2^(138 / 32)
+  EXPECT_NEAR(SinkHdrPeakNits(cap("1", "138")).value(), 993.49, 0.1);
+  for (const char* max : {"0", "", "-3", "256", "x"})
+    EXPECT_FALSE(SinkHdrPeakNits(cap("1", max)).has_value()) << max;
+  EXPECT_FALSE(SinkHdrPeakNits(cap("0", "138")).has_value());
+  EXPECT_FALSE(SinkHdrPeakNits("").has_value());
+}
+
+TEST(AMLGlassesBoost, TheBoostIsSwitchedOffOnlyByAZero)
+{
+  EXPECT_TRUE(BoostOff("0\n"));
+  EXPECT_TRUE(BoostOff("0"));
+  for (const char* text : {"", "1\n", "on"})
+    EXPECT_FALSE(BoostOff(text)) << text;
+}
+
+TEST(AMLGlassesBoost, TheBoostIsTheCalculatedOneOrNone)
+{
+  const auto on = Boosted(96.0, 5300, 0.4);
+  ASSERT_TRUE(on.has_value());
+  EXPECT_NEAR(on->open, 0.2456, 0.0001);
+  EXPECT_NEAR(on->openUs, 5116.7, 0.1);
+  EXPECT_NEAR(on->calculated, 10.18, 0.01);
+  EXPECT_DOUBLE_EQ(on->multiplier, on->calculated);
+  // a lens said to hold more back: brighter
+  EXPECT_NEAR(Boosted(96.0, 5300, 0.2)->multiplier, 20.36, 0.01);
+  const auto off = Boosted(96.0, 5300, 0.4, false);
+  EXPECT_DOUBLE_EQ(off->multiplier, 1.0);
+  EXPECT_NEAR(off->calculated, 10.18, 0.01);
+  EXPECT_FALSE(Boosted(96.0, 20000, 0.4).has_value());
+}
+
+TEST(AMLGlassesBoost, SdrSwitchedOffStaysSdr)
+{
+  EXPECT_FALSE(SdrHdr(Boosted(96.0, 5300, 0.4, false)->multiplier, 2485.0, {1.0, 0.91, 1.05}));
+}
+
+TEST(AMLGlassesBoost, TheStatusSaysTheNumbers)
+{
+  const auto boost = Boosted(96.0, 5300, 0.4).value();
+  EXPECT_EQ(BoostStatus("dv", boost, 2485.0), "film dv\nopen 24.6\nopen_us 5117\ntransmission 40\n"
+                                              "calculated 10.18\nboost 1\n"
+                                              "multiplier 10.18\npeak 2485\n");
+  const auto sdr = SdrHdr(boost.multiplier, 2485.0, {1.0, 1.0, 1.0});
+  const std::string status = BoostStatus("sdr", boost, 2485.0, sdr);
+  EXPECT_NE(status.find("cap 1740\nused 10.18\nwhite 1018\nstrongest 1017\n"), std::string::npos)
+      << status;
+  const std::string off = BoostStatus("sdr", Boosted(96.0, 5300, 0.4, false).value(), 2485.0);
+  EXPECT_NE(off.find("boost 0\nmultiplier 1.00\n"), std::string::npos) << off;
+  EXPECT_NE(off.find("cap 1740\nused 1.00\n"), std::string::npos) << off;
+  EXPECT_EQ(off.find("white"), std::string::npos) << off;
+}
+
+TEST(AMLGlassesBoost, AFileForTheAddOnIsWrittenWhole)
+{
+  char dir[] = "/tmp/glassesXXXXXX";
+  ASSERT_NE(mkdtemp(dir), nullptr);
+  const std::string made = std::string{dir} + "/run";
+  const std::string path = made + "/status";
+  ASSERT_TRUE(WriteWhole(path, "one\n"));
+  ASSERT_TRUE(WriteWhole(path, "two\n"));
+  FILE* f = std::fopen(path.c_str(), "r");
+  ASSERT_NE(f, nullptr);
+  char text[16] = {};
+  EXPECT_EQ(std::fread(text, 1, sizeof(text), f), 4U);
+  std::fclose(f);
+  EXPECT_STREQ(text, "two\n");
+  EXPECT_FALSE(WriteWhole(path + "/under/a/file", "x"));
+  std::remove(path.c_str());
+  std::remove(made.c_str());
+  std::remove(dir);
 }
