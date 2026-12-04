@@ -350,3 +350,35 @@ TEST(AMLFs3dModeSet, AHotplugSwitchAlwaysSetsTheLinkAgain)
   EXPECT_TRUE(AMLFs3d::UpdateAfterModeSet(true, true, false, false));
   EXPECT_TRUE(AMLFs3d::UpdateAfterModeSet(true, true, false, true));
 }
+
+TEST(AMLFs3dEntryOnce, TheFirstAskWhileNotEmulatingForces)
+{
+  AMLFs3d::EntryOnce entry;
+  EXPECT_TRUE(entry.Force(true, true, true, false, "1080p60 fp"));
+  // refused: the renderer sets the resolution again, and nothing is forced
+  EXPECT_FALSE(entry.Force(true, true, true, false, "1080p60 fp"));
+  // another mode asked for is another entry
+  EXPECT_TRUE(entry.Force(true, true, true, false, "1080p24 fp"));
+}
+
+TEST(AMLFs3dEntryOnce, TheNextFilmIsForcedAgain)
+{
+  AMLFs3d::EntryOnce entry;
+  EXPECT_TRUE(entry.Force(true, true, true, false, "1080p60 fp"));
+  EXPECT_FALSE(entry.Force(true, true, true, true, "1080p60 fp"));
+  // the desktop kept hardware based at the stop, on a 2D mode
+  EXPECT_FALSE(entry.Force(true, true, false, false, "1080p60"));
+  EXPECT_TRUE(entry.Force(true, true, true, false, "1080p60 fp"));
+  // or the stop alone
+  entry.Reset();
+  EXPECT_TRUE(entry.Force(true, true, true, false, "1080p60 fp"));
+}
+
+TEST(AMLFs3dEntryOnce, NothingIsForcedWhileEmulatingOrWithoutEmulation)
+{
+  AMLFs3d::EntryOnce entry;
+  EXPECT_FALSE(entry.Force(true, true, true, true, "1080p24 fp"));
+  EXPECT_FALSE(entry.Force(true, true, true, false, "1080p24 fp"));
+  EXPECT_FALSE(entry.Force(false, true, true, false, "1080p60 fp"));
+  EXPECT_FALSE(entry.Force(true, false, true, false, "1080p60 fp"));
+}

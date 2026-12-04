@@ -1,0 +1,2624 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 19:00:00 -0500
+Subject: [PATCH] AML: Dolby Vision in glasses 3D as bright as authored
+
+Shutter glasses give each eye the picture for about a quarter of the time,
+so a Dolby Vision film looks that much darker. While the drivers alternate
+the eyes, each access unit's RPU is rewritten: the luma reshaping curve is
+the authored one with its light multiplied by one over the share of time an
+eye's lens is open, the chroma widened to match, and the source maximum, L1,
+L3 and L6 follow. Where that would pass the sink's peak (the Dolby VSVDB),
+the top rolls off (BT.2390) and the dark and middle tones keep the gain.
+
+An open lens holds light back as well: where the add-on says how much it
+lets through (/run/shutter3d/transmission), the gain makes up for that too.
+
+The lens timing is the glasses add-on's (/run/shutter3d/lens). Without it,
+without a stated sink peak, outside the drivers' 3D, or on an RPU the writer
+does not understand in full, the stream goes on as it came. Nothing to set.
+
+A lens tint the add-on may tell as well (/run/shutter3d/tint, red, green and
+blue gains) goes into the luma column of that matrix, each row scaled so that
+a middle grey comes out in that white balance. The balance grows with the
+level, and the roll-off leaves its strongest channel room under the peak.
+
+A unit reusing the mapping of an earlier one is rewritten with the gain that
+mapping was written with. Units queued when 3D ends in the middle of a film
+stay brightened until they have played.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+new file mode 100644
+index 0000000..3e51d26
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+@@ -0,0 +1,199 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++// The numbers behind the Dolby Vision boost for shutter glasses: pure, so the
++// host tests build it.
++
++#include <algorithm>
++#include <array>
++#include <cctype>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace AMLGlassesBoost
++{
++
++//! The real refresh while the drivers emulate frame packing, from fs3d_state
++//! ("on <film rate> <refresh> ..."); none otherwise.
++inline std::optional<double> EmulatedRefresh(std::string_view state)
++{
++  if (state.substr(0, 3) != "on ")
++    return std::nullopt;
++  const std::string rest{state.substr(3)};
++  char* end = nullptr;
++  const double film = std::strtod(rest.c_str(), &end);
++  const char* second = end;
++  const double refresh = std::strtod(second, &end);
++  if (end == second || !(film > 0.0) || !(refresh >= 2.0 * film) || refresh > 1000.0)
++    return std::nullopt;
++  return refresh;
++}
++
++//! How long after each eye's refresh starts its lens opens, in us, as the
++//! glasses add-on writes it; none when it is not a number.
++inline std::optional<int> LensOpensAfter(std::string_view text)
++{
++  const std::string s{text};
++  char* end = nullptr;
++  const long us = std::strtol(s.c_str(), &end, 10);
++  if (end == s.c_str() || us < 0 || us > 100000)
++    return std::nullopt;
++  while (*end && std::isspace(static_cast<unsigned char>(*end)))
++    ++end;
++  if (*end)
++    return std::nullopt;
++  return static_cast<int>(us);
++}
++
++//! The base layer's RPU unit in an Annex B access unit: its first byte and the
++//! one past it, zeros before the next start code left out. It need not come
++//! last: MV-HEVC rewritten for the eyes has the second view's slice after it.
++inline bool FindRpu(const uint8_t* data, size_t size, size_t& nal, size_t& end)
++{
++  // the one of a start code's three bytes at or after from, or size
++  const auto code = [data, size](size_t from) {
++    for (size_t i = from + 2; i < size; ++i)
++    {
++      const void* found = std::memchr(data + i, 1, size - i);
++      if (!found)
++        break;
++      i = static_cast<size_t>(static_cast<const uint8_t*>(found) - data);
++      if (data[i - 1] == 0 && data[i - 2] == 0)
++        return i;
++    }
++    return size;
++  };
++  for (size_t one = code(0); one < size; one = code(one + 1))
++  {
++    const size_t at = one + 1;
++    // type 62, layer 0
++    if (at + 2 > size || ((data[at] >> 1) & 0x3f) != 62 || (data[at] & 1) != 0 ||
++        (data[at + 1] >> 3) != 0)
++      continue;
++    const size_t next = code(at);
++    nal = at;
++    end = next < size ? next - 2 : size;
++    while (end > nal && data[end - 1] == 0)
++      --end;
++    return true;
++  }
++  return false;
++}
++
++//! How much of the light an open lens lets through, as the glasses add-on
++//! writes it: 0.2 to 1; none for anything else.
++inline std::optional<double> LensTransmission(std::string_view text)
++{
++  const std::string s{text};
++  char* end = nullptr;
++  const double share = std::strtod(s.c_str(), &end);
++  if (end == s.c_str() || !(share >= 0.2 && share <= 1.0))
++    return std::nullopt;
++  while (*end && std::isspace(static_cast<unsigned char>(*end)))
++    ++end;
++  if (*end)
++    return std::nullopt;
++  return share;
++}
++
++//! What the lenses' colour is made up with, as the glasses add-on writes it:
++//! red, green and blue gains, each 0.5 to 1.5; none for anything else.
++inline std::optional<std::array<double, 3>> LensTint(std::string_view text)
++{
++  const std::string s{text};
++  const char* at = s.c_str();
++  std::array<double, 3> gains{};
++  for (double& gain : gains)
++  {
++    char* end = nullptr;
++    gain = std::strtod(at, &end);
++    if (end == at || !(gain >= 0.5 && gain <= 1.5))
++      return std::nullopt;
++    at = end;
++  }
++  while (*at && std::isspace(static_cast<unsigned char>(*at)))
++    ++at;
++  if (*at)
++    return std::nullopt;
++  return gains;
++}
++
++//! The light each eye misses while its lens is shut, made up: one over the
++//! share of the time it is open. An eye has every other refresh, and in it the
++//! lens opens opensAfterUs in and stays open to the end. Never below 1; none
++//! for a lens that does not open.
++inline std::optional<double> Gain(double refreshHz, int opensAfterUs)
++{
++  if (!(refreshHz > 0.0) || opensAfterUs < 0)
++    return std::nullopt;
++  const double refreshUs = 1e6 / refreshHz;
++  const double open = (refreshUs - opensAfterUs) / (2.0 * refreshUs);
++  // under a twentieth of the time: not a glasses timing
++  if (open < 0.05)
++    return std::nullopt;
++  return std::max(1.0, 1.0 / open);
++}
++
++//! How much the chroma is widened with the luma, so that colours keep their
++//! strength: 1 at no gain, 1.10 at four times.
++inline double Chroma(double gain)
++{
++  return 1.0 + 0.05 * std::log2(std::max(1.0, gain));
++}
++
++//! The sink's Dolby Vision peak in nits from dv_cap's "VSVDB: <hex>" line,
++//! versions 1 and 2; none when it says none.
++inline std::optional<double> SinkPeakNits(std::string_view dvCap)
++{
++  const size_t at = dvCap.find("VSVDB: ");
++  if (at == std::string_view::npos)
++    return std::nullopt;
++  std::vector<uint8_t> bytes;
++  int high = -1;
++  for (size_t i = at + 7; i < dvCap.size() && std::isxdigit(static_cast<unsigned char>(dvCap[i]));
++       ++i)
++  {
++    const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(dvCap[i])));
++    const int v = c <= '9' ? c - '0' : c - 'a' + 10;
++    if (high < 0)
++      high = v;
++    else
++    {
++      bytes.push_back(static_cast<uint8_t>(high << 4 | v));
++      high = -1;
++    }
++  }
++  // header, extended tag, the Dolby OUI, then the version byte
++  if (bytes.size() < 8 || bytes[2] != 0x46 || bytes[3] != 0xd0 || bytes[4] != 0x00)
++    return std::nullopt;
++  switch (bytes[5] >> 5)
++  {
++    case 1:
++      return 100.0 + 50.0 * (bytes[6] >> 1);
++    case 2:
++    {
++      static constexpr int PEAK[32] = {94,   110,  129,  150,  175,  204,  237,  276,
++                                       320,  372,  431,  499,  578,  670,  775,  897,
++                                       1037, 1200, 1387, 1605, 1856, 2147, 2485, 2876,
++                                       3330, 3857, 4470, 5183, 6014, 6982, 8113, 9434};
++      return PEAK[bytes[7] >> 3];
++    }
++    default:
++      return std::nullopt;
++  }
++}
++
++} // namespace AMLGlassesBoost
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp
+new file mode 100644
+index 0000000..16a6e23
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.cpp
+@@ -0,0 +1,136 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AMLGlassesBooster.h"
++
++#include "AMLGlassesBoostMath.h"
++#include "AMLRpuBoost.h"
++#include "utils/log.h"
++
++#include <cmath>
++#include <cstdio>
++#include <string>
++
++namespace
++{
++constexpr const char* FS3D_STATE_PATH = "/sys/class/amhdmitx/amhdmitx0/fs3d_state";
++constexpr const char* DV_CAP_PATH = "/sys/class/amhdmitx/amhdmitx0/dv_cap";
++//! the glasses add-on writes how long into each eye's refresh its lens opens
++constexpr const char* LENS_PATH = "/run/shutter3d/lens";
++//! what makes up for the colour of its lenses, and how much of the light an
++//! open one lets through
++constexpr const char* TINT_PATH = "/run/shutter3d/tint";
++constexpr const char* TRANSMISSION_PATH = "/run/shutter3d/transmission";
++constexpr unsigned int POLL_UNITS = 12;
++
++
++std::string ReadAll(const char* path)
++{
++  std::string text;
++  if (FILE* f = std::fopen(path, "r"))
++  {
++    char buf[512];
++    size_t n;
++    while (text.size() < 8192 && (n = std::fread(buf, 1, sizeof(buf), f)) > 0)
++      text.append(buf, n);
++    std::fclose(f);
++  }
++  return text;
++}
++} // namespace
++
++void CAMLGlassesBooster::Poll()
++{
++  m_gain = 1.0;
++  const auto refresh = AMLGlassesBoost::EmulatedRefresh(ReadAll(FS3D_STATE_PATH));
++  if (refresh)
++  {
++    const auto opens = AMLGlassesBoost::LensOpensAfter(ReadAll(LENS_PATH));
++    const auto peak = AMLGlassesBoost::SinkPeakNits(ReadAll(DV_CAP_PATH));
++    if (opens && peak)
++    {
++      if (const auto shut = AMLGlassesBoost::Gain(*refresh, *opens))
++      {
++        const auto passes = AMLGlassesBoost::LensTransmission(ReadAll(TRANSMISSION_PATH));
++        m_gain = *shut / passes.value_or(1.0);
++      }
++      m_peak = *peak;
++    }
++  }
++  m_tint = {};
++  if (m_gain > 1.0)
++  {
++    if (const auto tint = AMLGlassesBoost::LensTint(ReadAll(TINT_PATH)))
++      m_tint = {(*tint)[0], (*tint)[1], (*tint)[2]};
++  }
++  const bool tintSaid = m_tint.red == m_saidTint.red && m_tint.green == m_saidTint.green &&
++                        m_tint.blue == m_saidTint.blue;
++  if (std::fabs(m_gain - m_saidGain) > 0.01 || !tintSaid)
++  {
++    if (m_gain > 1.0)
++      CLog::Log(LOGINFO,
++                "CAMLGlassesBooster: Dolby Vision x{:.2f} for the glasses, up to {:.0f} nits, "
++                "lens colour {:.2f} {:.2f} {:.2f}",
++                m_gain, m_peak, m_tint.red, m_tint.green, m_tint.blue);
++    else
++      CLog::Log(LOGINFO, "CAMLGlassesBooster: Dolby Vision as authored");
++    m_saidGain = m_gain;
++    m_saidTint = m_tint;
++  }
++}
++
++bool CAMLGlassesBooster::Process(const uint8_t* data, size_t size, std::vector<uint8_t>& out)
++{
++  size_t nal = 0;
++  size_t end = 0;
++  // without an RPU there is nothing to do, and nothing to ask the drivers
++  if (!data || !AMLGlassesBoost::FindRpu(data, size, nal, end))
++    return false;
++
++  // while as authored every unit looks: the queue holds what went in before
++  // 3D started, so no more is let in than has to
++  if (m_untilPoll == 0 || m_gain <= 1.0)
++  {
++    Poll();
++    m_untilPoll = POLL_UNITS;
++  }
++  --m_untilPoll;
++
++  // A unit reusing the mapping before it follows that mapping, with the gain it
++  // was written with, whatever 3D has done since
++  const bool reuses = AMLRpuBoost::ReusesMapping(data + nal, end - nal);
++  if (reuses ? !m_mappingBoosted : m_gain <= 1.0)
++  {
++    if (!reuses)
++      m_mappingBoosted = false;
++    return false;
++  }
++  const double gain = reuses ? m_mappingGain : m_gain;
++  const double peak = reuses ? m_mappingPeak : m_peak;
++  std::vector<uint8_t> rpu;
++  if (!AMLRpuBoost::Apply(data + nal, end - nal, gain, AMLGlassesBoost::Chroma(gain), peak, rpu,
++                          0.0, 0.0, m_tint))
++  {
++    if (!m_saidRefused)
++      CLog::Log(LOGWARNING, "CAMLGlassesBooster: this film's RPU is not one it can brighten");
++    m_saidRefused = true;
++    if (!reuses)
++      m_mappingBoosted = false;
++    return false;
++  }
++  if (!reuses)
++  {
++    m_mappingBoosted = true;
++    m_mappingGain = gain;
++    m_mappingPeak = peak;
++  }
++  out.assign(data, data + nal);
++  out.insert(out.end(), rpu.begin(), rpu.end());
++  out.insert(out.end(), data + end, data + size);
++  return true;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h
+new file mode 100644
+index 0000000..3a4c2b5
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBooster.h
+@@ -0,0 +1,42 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "AMLRpuBoost.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++//! Dolby Vision while the drivers alternate the eyes for shutter glasses: each
++//! access unit's RPU brightened by what the shut lenses take, and the open ones,
++//! up to the sink's peak. Nothing outside that 3D, without the glasses add-on's lens timing, or
++//! on a sink that states no peak: the stream goes on as it came.
++class CAMLGlassesBooster
++{
++public:
++  //! An Annex B HEVC access unit. True with out holding it, its RPU replaced.
++  bool Process(const uint8_t* data, size_t size, std::vector<uint8_t>& out);
++
++private:
++  void Poll();
++
++  unsigned int m_untilPoll{0};
++  double m_gain{1.0};
++  double m_peak{0.0};
++  double m_saidGain{1.0};
++  AMLRpuBoost::Tint m_tint;
++  AMLRpuBoost::Tint m_saidTint;
++  bool m_saidRefused{false};
++  //! the last mapping sent was brightened, and by what: a unit that reuses it
++  //! is rewritten with the same
++  bool m_mappingBoosted{false};
++  double m_mappingGain{1.0};
++  double m_mappingPeak{0.0};
++};
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLRpuBoost.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLRpuBoost.cpp
+new file mode 100644
+index 0000000..a6b7fa1
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLRpuBoost.cpp
+@@ -0,0 +1,2006 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "AMLRpuBoost.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstring>
++#include <utility>
++
++// Fused multiply-add would round the curve fit differently from one CPU to the next
++#if defined(__clang__)
++#pragma STDC FP_CONTRACT OFF
++#elif defined(__GNUC__)
++#pragma GCC optimize("fp-contract=off")
++#endif
++
++namespace
++{
++constexpr uint8_t NAL_HEADER_0 = 0x7C;
++constexpr uint8_t NAL_HEADER_1 = 0x01;
++constexpr uint8_t RPU_PREFIX = 0x19;
++constexpr uint8_t RPU_FINAL_BYTE = 0x80;
++
++constexpr int COMPONENTS = 3;
++constexpr int MAX_PIECES = 8;
++constexpr int BL_MAX_CODE = 1023;
++constexpr uint32_t MAX_LOG2_DENOM = 23;
++constexpr int64_t MAX_COEF_INT_IN = 1024;
++constexpr int64_t MAX_MMR_INT_IN = 65536;
++constexpr uint32_t MAPPING_POLYNOMIAL = 0;
++constexpr uint32_t MAPPING_MMR = 1;
++constexpr uint32_t MAX_MMR_ORDER_MINUS1 = 2;
++// cross terms of the three components, per MMR order
++constexpr int MMR_TERMS = 7;
++constexpr double MAX_COEF_OUT = 1048576.0;
++constexpr uint32_t MAX_EXT_BLOCKS = 255;
++// CRC32 and the final byte
++constexpr size_t TAIL_BYTES = 5;
++// a second set of extension blocks is read when this much precedes the CRC32
++constexpr size_t CMV40_MIN_BITS = 16;
++// room for the rewritten curves, which can be longer than the originals
++constexpr size_t MAX_RPU_OUT = AMLRpuBoost::MAX_NAL_SIZE + 2048;
++
++constexpr double PQ_M1 = 2610.0 / 16384.0;
++constexpr double PQ_M2 = 2523.0 / 32.0;
++constexpr double PQ_C1 = 3424.0 / 4096.0;
++constexpr double PQ_C2 = 2413.0 / 128.0;
++constexpr double PQ_C3 = 2392.0 / 128.0;
++
++// the square term of the composer is bounded
++constexpr double C2_MOST = 60.0;
++constexpr int FIT_STEPS = 64;
++// a rolled off curve also keeps its other coefficients within the composer
++constexpr double COEF_LEAST = -64.0;
++constexpr double COEF_MOST = 63.999;
++// below this the rounding of the coefficients is too coarse to hold a ceiling
++constexpr unsigned ROLLOFF_MIN_LOG2_DENOM = 12;
++// stands for no lower limit on where a piece starts
++constexpr double NO_FLOOR = -1000.0;
++constexpr double NO_CEILING = 1000.0;
++// A luma curve is given new pivots where its authored pieces cannot follow the
++// lifted curve this closely, and the RPU is refused if new pivots cannot either.
++// In 12 bit PQ codes, wherever the wanted light is above ERROR_NITS.
++constexpr double ERROR_MOST = 16.0;
++constexpr double ERROR_NITS = 1.0;
++// what an error below that light counts for in placing the pivots
++constexpr double DARK_WEIGHT = 0.25;
++// places per piece that the search for pivots looks at
++constexpr int SEARCH_SAMPLES = 48;
++// two places for every base layer code: the codes and half way between them
++constexpr int HALF_CODES = 2 * BL_MAX_CODE;
++// a larger step down between two authored pieces is theirs to keep
++constexpr double AUTHORED_STEP = 2.0 / 4095.0;
++
++constexpr std::array<uint32_t, 256> MakeCrcTable()
++{
++  std::array<uint32_t, 256> table{};
++  for (uint32_t i = 0; i < 256; ++i)
++  {
++    uint32_t crc = i << 24;
++    for (int bit = 0; bit < 8; ++bit)
++      crc = (crc & 0x80000000U) ? (crc << 1) ^ 0x04C11DB7U : crc << 1;
++    table[i] = crc;
++  }
++  return table;
++}
++
++constexpr std::array<uint32_t, 256> CRC_TABLE = MakeCrcTable();
++
++// CRC-32/MPEG-2
++uint32_t Crc32(const uint8_t* data, size_t size)
++{
++  uint32_t crc = 0xFFFFFFFFU;
++  for (size_t i = 0; i < size; ++i)
++    crc = (crc << 8) ^ CRC_TABLE[(crc >> 24) ^ data[i]];
++  return crc;
++}
++
++// Reads past the end return zero and latch the failure
++class CBitReader
++{
++public:
++  CBitReader(const uint8_t* data, size_t bytes) : m_data(data), m_bits(bytes * 8) {}
++
++  bool Ok() const { return m_ok; }
++  void Fail() { m_ok = false; }
++  size_t Pos() const { return m_pos; }
++  size_t Left() const { return m_bits - m_pos; }
++
++  uint32_t Read(unsigned count)
++  {
++    if (!m_ok || count > 32 || count > Left())
++    {
++      m_ok = false;
++      return 0;
++    }
++    uint32_t value = 0;
++    while (count > 0)
++    {
++      const unsigned offset = m_pos & 7;
++      const unsigned take = count < 8 - offset ? count : 8 - offset;
++      const unsigned chunk = (m_data[m_pos >> 3] >> (8 - offset - take)) & ((1U << take) - 1);
++      value = (value << take) | chunk;
++      m_pos += take;
++      count -= take;
++    }
++    return value;
++  }
++
++  bool Flag() { return Read(1) != 0; }
++
++  void Skip(size_t count)
++  {
++    if (!m_ok || count > Left())
++      m_ok = false;
++    else
++      m_pos += count;
++  }
++
++  // Exp-Golomb, limited to values that fit 31 bits
++  uint32_t ReadUe()
++  {
++    unsigned zeros = 0;
++    while (m_ok && !Flag())
++    {
++      if (++zeros > 30)
++        m_ok = false;
++    }
++    if (!m_ok)
++      return 0;
++    return (1U << zeros) - 1 + Read(zeros);
++  }
++
++  int64_t ReadSe()
++  {
++    const int64_t code = ReadUe();
++    return (code & 1) ? (code + 1) / 2 : -(code / 2);
++  }
++
++  // Zero bits up to the next byte boundary
++  void Align()
++  {
++    const unsigned pad = (8 - (m_pos & 7)) & 7;
++    if (Read(pad) != 0)
++      m_ok = false;
++  }
++
++private:
++  const uint8_t* m_data;
++  size_t m_bits;
++  size_t m_pos{0};
++  bool m_ok{true};
++};
++
++class CBitWriter
++{
++public:
++  CBitWriter(uint8_t* data, size_t bytes) : m_data(data), m_bits(bytes * 8) {}
++
++  bool Ok() const { return m_ok; }
++  size_t Bytes() const { return (m_pos + 7) >> 3; }
++
++  void Write(uint32_t value, unsigned count)
++  {
++    if (!m_ok || count > 32 || count > m_bits - m_pos)
++    {
++      m_ok = false;
++      return;
++    }
++    while (count > 0)
++    {
++      const unsigned offset = m_pos & 7;
++      const unsigned take = count < 8 - offset ? count : 8 - offset;
++      const unsigned chunk = (value >> (count - take)) & ((1U << take) - 1);
++      if (offset == 0)
++        m_data[m_pos >> 3] = 0;
++      m_data[m_pos >> 3] |= static_cast<uint8_t>(chunk << (8 - offset - take));
++      m_pos += take;
++      count -= take;
++    }
++  }
++
++  void WriteUe(uint32_t value)
++  {
++    const uint32_t code = value + 1;
++    unsigned length = 0;
++    while (length < 32 && (code >> length) != 0)
++      ++length;
++    if (length == 0)
++    {
++      m_ok = false;
++      return;
++    }
++    Write(0, length - 1);
++    Write(code, length);
++  }
++
++  void WriteSe(int64_t value)
++  {
++    WriteUe(static_cast<uint32_t>(value > 0 ? 2 * value - 1 : -2 * value));
++  }
++
++  void Align() { Write(0, (8 - (m_pos & 7)) & 7); }
++
++  // Append the bits [from, to) of src
++  void Copy(const uint8_t* src, size_t from, size_t to)
++  {
++    if (to < from || !m_ok || to - from > m_bits - m_pos)
++    {
++      m_ok = false;
++      return;
++    }
++    if ((from & 7) == 0 && (m_pos & 7) == 0)
++    {
++      const size_t bytes = (to - from) >> 3;
++      std::memcpy(m_data + (m_pos >> 3), src + (from >> 3), bytes);
++      m_pos += bytes * 8;
++      from += bytes * 8;
++    }
++    CBitReader reader(src, (to + 7) >> 3);
++    reader.Skip(from);
++    while (from < to)
++    {
++      const unsigned take = to - from < 32 ? static_cast<unsigned>(to - from) : 32;
++      Write(reader.Read(take), take);
++      from += take;
++    }
++  }
++
++private:
++  uint8_t* m_data;
++  size_t m_bits;
++  size_t m_pos{0};
++  bool m_ok{true};
++};
++
++// Overwrite a fixed width field in place; the position comes from a successful read
++void PutBits(uint8_t* data, size_t pos, uint32_t value, unsigned count)
++{
++  for (unsigned i = 0; i < count; ++i, ++pos)
++  {
++    const uint8_t mask = static_cast<uint8_t>(0x80 >> (pos & 7));
++    if ((value >> (count - 1 - i)) & 1)
++      data[pos >> 3] |= mask;
++    else
++      data[pos >> 3] &= static_cast<uint8_t>(~mask);
++  }
++}
++
++uint32_t GetBits(const uint8_t* data, size_t pos, unsigned count)
++{
++  CBitReader reader(data, (pos + count + 7) >> 3);
++  reader.Skip(pos);
++  return reader.Read(count);
++}
++
++double PqToNits(double e)
++{
++  const double p = std::pow(std::fmax(e, 0.0), 1.0 / PQ_M2);
++  return 10000.0 * std::pow(std::fmax(p - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * p), 1.0 / PQ_M1);
++}
++
++double NitsToPq(double nits)
++{
++  const double y = std::pow(std::fmax(nits, 0.0) / 10000.0, PQ_M1);
++  return std::pow((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y), PQ_M2);
++}
++
++// The brightness change asked for
++struct Gain
++{
++  double gain{0.0};
++  double lo{0.0}; // light up to which nothing changes
++  double hi{0.0}; // light from which the whole gain applies; not above lo: everywhere
++  double span{0.0}; // log(hi / lo)
++  double peak{0.0}; // of the sink in nits; zero: no limit
++
++  // the roll-off towards the peak, all unused unless rolloff is set
++  bool rolloff{false};
++  double most{0.0}; // the boosted source maximum in nits
++  double top{0.0}; // the same in PQ, which the roll-off is normalised to
++  double target{0.0}; // the peak, normalised
++  double knee{0.0}; // where the roll-off starts, normalised
++  uint32_t peakCode{0}; // the highest 12 bit PQ code not above the peak
++  double ceiling{0.0}; // the same for the luma curve: its highest 12 bit output
++
++  // how the DM luma matrix turns the output of the luma curve into PQ:
++  // pq = (curve - offset) * scale, which narrow range signals need
++  double scale{1.0};
++  double offset{0.0};
++
++  bool Narrow() const { return scale != 1.0 || offset != 0.0; }
++
++  bool operator!=(const Gain& other) const
++  {
++    return gain != other.gain || lo != other.lo || hi != other.hi || scale != other.scale ||
++           offset != other.offset || rolloff != other.rolloff ||
++           (rolloff && (peak != other.peak || most != other.most));
++  }
++};
++
++bool MakeGain(double gain, double peak, double lo, double hi, Gain& result)
++{
++  if (!(std::isfinite(gain) && gain > 0.0 && std::isfinite(lo) && lo >= 0.0 && std::isfinite(hi) &&
++        hi >= 0.0 && std::isfinite(peak) && peak >= 0.0))
++    return false;
++  result = {};
++  result.gain = gain;
++  result.lo = lo;
++  result.hi = hi;
++  result.peak = peak;
++  if (hi > lo)
++  {
++    // infinite for a lower end of zero, or next to it, which leaves no curve
++    result.span = std::log(hi / lo);
++    if (!std::isfinite(result.span))
++      return false;
++  }
++  return true;
++}
++
++// A roll-off is needed if the gain takes the source maximum of the RPU past the peak
++bool SetSourceMax(Gain& gain, uint32_t sourceMax)
++{
++  if (gain.peak <= 0.0)
++    return true;
++  const double most = gain.gain * PqToNits(sourceMax / 4095.0);
++  if (most <= gain.peak)
++    return true;
++  const double top = NitsToPq(most);
++  if (!std::isfinite(most) || !std::isfinite(top))
++    return false;
++  const double target = NitsToPq(gain.peak) / top;
++  const double knee = 1.5 * target - 0.5;
++  // past the peak by no more than the arithmetic can tell
++  if (!(knee < 1.0))
++    return true;
++  // below zero the spline would pull black down
++  if (knee < 0.0)
++    return false;
++  gain.rolloff = true;
++  gain.most = most;
++  gain.top = top;
++  gain.target = target;
++  gain.knee = knee;
++  gain.peakCode =
++      static_cast<uint32_t>(std::fmin(std::floor(NitsToPq(gain.peak) * 4095.0 + 1e-9), 4095.0));
++  const double curvePeak = NitsToPq(gain.peak) / gain.scale + gain.offset;
++  gain.ceiling = std::fmin(std::floor(curvePeak * 4095.0 + 1e-9), 4095.0) / 4095.0;
++  return true;
++}
++
++// BT.2390: the PQ value of the boosted light, bent towards the peak above the
++// knee
++double RollOff(double light, const Gain& gain)
++{
++  const double pq = NitsToPq(std::fmin(light, gain.most));
++  const double e = pq / gain.top;
++  // below the knee the light is also below the boosted maximum, as boosted
++  if (e < gain.knee)
++    return pq;
++  const double k = gain.knee;
++  const double t = (e - k) / (1.0 - k);
++  const double t2 = t * t;
++  const double t3 = t2 * t;
++  const double bent = (2.0 * t3 - 3.0 * t2 + 1.0) * k + (t3 - 2.0 * t2 + t) * (1.0 - k) +
++                      (-2.0 * t3 + 3.0 * t2) * gain.target;
++  return bent * gain.top;
++}
++
++// The light times the gain, on a PQ value; black stays. With a shadow range the
++// gain eases in between its two ends, smoothly in log light
++double Lift(double e, const Gain& gain)
++{
++  const double light = PqToNits(e);
++  if (light <= 0.0)
++    return e;
++  double weight = 1.0;
++  if (gain.hi > gain.lo)
++  {
++    double t = std::log(light / gain.lo) / gain.span;
++    if (t < 0.0)
++      t = 0.0;
++    if (t > 1.0)
++      t = 1.0;
++    weight = t * t * (3.0 - 2.0 * t);
++  }
++  if (weight == 0.0 && !gain.rolloff)
++    return e;
++  const double factor = weight == 1.0   ? gain.gain
++                        : weight == 0.0 ? 1.0
++                                        : std::pow(gain.gain, weight);
++  const double boosted = light * factor;
++  const double pq = gain.rolloff ? RollOff(boosted, gain) : NitsToPq(boosted);
++  // unboosted light under the knee keeps its code to the bit
++  if (weight == 0.0 && pq / gain.top < gain.knee)
++    return e;
++  return std::fmin(pq, 1.0);
++}
++
++// The same on an output of the luma curve; black and below stay
++double LiftSignal(double y, const Gain& gain)
++{
++  const double e = (y - gain.offset) * gain.scale;
++  if (!(e > 0.0))
++    return y;
++  // above PQ 1 there is no light to speak of, so what stays at 1, and what the
++  // gain would push past it, is left where it is
++  const double within = std::fmin(e, 1.0);
++  const double lifted = Lift(within, gain);
++  if (lifted == within)
++    return y;
++  return lifted / gain.scale + gain.offset;
++}
++
++uint32_t Lift12(uint32_t code, const Gain& gain)
++{
++  const auto lifted = static_cast<uint32_t>(std::round(Lift(code / 4095.0, gain) * 4095.0));
++  return gain.rolloff && lifted > gain.peakCode ? gain.peakCode : lifted;
++}
++
++// A content light level in nits
++double LiftNits(double light, const Gain& gain)
++{
++  const double boosted = light * gain.gain;
++  if (gain.rolloff)
++  {
++    const double pq = NitsToPq(std::fmin(boosted, gain.most));
++    if (pq / gain.top >= gain.knee)
++      return std::fmin(std::round(PqToNits(RollOff(boosted, gain))), std::floor(gain.peak));
++  }
++  return std::round(boosted);
++}
++
++using Poly = std::array<double, 3>;
++
++// A point the fit has to pass through
++struct Pin
++{
++  double x{0.0};
++  double value{0.0};
++};
++
++// A linear condition r . row <= limit on the three unknowns
++struct Bound
++{
++  std::array<double, 3> row;
++  double limit;
++};
++
++// Gaussian elimination with partial pivoting; false if singular
++bool Solve(std::array<std::array<double, 7>, 6>& a, int size, std::array<double, 6>& x)
++{
++  for (int i = 0; i < size; ++i)
++  {
++    int pivot = i;
++    for (int r = i + 1; r < size; ++r)
++    {
++      if (std::fabs(a[r][i]) > std::fabs(a[pivot][i]))
++        pivot = r;
++    }
++    if (!(std::fabs(a[pivot][i]) > 1e-12))
++      return false;
++    std::swap(a[i], a[pivot]);
++    for (int r = 0; r < size; ++r)
++    {
++      if (r == i)
++        continue;
++      const double f = a[r][i] / a[i][i];
++      for (int c = i; c <= size; ++c)
++        a[r][c] -= f * a[i][c];
++    }
++  }
++  for (int i = 0; i < size; ++i)
++    x[i] = a[i][size] / a[i][i];
++  return true;
++}
++
++// Least squares quadratic through the samples fs of a rising target that never
++// falls, starts no lower than the floor, stays at or below the ceiling and
++// within the composer's coefficients.
++// A quadratic with three unknowns: the best of the solutions with up to three
++// bounds met exactly that breaks none of the others.
++bool FitBounded(const std::array<double, FIT_STEPS + 1>& fs,
++                double lo,
++                double hi,
++                double ceiling,
++                double floor,
++                double slope,
++                const Pin* pin,
++                Poly& result)
++{
++  // in s = (x - m) / w, which runs from -1 to 1
++  const double m = (lo + hi) / 2.0;
++  const double w = (hi - lo) / 2.0;
++  double h[3][3] = {};
++  double g[3] = {};
++  for (int k = 0; k <= FIT_STEPS; ++k)
++  {
++    const double s = k / (FIT_STEPS / 2.0) - 1.0;
++    const double v[3] = {1.0, s, s * s};
++    for (int r = 0; r < 3; ++r)
++    {
++      for (int c = 0; c < 3; ++c)
++        h[r][c] += v[r] * v[c];
++      g[r] += v[r] * fs[k];
++    }
++  }
++
++  const double u = m / w;
++  const double square = C2_MOST * w * w;
++  std::array<Bound, 12> bounds = {{
++      {{-1.0, 1.0, -1.0}, -floor}, // value at the lower end
++      {{0.0, -1.0, 2.0}, -slope * w}, // slope at the lower end
++      {{0.0, -1.0, -2.0}, -slope * w}, // slope at the upper end
++      {{1.0, 1.0, 1.0}, ceiling}, // value at the upper end
++      {{0.0, 0.0, 1.0}, square},
++      {{0.0, 0.0, -1.0}, square},
++      {{0.0, 1.0 / w, -2.0 * u / w}, COEF_MOST}, // linear coefficient
++      {{0.0, -1.0 / w, 2.0 * u / w}, -COEF_LEAST},
++      {{1.0, -u, u * u}, COEF_MOST}, // constant
++      {{-1.0, u, -u * u}, -COEF_LEAST},
++  }};
++  // the pinned point, from both sides; without one these two never apply
++  bounds[10] = bounds[11] = {{0.0, 0.0, 0.0}, 1.0};
++  if (pin)
++  {
++    const double at = (pin->x - m) / w;
++    bounds[10] = {{1.0, at, at * at}, pin->value};
++    bounds[11] = {{-1.0, -at, -at * at}, -pin->value};
++  }
++
++  bool found = false;
++  bool optimal = false;
++  double best = 0.0;
++  std::array<double, 3> r{};
++  // fewest bounds first: the optimum rarely meets more than one or two
++  for (int count = 0; count <= 3 && !optimal; ++count)
++  {
++    for (unsigned set = 0; set < (1U << bounds.size()) && !optimal; ++set)
++    {
++      std::array<int, 3> active{};
++      int members = 0;
++      for (unsigned bits = set, i = 0; bits != 0 && members <= count; bits >>= 1, ++i)
++      {
++        if (bits & 1)
++        {
++          if (members < count)
++            active[members] = static_cast<int>(i);
++          ++members;
++        }
++      }
++      if (members != count)
++        continue;
++
++      std::array<std::array<double, 7>, 6> a{};
++      const int size = 3 + count;
++      for (int i = 0; i < 3; ++i)
++      {
++        for (int j = 0; j < 3; ++j)
++          a[i][j] = h[i][j];
++        a[i][size] = g[i];
++      }
++      for (int n = 0; n < count; ++n)
++      {
++        const Bound& bound = bounds[active[n]];
++        for (int j = 0; j < 3; ++j)
++          a[3 + n][j] = a[j][3 + n] = bound.row[j];
++        a[3 + n][size] = bound.limit;
++      }
++      std::array<double, 6> x{};
++      if (!Solve(a, size, x))
++        continue;
++
++      bool allowed = true;
++      for (const Bound& bound : bounds)
++      {
++        const double value = bound.row[0] * x[0] + bound.row[1] * x[1] + bound.row[2] * x[2];
++        if (!(value <= bound.limit + 1e-9 * (1.0 + std::fabs(bound.limit))))
++        {
++          allowed = false;
++          break;
++        }
++      }
++      if (!allowed)
++        continue;
++      // the squared error less the part that does not depend on the solution
++      double error = 0.0;
++      for (int i = 0; i < 3; ++i)
++        error += x[i] * (h[i][0] * x[0] + h[i][1] * x[1] + h[i][2] * x[2] - 2.0 * g[i]);
++      if (!found || error < best)
++      {
++        found = true;
++        best = error;
++        r = {x[0], x[1], x[2]};
++      }
++      // no multiplier pulls away from its bound: nothing can be better
++      optimal = true;
++      for (int n = 0; n < count; ++n)
++        optimal = optimal && x[3 + n] >= 0.0;
++      if (optimal)
++        r = {x[0], x[1], x[2]};
++    }
++  }
++  if (!found)
++    return false;
++  const double c2 = r[2] / (w * w);
++  result = {r[0] - r[1] * u + r[2] * u * u, r[1] / w - 2.0 * c2 * m, c2};
++  return true;
++}
++
++// Highest value of a quadratic over [lo, hi]
++double Highest(const Poly& c, double lo, double hi)
++{
++  const auto at = [&c](double x) { return c[0] + c[1] * x + c[2] * x * x; };
++  double most = std::fmax(at(lo), at(hi));
++  if (c[2] < 0.0)
++  {
++    const double vertex = -c[1] / (2.0 * c[2]);
++    if (vertex > lo && vertex < hi)
++      most = std::fmax(most, at(vertex));
++  }
++  return most;
++}
++
++// Whether a rolled off fit may be used as it is
++bool Holds(const Poly& c, double lo, double hi, double ceiling, double floor, bool rising)
++{
++  if (Highest(c, lo, hi) > ceiling || c[0] + c[1] * lo + c[2] * lo * lo < floor)
++    return false;
++  if (rising && (c[1] + 2.0 * c[2] * lo < 0.0 || c[1] + 2.0 * c[2] * hi < 0.0))
++    return false;
++  return c[0] >= COEF_LEAST && c[0] <= COEF_MOST && c[1] >= COEF_LEAST && c[1] <= COEF_MOST;
++}
++
++// Hold the square term at the bound and fit the line under it
++Poly FitLine(const std::array<double, FIT_STEPS + 1>& xs,
++             const std::array<double, FIT_STEPS + 1>& fs,
++             double m,
++             double c2)
++{
++  double n = 0.0;
++  double t1 = 0.0;
++  double t2 = 0.0;
++  double v = 0.0;
++  double tv = 0.0;
++  for (int k = 0; k <= FIT_STEPS; ++k)
++  {
++    const double x = xs[k];
++    const double t = x - m;
++    const double y = fs[k] - c2 * x * x;
++    n += 1.0;
++    t1 += t;
++    t2 += t * t;
++    v += y;
++    tv += t * y;
++  }
++  const double slope = (n * tv - t1 * v) / (n * t2 - t1 * t1);
++  return {(v - slope * t1) / n - slope * m, slope, c2};
++}
++
++// Where a narrow range piece rises out of black, the fit is made to pass
++// through that point, as least squares alone would lift or sink black
++bool FindBlack(const Poly& old, double lo, double hi, const Gain& gain, Pin& pin)
++{
++  const auto signal = [&old](double x)
++  {
++    const double y = old[0] + old[1] * x + old[2] * x * x;
++    return y < 0.0 ? 0.0 : y > 1.0 ? 1.0 : y;
++  };
++  // a pivot within a 12 bit code of black counts as on it
++  const double near = gain.offset + 1.0 / 4095.0;
++  if (!(signal(lo) <= near && signal(hi) > near))
++    return false;
++  double below = lo;
++  if (signal(lo) < gain.offset)
++  {
++    double above = hi;
++    for (int i = 0; i < 60; ++i)
++    {
++      const double middle = (below + above) / 2.0;
++      (signal(middle) < gain.offset ? below : above) = middle;
++    }
++  }
++  pin = {below, LiftSignal(signal(below), gain)};
++  return true;
++}
++
++// Least squares quadratic through the lifted curve over [lo, hi]
++bool FitLuma(const Poly& old,
++             double lo,
++             double hi,
++             const Gain& gain,
++             unsigned log2Denom,
++             double floor,
++             std::array<double, FIT_STEPS + 1>& fs,
++             Poly& result)
++{
++  std::array<double, FIT_STEPS + 1> xs;
++  double a[3][4] = {};
++  // about the middle of the piece, for the conditioning
++  const double m = (lo + hi) / 2.0;
++  for (int k = 0; k <= FIT_STEPS; ++k)
++  {
++    const double x = lo + (hi - lo) * k / 64.0;
++    double y = old[0] + old[1] * x + old[2] * x * x;
++    if (y < 0.0)
++      y = 0.0;
++    if (y > 1.0)
++      y = 1.0;
++    xs[k] = x;
++    fs[k] = LiftSignal(y, gain);
++    const double t = x - m;
++    const double v[3] = {1.0, t, t * t};
++    for (int r = 0; r < 3; ++r)
++    {
++      for (int c = 0; c < 3; ++c)
++        a[r][c] += v[r] * v[c];
++      a[r][3] += v[r] * fs[k];
++    }
++  }
++
++  for (int i = 0; i < 3; ++i)
++  {
++    int pivot = i;
++    for (int r = i + 1; r < 3; ++r)
++    {
++      if (std::fabs(a[r][i]) >= std::fabs(a[pivot][i]))
++        pivot = r;
++    }
++    if (pivot != i)
++    {
++      for (int c = 0; c < 4; ++c)
++        std::swap(a[i][c], a[pivot][c]);
++    }
++    for (int r = 0; r < 3; ++r)
++    {
++      if (r == i)
++        continue;
++      const double f = a[r][i] / a[i][i];
++      for (int c = i; c < 4; ++c)
++        a[r][c] -= f * a[i][c];
++    }
++  }
++  const double b[3] = {a[0][3] / a[0][0], a[1][3] / a[1][1], a[2][3] / a[2][2]};
++  const Poly fit = {b[0] - b[1] * m + b[2] * m * m, b[1] - 2.0 * b[2] * m, b[2]};
++  result = fit;
++  if (!(std::fabs(fit[2]) <= C2_MOST))
++    result = FitLine(xs, fs, m, fit[2] < 0.0 ? -C2_MOST : C2_MOST);
++  Pin pin;
++  const bool pinned = gain.Narrow() && FindBlack(old, lo, hi, gain, pin);
++  if (!gain.rolloff && !pinned)
++    return true;
++
++  // the ceiling is flat, which a free fit overshoots and turns down from
++  bool rising = true;
++  bool bent = false;
++  for (int k = 0; k <= FIT_STEPS; ++k)
++  {
++    rising = rising && (k == 0 || fs[k] >= fs[k - 1]);
++    bent = bent || (gain.rolloff && fs[k] > gain.knee * gain.top / gain.scale + gain.offset);
++  }
++  const double ceiling = gain.rolloff ? gain.ceiling : NO_CEILING;
++  // enough slope that rounding the coefficients cannot turn the curve down
++  const double slope = 2.0 / static_cast<double>(1U << log2Denom);
++  // a rolled off piece also starts where the one before it ended, with room
++  // left to rise under the ceiling; where black is held, that comes first
++  floor = bent && rising && !pinned ? std::fmin(floor, ceiling - 2.0 * slope) : NO_FLOOR;
++  if (!pinned && Holds(result, lo, hi, ceiling, floor, rising))
++    return true;
++  // a falling target is only brought under the ceiling, once it is rounded
++  if (!rising)
++    return true;
++  return FitBounded(fs, lo, hi, ceiling, floor, slope, pinned ? &pin : nullptr, result);
++}
++
++double Evaluate(const Poly& c, double x)
++{
++  return c[0] + c[1] * x + c[2] * x * x;
++}
++
++double Clamp01(double v)
++{
++  return v < 0.0 ? 0.0 : v > 1.0 ? 1.0 : v;
++}
++
++// Whether a wanted output of the luma curve is light enough to be held to account
++bool Visible(double wanted, const Gain& gain)
++{
++  static const double threshold = NitsToPq(ERROR_NITS);
++  return (wanted - gain.offset) * gain.scale >= threshold;
++}
++
++// How far two outputs of the luma curve are apart, in 12 bit PQ codes
++double Distance(double got, double wanted, const Gain& gain)
++{
++  return std::fabs(Clamp01(got) - wanted) * gain.scale * 4095.0;
++}
++
++struct Fit
++{
++  Poly coef;
++  double error; // the largest where it counts
++  double start; // wanted at the lower end
++};
++
++// Curves mostly repeat from one frame to the next, and the fit is nearly all of
++// the work, so the last result of every luma piece is kept
++bool FitLumaCached(int index,
++                   const Poly& old,
++                   double lo,
++                   double hi,
++                   const Gain& gain,
++                   unsigned log2Denom,
++                   double floor,
++                   Fit& result)
++{
++  struct Entry
++  {
++    Poly old;
++    double lo;
++    double hi;
++    Gain gain; // a gain of zero while unused, which no request has
++    unsigned log2Denom;
++    double floor;
++    Fit fit;
++  };
++  static thread_local std::array<Entry, MAX_PIECES> cache{};
++
++  Entry& entry = cache[index];
++  if (entry.gain != gain || entry.lo != lo || entry.hi != hi || entry.old != old ||
++      entry.log2Denom != log2Denom || entry.floor != floor)
++  {
++    std::array<double, FIT_STEPS + 1> fs;
++    Fit fit{};
++    if (!FitLuma(old, lo, hi, gain, log2Denom, floor, fs, fit.coef))
++      return false;
++    for (int k = 0; k <= FIT_STEPS; ++k)
++    {
++      const double x = lo + (hi - lo) * k / 64.0;
++      if (Visible(fs[k], gain))
++        fit.error = std::fmax(fit.error, Distance(Evaluate(fit.coef, x), fs[k], gain));
++    }
++    fit.start = fs[0];
++    entry = {old, lo, hi, gain, log2Denom, floor, fit};
++  }
++  result = entry.fit;
++  return true;
++}
++
++// The part of one curve piece that gets replaced: order and coefficients
++struct Piece
++{
++  size_t begin{0};
++  size_t end{0};
++  Poly coef{};
++  double lo{0.0};
++  double hi{0.0};
++  bool luma{false};
++  // chroma only; its coefficients are read again when they are rewritten
++  bool mmr{false};
++};
++
++// A luma curve: pivots as base layer codes, and a quadratic between each pair
++struct Curve
++{
++  int pieces{0};
++  std::array<int, MAX_PIECES + 1> pivots{};
++  std::array<Poly, MAX_PIECES> coef{};
++};
++
++struct Layout
++{
++  std::array<Piece, COMPONENTS * MAX_PIECES> pieces;
++  int numPieces{0};
++  unsigned log2Denom{0};
++  // the authored luma curve, and where its pivots and its pieces are
++  Curve luma;
++  size_t lumaPivotsBegin{0};
++  size_t lumaPivotsEnd{0};
++  size_t lumaPiecesBegin{0};
++  size_t lumaPiecesEnd{0};
++  // the mapping of the previous RPU is used again, so there is none here
++  bool usePrevious{false};
++  // the luma column of the DM YCC to RGB matrix, and the luma offset
++  std::array<uint32_t, 3> lumaCoef{};
++  // where that matrix is, and the RGB to LMS matrix
++  size_t yccBegin{0};
++  std::array<uint32_t, 9> lmsCoef{};
++  uint32_t lumaOffset{0};
++  // bit positions; zero means absent, as no such field can start the RPU
++  size_t sourceMax{0};
++  size_t level1{0};
++  size_t level3{0};
++  size_t level6{0};
++  // end of the block count of each extension block set, and the byte boundary after it
++  std::array<size_t, 2> countEnd{};
++  std::array<size_t, 2> blocksBegin{};
++  int numSets{0};
++  size_t dataEnd{0};
++  // start of whatever lies between the aligned data and the CRC32
++  size_t restBegin{0};
++};
++
++bool ParseHeader(CBitReader& reader, Layout& layout)
++{
++  if (reader.Read(8) != RPU_PREFIX)
++    return false;
++  if (reader.Read(6) != 2) // rpu_type
++    return false;
++  const uint32_t format = reader.Read(11);
++  const uint32_t profile = reader.Read(4);
++  const uint32_t level = reader.Read(4);
++  const bool seqInfo = reader.Flag();
++  if ((format & 0x700) != 0 || profile > 1 || level != 0 || !seqInfo)
++    return false;
++  reader.Flag(); // chroma_resampling_explicit_filter_flag
++  if (reader.Read(2) != 0) // coefficient_data_type: fixed point only
++    return false;
++  layout.log2Denom = reader.ReadUe();
++  if (layout.log2Denom > MAX_LOG2_DENOM)
++    return false;
++  reader.Read(2); // vdr_rpu_normalized_idc
++  const bool fullRange = reader.Flag();
++  if (profile == 0 && !fullRange)
++    return false;
++  const uint32_t blDepth = reader.ReadUe();
++  const uint32_t elDepth = reader.ReadUe(); // with ext_mapping_idc above the low byte
++  const uint32_t vdrDepth = reader.ReadUe();
++  if (blDepth != 2 || (elDepth & 0xFF) != 2 || elDepth > 0xFFFF || vdrDepth > 6)
++    return false;
++  reader.Flag(); // spatial_resampling_filter_flag
++  if (reader.Read(3) != 0) // set for compressed DM metadata
++    return false;
++  reader.Flag(); // el_spatial_resampling_filter_flag
++  const bool disableResidual = reader.Flag();
++  const bool dmPresent = reader.Flag();
++  layout.usePrevious = reader.Flag();
++  if (layout.usePrevious)
++    reader.ReadUe(); // prev_vdr_rpu_id
++  // without disable_residual_flag there is an enhancement layer with NLQ
++  return reader.Ok() && disableResidual && dmPresent;
++}
++
++// Check the coefficients of one MMR piece
++bool SkipMmr(CBitReader& reader, unsigned log2Denom)
++{
++  const uint32_t orderMinus1 = reader.Read(2);
++  if (orderMinus1 > MAX_MMR_ORDER_MINUS1)
++    return false;
++  // the constant, then the terms of each order
++  const int values = 1 + MMR_TERMS * static_cast<int>(orderMinus1 + 1);
++  for (int j = 0; j < values; ++j)
++  {
++    const int64_t whole = reader.ReadSe();
++    reader.Read(log2Denom);
++    if (whole < -MAX_MMR_INT_IN || whole > MAX_MMR_INT_IN)
++      return false;
++  }
++  return reader.Ok();
++}
++
++bool ParseMapping(CBitReader& reader, Layout& layout)
++{
++  reader.ReadUe(); // vdr_rpu_id
++  if (reader.ReadUe() != 0 || reader.ReadUe() != 0) // color space, chroma format
++    return false;
++
++  std::array<int, COMPONENTS> count{};
++  std::array<std::array<uint32_t, MAX_PIECES + 1>, COMPONENTS> pivots{};
++  for (int cmp = 0; cmp < COMPONENTS; ++cmp)
++  {
++    if (cmp == 0)
++      layout.lumaPivotsBegin = reader.Pos();
++    const uint32_t minus2 = reader.ReadUe();
++    if (!reader.Ok() || minus2 >= MAX_PIECES)
++      return false;
++    count[cmp] = static_cast<int>(minus2) + 1;
++    uint32_t sum = 0;
++    for (int i = 0; i <= count[cmp]; ++i)
++    {
++      const uint32_t delta = reader.Read(10);
++      sum += delta;
++      if ((i > 0 && delta == 0) || sum > static_cast<uint32_t>(BL_MAX_CODE))
++        return false;
++      pivots[cmp][i] = sum;
++    }
++    if (cmp == 0)
++    {
++      layout.lumaPivotsEnd = reader.Pos();
++      layout.luma.pieces = count[0];
++      for (int i = 0; i <= count[0]; ++i)
++        layout.luma.pivots[i] = static_cast<int>(pivots[0][i]);
++    }
++  }
++  reader.ReadUe(); // num_x_partitions_minus1
++  reader.ReadUe(); // num_y_partitions_minus1
++
++  const double one = static_cast<double>(1U << layout.log2Denom);
++  for (int cmp = 0; cmp < COMPONENTS; ++cmp)
++  {
++    uint32_t method = MAPPING_POLYNOMIAL;
++    if (cmp == 0)
++      layout.lumaPiecesBegin = reader.Pos();
++    for (int i = 0; i < count[cmp]; ++i)
++    {
++      const uint32_t idc = reader.ReadUe();
++      // luma is always polynomial, and a chroma component keeps to one method
++      if (idc > MAPPING_MMR || (idc == MAPPING_MMR && cmp == 0) || (i > 0 && idc != method))
++        return false;
++      method = idc;
++      Piece& piece = layout.pieces[layout.numPieces++];
++      piece.luma = cmp == 0;
++      piece.lo = pivots[cmp][i] / static_cast<double>(BL_MAX_CODE);
++      piece.hi = pivots[cmp][i + 1] / static_cast<double>(BL_MAX_CODE);
++      piece.begin = reader.Pos();
++      if (method == MAPPING_MMR)
++      {
++        piece.mmr = true;
++        if (!SkipMmr(reader, layout.log2Denom))
++          return false;
++        piece.end = reader.Pos();
++        continue;
++      }
++      const uint32_t orderMinus1 = reader.ReadUe();
++      if (orderMinus1 > 1)
++        return false;
++      if (orderMinus1 == 0 && reader.Flag()) // linear interpolation
++        return false;
++      for (uint32_t j = 0; j < orderMinus1 + 2; ++j)
++      {
++        const int64_t whole = reader.ReadSe();
++        const uint32_t fraction = reader.Read(layout.log2Denom);
++        if (whole < -MAX_COEF_INT_IN || whole > MAX_COEF_INT_IN)
++          return false;
++        piece.coef[j] = static_cast<double>(whole) + static_cast<double>(fraction) / one;
++      }
++      piece.end = reader.Pos();
++      if (!reader.Ok())
++        return false;
++      if (cmp == 0)
++      {
++        layout.luma.coef[i] = piece.coef;
++        layout.lumaPiecesEnd = piece.end;
++      }
++    }
++  }
++  return true;
++}
++
++// One set of extension blocks: 0 is CM v2.9 (L1, L6), 1 is CM v4.0 (L3)
++bool ParseBlocks(CBitReader& reader, Layout& layout, int set)
++{
++  const uint32_t blocks = reader.ReadUe();
++  if (!reader.Ok() || blocks > MAX_EXT_BLOCKS)
++    return false;
++  layout.countEnd[set] = reader.Pos();
++  reader.Align();
++  layout.blocksBegin[set] = reader.Pos();
++  layout.numSets = set + 1;
++
++  for (uint32_t i = 0; i < blocks; ++i)
++  {
++    const uint32_t length = reader.ReadUe();
++    const uint32_t level = reader.Read(8);
++    if (!reader.Ok() || length > reader.Left() / 8)
++      return false;
++
++    size_t* slot = nullptr;
++    uint32_t expected = 0;
++    int home = 0;
++    if (level == 1)
++    {
++      slot = &layout.level1;
++      expected = 5;
++    }
++    else if (level == 3)
++    {
++      slot = &layout.level3;
++      expected = 5;
++      home = 1;
++    }
++    else if (level == 6)
++    {
++      slot = &layout.level6;
++      expected = 8;
++    }
++    if (slot)
++    {
++      if (set != home || length != expected || *slot != 0)
++        return false;
++      *slot = reader.Pos();
++    }
++    reader.Skip(static_cast<size_t>(length) * 8);
++  }
++  return reader.Ok();
++}
++
++bool ParseDmData(CBitReader& reader, Layout& layout)
++{
++  const uint32_t affectedId = reader.ReadUe();
++  reader.ReadUe(); // current_dm_metadata_id
++  reader.ReadUe(); // scene_refresh_flag
++  if (affectedId > 15)
++    return false;
++  // YCC to RGB matrix and offsets, RGB to LMS matrix
++  layout.yccBegin = reader.Pos();
++  for (int i = 0; i < 9; ++i)
++  {
++    const uint32_t coef = reader.Read(16);
++    if (i % 3 == 0)
++      layout.lumaCoef[i / 3] = coef;
++  }
++  layout.lumaOffset = reader.Read(32);
++  reader.Skip(2 * 32);
++  for (uint32_t& coef : layout.lmsCoef)
++    coef = reader.Read(16);
++  const uint32_t eotf = reader.Read(16);
++  const uint32_t param0 = reader.Read(16);
++  const uint32_t param1 = reader.Read(16);
++  const uint32_t param2 = reader.Read(32);
++  const uint32_t depth = reader.Read(5);
++  if (depth < 8 || depth > 16 || (param0 == 0 && param1 == 0 && param2 == 0 && eotf != 65535))
++    return false;
++  reader.Skip(2 + 2 + 2 + 12); // color space, chroma format, full range, source_min_PQ
++  layout.sourceMax = reader.Pos();
++  reader.Skip(12 + 10); // source_max_PQ, source_diagonal
++  if (!ParseBlocks(reader, layout, 0))
++    return false;
++  if (reader.Left() >= CMV40_MIN_BITS && !ParseBlocks(reader, layout, 1))
++    return false;
++  layout.dataEnd = reader.Pos();
++  reader.Align();
++  layout.restBegin = reader.Pos();
++  return reader.Ok();
++}
++
++// The expansion of the luma curve output to PQ, from the DM data: all three
++// rows must take luma alike, with a positive weight and an offset below one
++bool SetRange(Gain& gain, const Layout& layout)
++{
++  const uint32_t coef = layout.lumaCoef[0];
++  if (coef == 0 || coef > 0x7FFF || layout.lumaCoef[1] != coef || layout.lumaCoef[2] != coef ||
++      layout.lumaOffset >= (1U << 28))
++    return false;
++  gain.scale = coef / 8192.0;
++  gain.offset = layout.lumaOffset / static_cast<double>(1U << 28);
++  return true;
++}
++
++// Source maximum, L1, L3 and L6; all of fixed width, so rewritten in place
++void EditMetadata(uint8_t* rpu, const Layout& layout, const Gain& gain)
++{
++  PutBits(rpu, layout.sourceMax, Lift12(GetBits(rpu, layout.sourceMax, 12), gain), 12);
++
++  if (layout.level1 != 0)
++  {
++    // L1 as L3 corrects it, lifted; L3 then holds what L1's own limits cannot
++    std::array<uint32_t, 3> wanted;
++    std::array<uint32_t, 3> level1;
++    for (int k = 0; k < 3; ++k)
++    {
++      const int value = static_cast<int>(GetBits(rpu, layout.level1 + 12 * k, 12));
++      const int offset =
++          layout.level3 != 0 ? static_cast<int>(GetBits(rpu, layout.level3 + 12 * k, 12)) : 2048;
++      int effective = value + offset - 2048;
++      effective = effective < 0 ? 0 : effective > 4095 ? 4095 : effective;
++      wanted[k] = Lift12(static_cast<uint32_t>(effective), gain);
++    }
++    level1[0] = wanted[0] < 12 ? wanted[0] : 12;
++    level1[1] = wanted[1] > 2081 ? wanted[1] : 2081;
++    level1[2] = wanted[2] > 819 ? wanted[2] : 819;
++    for (int k = 0; k < 3; ++k)
++    {
++      PutBits(rpu, layout.level1 + 12 * k, level1[k], 12);
++      if (layout.level3 != 0)
++      {
++        int offset = 2048 + static_cast<int>(wanted[k]) - static_cast<int>(level1[k]);
++        offset = offset < 0 ? 0 : offset > 4095 ? 4095 : offset;
++        PutBits(rpu, layout.level3 + 12 * k, static_cast<uint32_t>(offset), 12);
++      }
++    }
++  }
++
++  if (layout.level6 != 0)
++  {
++    // MaxCLL and MaxFALL follow the two mastering display values, and take the
++    // whole gain whatever the shadow range
++    for (int k = 2; k < 4; ++k)
++    {
++      const size_t pos = layout.level6 + 16 * k;
++      const double light = std::fmin(LiftNits(GetBits(rpu, pos, 16), gain), 10000.0);
++      PutBits(rpu, pos, static_cast<uint32_t>(light), 16);
++    }
++  }
++}
++
++using Matrix = std::array<std::array<double, 3>, 3>;
++using Vector = std::array<double, 3>;
++
++Vector Times(const Matrix& m, const Vector& v)
++{
++  Vector out{};
++  for (int i = 0; i < 3; ++i)
++    out[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2];
++  return out;
++}
++
++// x with m x = v; false for a matrix without an inverse
++bool Solve(Matrix m, Vector v, Vector& x)
++{
++  for (int i = 0; i < 3; ++i)
++  {
++    int p = i;
++    for (int r = i + 1; r < 3; ++r)
++      p = std::fabs(m[r][i]) > std::fabs(m[p][i]) ? r : p;
++    std::swap(m[i], m[p]);
++    std::swap(v[i], v[p]);
++    if (!(std::fabs(m[i][i]) > 1e-9))
++      return false;
++    for (int r = 0; r < 3; ++r)
++    {
++      if (r == i)
++        continue;
++      const double f = m[r][i] / m[i][i];
++      for (int c = i; c < 3; ++c)
++        m[r][c] -= f * m[i][c];
++      v[r] -= f * v[i];
++    }
++  }
++  for (int i = 0; i < 3; ++i)
++    x[i] = v[i] / m[i][i];
++  return true;
++}
++
++double NitsFromPq(double signal)
++{
++  const double p = std::pow(signal, 32.0 / 2523.0);
++  return 10000.0 *
++         std::pow(std::fmax(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p),
++                  16384.0 / 2610.0);
++}
++
++double PqFromNits(double nits)
++{
++  const double y = std::pow(std::fmax(nits, 0.0) / 10000.0, 2610.0 / 16384.0);
++  return std::pow((3424.0 / 4096.0 + 2413.0 / 128.0 * y) / (1.0 + 2392.0 / 128.0 * y),
++                  2523.0 / 32.0);
++}
++
++bool TintUsable(const AMLRpuBoost::Tint& tint)
++{
++  for (const double g : {tint.red, tint.green, tint.blue})
++  {
++    // also refuses NaN
++    if (!(g >= 0.5 && g <= 1.5))
++      return false;
++  }
++  return true;
++}
++
++// What a tint does to an RPU: the new luma column of the YCC to RGB matrix,
++// and how far a grey's strongest channel then reaches above the grey itself
++struct Tinting
++{
++  bool active{false};
++  std::array<uint32_t, 3> coef{};
++  std::array<double, 3> factor{{1.0, 1.0, 1.0}}; // of each row
++  Matrix rgbToLms{};
++  Matrix toLms{};
++};
++
++// The strongest BT.2020 channel of a grey of that many nits once tinted; zero
++// where the matrices say nothing
++double StrongestTinted(const Tinting& tint, double nits)
++{
++  const double signal = PqFromNits(nits);
++  Vector mixed;
++  for (int i = 0; i < 3; ++i)
++    mixed[i] = NitsFromPq(Clamp01(signal * tint.factor[i]));
++  Vector rgb;
++  if (!Solve(tint.toLms, Times(tint.rgbToLms, mixed), rgb))
++    return 0.0;
++  return std::fmax(rgb[0], std::fmax(rgb[1], rgb[2]));
++}
++
++// The luma column of the YCC to RGB matrix is scaled row by row, so that a
++// middle grey comes out in the tint. What the matrix gives is taken to light
++// with PQ, through the RGB to LMS matrix, and from LMS to BT.2020.
++bool MakeTinting(const Layout& layout, const AMLRpuBoost::Tint& tint, Tinting& result)
++{
++  result = {};
++  if (tint.red == tint.green && tint.green == tint.blue)
++    return true;
++  const double luminance = 0.2627 * tint.red + 0.6780 * tint.green + 0.0593 * tint.blue;
++  const Vector balance = {tint.red / luminance, tint.green / luminance, tint.blue / luminance};
++
++  // BT.2020 to LMS without crosstalk: the ICtCp matrix less its 4 %
++  const Matrix ictcp = {{{1688 / 4096.0, 2146 / 4096.0, 262 / 4096.0},
++                         {683 / 4096.0, 2951 / 4096.0, 462 / 4096.0},
++                         {99 / 4096.0, 309 / 4096.0, 3688 / 4096.0}}};
++  const Matrix crosstalk = {{{0.92, 0.04, 0.04}, {0.04, 0.92, 0.04}, {0.04, 0.04, 0.92}}};
++  Matrix& toLms = result.toLms;
++  for (int c = 0; c < 3; ++c)
++  {
++    Vector column;
++    if (!Solve(crosstalk, {ictcp[0][c], ictcp[1][c], ictcp[2][c]}, column))
++      return false;
++    for (int r = 0; r < 3; ++r)
++      toLms[r][c] = column[r];
++  }
++  Matrix& rgbToLms = result.rgbToLms;
++  for (int i = 0; i < 9; ++i)
++    rgbToLms[i / 3][i % 3] = static_cast<int16_t>(layout.lmsCoef[i]) / 16384.0;
++
++  constexpr double MIDDLE = 1000.0 / 4095.0;
++  const double light = NitsFromPq(MIDDLE);
++  Vector rgb;
++  if (!Solve(toLms, Times(rgbToLms, {light, light, light}), rgb))
++    return false;
++  for (int i = 0; i < 3; ++i)
++    rgb[i] *= balance[i];
++  Vector wanted;
++  if (!Solve(rgbToLms, Times(toLms, rgb), wanted))
++    return false;
++
++  for (int i = 0; i < 3; ++i)
++  {
++    const double old = static_cast<int16_t>(layout.lumaCoef[i]);
++    const double scaled = std::round(old * PqFromNits(wanted[i]) / MIDDLE);
++    if (!(scaled >= 1.0 && scaled <= 32767.0))
++      return false;
++    result.coef[i] = static_cast<uint32_t>(scaled);
++    result.factor[i] = scaled / old;
++  }
++  result.active = true;
++  return true;
++}
++
++// The grey peak whose strongest tinted channel still is within the sink's
++double PeakWithRoom(const Tinting& tint, double peak)
++{
++  if (!tint.active || peak <= 0.0 || StrongestTinted(tint, peak) <= peak)
++    return peak;
++  double lo = 0.0;
++  double hi = peak;
++  for (int i = 0; i < 40; ++i)
++  {
++    const double mid = 0.5 * (lo + hi);
++    (StrongestTinted(tint, mid) <= peak ? lo : hi) = mid;
++  }
++  return lo;
++}
++
++void EditTint(uint8_t* rpu, const Layout& layout, const Tinting& tint)
++{
++  if (!tint.active)
++    return;
++  for (int i = 0; i < 3; ++i)
++    PutBits(rpu, layout.yccBegin + 16 * 3 * i, tint.coef[i], 16);
++}
++
++
++// A coefficient on the fixed point grid: the integer part, and the fraction
++// rounded, with its carry
++struct Fixed
++{
++  double whole;
++  double fraction;
++};
++
++bool ToFixed(double value, double one, Fixed& fixed)
++{
++  // also refuses NaN
++  if (!(std::fabs(value) < MAX_COEF_OUT))
++    return false;
++  fixed.whole = std::floor(value);
++  fixed.fraction = std::round((value - fixed.whole) * one);
++  if (fixed.fraction >= one)
++  {
++    fixed.whole += 1.0;
++    fixed.fraction = 0.0;
++  }
++  return true;
++}
++
++bool WriteCoefficient(CBitWriter& writer, double value, unsigned log2Denom)
++{
++  Fixed fixed;
++  if (!ToFixed(value, static_cast<double>(1U << log2Denom), fixed))
++    return false;
++  writer.WriteSe(static_cast<int64_t>(fixed.whole));
++  writer.Write(static_cast<uint32_t>(fixed.fraction), log2Denom);
++  return true;
++}
++
++// The chroma output squeezed about its centre; the output is linear in the
++// constant and the coefficients, so scaling those scales it
++bool WriteMmrPiece(
++    CBitWriter& writer, const uint8_t* rpu, const Piece& piece, unsigned log2Denom, double chroma)
++{
++  const double one = static_cast<double>(1U << log2Denom);
++  CBitReader reader(rpu, (piece.end + 7) >> 3);
++  reader.Skip(piece.begin);
++  const uint32_t orderMinus1 = reader.Read(2);
++  writer.Write(orderMinus1, 2);
++  const int values = 1 + MMR_TERMS * static_cast<int>(orderMinus1 + 1);
++  for (int j = 0; j < values; ++j)
++  {
++    const int64_t whole = reader.ReadSe();
++    const uint32_t fraction = reader.Read(log2Denom);
++    const double old = static_cast<double>(whole) + static_cast<double>(fraction) / one;
++    const double scaled = j == 0 ? chroma * old + 0.5 * (1.0 - chroma) : chroma * old;
++    if (!WriteCoefficient(writer, scaled, log2Denom))
++      return false;
++  }
++  return reader.Ok() && writer.Ok();
++}
++
++// Round the coefficients to the fixed point grid, and where there is a ceiling,
++// hold what is actually written under it
++bool Round(Poly& coef, double lo, double hi, const Gain& gain, double one)
++{
++  for (double& value : coef)
++  {
++    Fixed fixed;
++    if (!ToFixed(value, one, fixed))
++      return false;
++    value = fixed.whole + fixed.fraction / one;
++  }
++  if (gain.rolloff)
++  {
++    const double excess = Highest(coef, lo, hi) - gain.ceiling;
++    if (excess > 0.0)
++      coef[0] -= std::ceil(excess * one) / one;
++  }
++  return true;
++}
++
++double Position(int code)
++{
++  return code / static_cast<double>(BL_MAX_CODE);
++}
++
++// The authored pieces refitted one by one. False if that cannot be done closely
++bool FitAuthored(const Curve& authored, const Gain& gain, unsigned log2Denom, Curve& curve)
++{
++  const double one = static_cast<double>(1U << log2Denom);
++  curve = authored;
++  // where the last piece ended, as authored and as written
++  double before = 0.0;
++  double written = 0.0;
++  bool close = true;
++  for (int i = 0; i < authored.pieces; ++i)
++  {
++    const double lo = Position(authored.pivots[i]);
++    const double hi = Position(authored.pivots[i + 1]);
++    const Poly& old = authored.coef[i];
++    const double start = Evaluate(old, lo);
++    const double floor = i > 0 && before - start <= AUTHORED_STEP ? written : NO_FLOOR;
++    Fit fit;
++    if (!FitLumaCached(i, old, lo, hi, gain, log2Denom, floor, fit) ||
++        !Round(fit.coef, lo, hi, gain, one))
++      return false;
++    close = close && fit.error <= ERROR_MOST;
++    // a step down where the pieces meet that the authored curve does not have
++    if (i > 0 && Visible(fit.start, gain))
++    {
++      const double step = written - Evaluate(fit.coef, lo) - std::fmax(before - start, 0.0);
++      close = close && step * gain.scale * 4095.0 <= ERROR_MOST;
++    }
++    curve.coef[i] = fit.coef;
++    before = Evaluate(old, hi);
++    written = Evaluate(fit.coef, hi);
++  }
++  return close;
++}
++
++// The wanted luma curve at every half code between the outer pivots
++class CTarget
++{
++public:
++  CTarget(const Curve& authored, const Gain& gain) : m_gain(gain)
++  {
++    int piece = 0;
++    for (int i = 2 * authored.pivots[0]; i <= 2 * authored.pivots[authored.pieces]; ++i)
++    {
++      while (piece + 1 < authored.pieces && i >= 2 * authored.pivots[piece + 1])
++        ++piece;
++      const double x = i / static_cast<double>(HALF_CODES);
++      m_authored[i] = Clamp01(Evaluate(authored.coef[piece], x));
++      m_at[i] = LiftSignal(m_authored[i], gain);
++    }
++    // where the authored curve jumps, both of its sides are kept
++    for (int p = 1; p < authored.pieces; ++p)
++    {
++      const int code = authored.pivots[p];
++      const double below = Clamp01(Evaluate(authored.coef[p - 1], Position(code)));
++      if (std::fabs(below - m_authored[2 * code]) > AUTHORED_STEP)
++        m_jumps[m_numJumps++] = {code, LiftSignal(below, gain)};
++    }
++    // pieces have to meet at these codes
++    m_breaks[m_numBreaks++] = authored.pivots[0];
++    for (int n = 0; n < m_numJumps; ++n)
++      m_breaks[m_numBreaks++] = m_jumps[n].code;
++    m_breaks[m_numBreaks++] = authored.pivots[authored.pieces];
++    // a narrow range curve gets a pivot where it leaves black, which no single
++    // quadratic can follow on both sides
++    if (gain.Narrow())
++    {
++      for (int i = 2 * authored.pivots[0] + 1; i <= 2 * authored.pivots[authored.pieces]; ++i)
++      {
++        if (m_authored[i - 1] < gain.offset && m_authored[i] >= gain.offset)
++        {
++          const double t = (gain.offset - m_authored[i - 1]) / (m_authored[i] - m_authored[i - 1]);
++          const int code = static_cast<int>(std::lround((i - 1 + t) / 2.0));
++          // the pivot keeps the authored value, a fraction of a code from black,
++          // so that the piece below stays as authored and black stays black
++          if (code > authored.pivots[0] && code < authored.pivots[authored.pieces] &&
++              std::fabs(m_authored[2 * code] - gain.offset) <= 1.0 / 1023.0)
++            m_at[2 * code] = m_authored[2 * code];
++          AddBreak(code);
++          break;
++        }
++      }
++    }
++    std::sort(m_breaks.begin(), m_breaks.begin() + m_numBreaks);
++  }
++
++  int Breaks() const { return m_numBreaks; }
++  int Break(int n) const { return m_breaks[n]; }
++  double At(int halfCode) const { return m_at[halfCode]; }
++
++  // the value a piece ending at this code has to arrive at
++  double Arriving(int code) const
++  {
++    for (int n = 0; n < m_numJumps; ++n)
++    {
++      if (m_jumps[n].code == code)
++        return m_jumps[n].below;
++    }
++    return m_at[2 * code];
++  }
++
++  const Gain& Boost() const { return m_gain; }
++
++private:
++  struct Jump
++  {
++    int code;
++    double below;
++  };
++
++  void AddBreak(int code)
++  {
++    for (int n = 0; n < m_numBreaks; ++n)
++    {
++      if (m_breaks[n] == code)
++        return;
++    }
++    if (code > m_breaks[0] && code < 1 + BL_MAX_CODE)
++      m_breaks[m_numBreaks++] = code;
++  }
++
++  const Gain& m_gain;
++  std::array<double, HALF_CODES + 1> m_authored{};
++  std::array<double, HALF_CODES + 1> m_at{};
++  std::array<Jump, MAX_PIECES> m_jumps{};
++  int m_numJumps{0};
++  std::array<int, MAX_PIECES + 3> m_breaks{};
++  int m_numBreaks{0};
++};
++
++// A new piece from code a to code b: it meets the wanted curve at both ends, so
++// pieces join without a step, which leaves the square term to be chosen by least
++// squares within what keeps the piece rising and the coefficients in range.
++// Returns the largest weighted error, infinite if there is no such piece
++double NewPiece(const CTarget& target, int a, int b, double one, Poly& coef)
++{
++  const Gain& gain = target.Boost();
++  const double unit = 1.0 / one;
++  const double lo = Position(a);
++  const double hi = Position(b);
++  const double width = hi - lo;
++  double first = target.At(2 * a);
++  double last = target.Arriving(b);
++  if (gain.rolloff)
++  {
++    first = std::fmin(first, gain.ceiling - 4.0 * unit);
++    last = std::fmin(last, gain.ceiling - 2.0 * unit);
++  }
++  const double slope = (last - first) / width;
++
++  const int step = std::max(1, 2 * (b - a) / SEARCH_SAMPLES);
++  double sum = 0.0;
++  double norm = 0.0;
++  bool rising = last >= first;
++  double previous = first;
++  for (int i = 2 * a + 1; i < 2 * b; i += step)
++  {
++    const double x = i / static_cast<double>(HALF_CODES);
++    const double bow = (x - lo) * (x - hi);
++    sum += (target.At(i) - first - slope * (x - lo)) * bow;
++    norm += bow * bow;
++    rising = rising && target.At(i) >= previous - unit;
++    previous = target.At(i);
++  }
++
++  double least = -C2_MOST;
++  double most = C2_MOST;
++  // keep c2 where value = base + c2 * factor stays within [COEF_LEAST, COEF_MOST]
++  const auto within = [&least, &most](double base, double factor)
++  {
++    if (factor == 0.0)
++    {
++      if (!(base >= COEF_LEAST && base <= COEF_MOST))
++        most = -2.0 * C2_MOST;
++      return;
++    }
++    const double atLeast = (COEF_LEAST - base) / factor;
++    const double atMost = (COEF_MOST - base) / factor;
++    least = std::fmax(least, std::fmin(atLeast, atMost));
++    most = std::fmin(most, std::fmax(atLeast, atMost));
++  };
++  within(slope, -(lo + hi));
++  within(first - slope * lo, lo * hi);
++  if (rising)
++  {
++    // the slope at either end stays above what rounding could take away
++    const double bend = std::fmax(slope - 2.0 * unit, 0.0) / width;
++    least = std::fmax(least, -bend);
++    most = std::fmin(most, bend);
++  }
++  if (!(least <= most))
++    return HUGE_VAL;
++
++  const double c2 = std::fmin(std::fmax(norm > 0.0 ? sum / norm : 0.0, least), most);
++  const double c1 = slope - c2 * (lo + hi);
++  coef = {first - c1 * lo - c2 * lo * lo, c1, c2};
++
++  double worst = 0.0;
++  for (int i = 2 * a; i < 2 * b; i += step)
++  {
++    const double wanted = target.At(i);
++    const double weight = Visible(wanted, gain) ? 1.0 : DARK_WEIGHT;
++    worst = std::fmax(worst, weight * Distance(Evaluate(coef, i / static_cast<double>(HALF_CODES)),
++                                               wanted, gain));
++  }
++  return worst;
++}
++
++// Pieces as long as the allowed error lets them be, between the codes at which
++// they have to meet; false if that takes more than the format has
++bool Place(const CTarget& target, double allowed, double one, Curve& curve)
++{
++  curve.pieces = 0;
++  curve.pivots[0] = target.Break(0);
++  Poly coef;
++  for (int n = 1; n < target.Breaks(); ++n)
++  {
++    const int end = target.Break(n);
++    for (int a = target.Break(n - 1); a < end;)
++    {
++      if (curve.pieces == MAX_PIECES)
++        return false;
++      int b = end;
++      if (!(NewPiece(target, a, end, one, coef) <= allowed))
++      {
++        if (!(NewPiece(target, a, a + 1, one, coef) <= allowed))
++          return false;
++        int good = a + 1;
++        int bad = end;
++        while (bad - good > 1)
++        {
++          const int middle = (good + bad) / 2;
++          if (NewPiece(target, a, middle, one, coef) <= allowed)
++            good = middle;
++          else
++            bad = middle;
++        }
++        b = good;
++      }
++      NewPiece(target, a, b, one, curve.coef[curve.pieces]);
++      curve.pivots[++curve.pieces] = b;
++      a = b;
++    }
++  }
++  return true;
++}
++
++// New pivots between the outer two, placed so that the largest error is least.
++// False if even they leave more than ERROR_MOST where it counts
++bool Split(const Curve& authored, const Gain& gain, unsigned log2Denom, Curve& curve)
++{
++  if (log2Denom < ROLLOFF_MIN_LOG2_DENOM)
++    return false;
++  const double one = static_cast<double>(1U << log2Denom);
++  const CTarget target(authored, gain);
++
++  double low = 0.0;
++  double high = 4096.0;
++  if (!Place(target, high, one, curve))
++    return false;
++  while (high - low > 0.25)
++  {
++    const double middle = (low + high) / 2.0;
++    if (Place(target, middle, one, curve))
++      high = middle;
++    else
++      low = middle;
++  }
++  if (!Place(target, high, one, curve))
++    return false;
++
++  // what will be written, checked at every half code
++  for (int p = 0; p < curve.pieces; ++p)
++  {
++    const int a = curve.pivots[p];
++    const int b = curve.pivots[p + 1];
++    if (!Round(curve.coef[p], Position(a), Position(b), gain, one))
++      return false;
++    for (int i = 2 * a; i <= 2 * b; ++i)
++    {
++      const double wanted = i == 2 * b ? target.Arriving(b) : target.At(i);
++      const double got = Evaluate(curve.coef[p], i / static_cast<double>(HALF_CODES));
++      if (Visible(wanted, gain) && !(Distance(got, wanted, gain) <= ERROR_MOST))
++        return false;
++    }
++  }
++  return true;
++}
++
++// The luma curve to write: the authored pieces refitted where that follows the
++// lifted curve closely enough, and new pivots where it does not
++bool PlanLuma(const Curve& authored, const Gain& gain, unsigned log2Denom, Curve& curve)
++{
++  if (FitAuthored(authored, gain, log2Denom, curve))
++    return true;
++
++  struct Entry
++  {
++    Curve authored;
++    Gain gain; // a gain of zero while unused, which no request has
++    unsigned log2Denom;
++    bool found;
++    Curve curve;
++  };
++  static thread_local Entry cache{};
++
++  if (cache.gain != gain || cache.log2Denom != log2Denom ||
++      cache.authored.pieces != authored.pieces || cache.authored.pivots != authored.pivots ||
++      cache.authored.coef != authored.coef)
++  {
++    Curve found;
++    const bool ok = Split(authored, gain, log2Denom, found);
++    cache = {authored, gain, log2Denom, ok, found};
++  }
++  curve = cache.curve;
++  return cache.found;
++}
++
++// The pivots and pieces of the luma curve in place of the authored ones, and the
++// chroma pieces rewritten; the bits between them are kept
++bool WriteMapping(CBitWriter& writer,
++                  const uint8_t* rpu,
++                  const Layout& layout,
++                  const Gain& gain,
++                  double chroma,
++                  size_t& from)
++{
++  Curve curve;
++  if (!PlanLuma(layout.luma, gain, layout.log2Denom, curve))
++    return false;
++
++  writer.Copy(rpu, from, layout.lumaPivotsBegin);
++  writer.WriteUe(curve.pieces - 1); // num_pivots_minus2
++  for (int i = 0; i <= curve.pieces; ++i)
++    writer.Write(curve.pivots[i] - (i > 0 ? curve.pivots[i - 1] : 0), 10);
++  writer.Copy(rpu, layout.lumaPivotsEnd, layout.lumaPiecesBegin);
++  for (int i = 0; i < curve.pieces; ++i)
++  {
++    writer.WriteUe(MAPPING_POLYNOMIAL);
++    writer.WriteUe(1); // poly_order_minus1
++    for (const double value : curve.coef[i])
++    {
++      if (!WriteCoefficient(writer, value, layout.log2Denom))
++        return false;
++    }
++  }
++  from = layout.lumaPiecesEnd;
++
++  for (int i = layout.luma.pieces; i < layout.numPieces; ++i)
++  {
++    const Piece& piece = layout.pieces[i];
++    writer.Copy(rpu, from, piece.begin);
++    if (piece.mmr)
++    {
++      if (!WriteMmrPiece(writer, rpu, piece, layout.log2Denom, chroma))
++        return false;
++    }
++    else
++    {
++      Poly coef = {chroma * piece.coef[0] + 0.5 * (1.0 - chroma), chroma * piece.coef[1],
++                   chroma * piece.coef[2]};
++      writer.WriteUe(1); // poly_order_minus1
++      for (const double value : coef)
++      {
++        if (!WriteCoefficient(writer, value, layout.log2Denom))
++          return false;
++      }
++    }
++    from = piece.end;
++  }
++  return writer.Ok();
++}
++// The RPU of a NAL unit: without header and emulation prevention
++struct Unpacked
++{
++  std::array<uint8_t, AMLRpuBoost::MAX_NAL_SIZE> rpu;
++  size_t crcAt{0}; // the length of what the CRC32 follows
++  size_t trailing{0}; // zero bytes after the final byte
++};
++
++// False unless this is a NAL unit of an RPU with its final byte and a good CRC32
++bool Unpack(const uint8_t* nal, size_t size, Unpacked& result)
++{
++  if (nal == nullptr || size <= 2 || size > AMLRpuBoost::MAX_NAL_SIZE || nal[0] != NAL_HEADER_0 ||
++      nal[1] != NAL_HEADER_1)
++    return false;
++
++  // remove the emulation prevention
++  size_t length = 0;
++  int zeros = 0;
++  for (size_t i = 2; i < size; ++i)
++  {
++    const uint8_t byte = nal[i];
++    if (!(zeros >= 2 && byte == 3))
++      result.rpu[length++] = byte;
++    zeros = byte == 0 ? zeros + 1 : 0;
++  }
++
++  result.trailing = 0;
++  while (length > 0 && result.rpu[length - 1] == 0)
++  {
++    --length;
++    ++result.trailing;
++  }
++  if (length < 2 + TAIL_BYTES || result.rpu[length - 1] != RPU_FINAL_BYTE)
++    return false;
++  result.crcAt = length - TAIL_BYTES;
++  const uint8_t* crc = result.rpu.data() + result.crcAt;
++  const uint32_t stored = (static_cast<uint32_t>(crc[0]) << 24) |
++                          (static_cast<uint32_t>(crc[1]) << 16) |
++                          (static_cast<uint32_t>(crc[2]) << 8) | crc[3];
++  return Crc32(result.rpu.data() + 1, result.crcAt - 1) == stored;
++}
++} // namespace
++
++bool AMLRpuBoost::ReusesMapping(const uint8_t* nal, size_t size)
++{
++  Unpacked unit;
++  if (!Unpack(nal, size, unit))
++    return false;
++  // only the header up to use_prev_vdr_rpu_flag, whether or not the rest is
++  // something Apply handles
++  CBitReader reader(unit.rpu.data(), unit.crcAt);
++  if (reader.Read(8) != RPU_PREFIX || reader.Read(6) != 2) // rpu_type
++    return false;
++  const uint32_t format = reader.Read(11);
++  reader.Read(4 + 4); // vdr_rpu_profile, vdr_rpu_level
++  if (reader.Flag()) // vdr_seq_info_present_flag
++  {
++    reader.Flag(); // chroma_resampling_explicit_filter_flag
++    const uint32_t dataType = reader.Read(2);
++    if (dataType > 1)
++      return false;
++    if (dataType == 0)
++      reader.ReadUe(); // coefficient_log2_denom
++    reader.Read(2 + 1); // vdr_rpu_normalized_idc, bl_video_full_range_flag
++    if ((format & 0x700) == 0)
++    {
++      reader.ReadUe(); // bit depths of base layer, enhancement layer and display
++      reader.ReadUe();
++      reader.ReadUe();
++      reader.Read(1 + 3 + 1 + 1); // resampling filters, reserved bits, residual
++    }
++  }
++  reader.Flag(); // vdr_dm_metadata_present_flag
++  const bool usePrevious = reader.Flag();
++  return reader.Ok() && usePrevious;
++}
++
++bool AMLRpuBoost::Apply(const uint8_t* nal,
++                        size_t size,
++                        double gain,
++                        double chroma,
++                        double peakNits,
++                        std::vector<uint8_t>& out,
++                        double shadowLoNits,
++                        double shadowHiNits,
++                        const Tint& tint)
++{
++  Gain lift;
++  Unpacked unit;
++  const bool usable = MakeGain(gain, peakNits, shadowLoNits, shadowHiNits, lift) &&
++                      std::isfinite(chroma) && chroma >= 0.0 && TintUsable(tint) &&
++                      Unpack(nal, size, unit);
++  // the input is not looked at from here on, so it may be held by out
++  out.clear();
++  if (!usable)
++    return false;
++  uint8_t* const rpu = unit.rpu.data();
++  const size_t crcAt = unit.crcAt;
++  const size_t trailing = unit.trailing;
++
++  Layout layout;
++  CBitReader reader(rpu, crcAt);
++  if (!ParseHeader(reader, layout) || (!layout.usePrevious && !ParseMapping(reader, layout)) ||
++      !ParseDmData(reader, layout))
++    return false;
++  // without a mapping only the metadata changes, which is full range PQ
++  if (!layout.usePrevious && !SetRange(lift, layout))
++    return false;
++
++  // the roll-off aims low enough for the tint's strongest channel
++  Tinting tinting;
++  if (!MakeTinting(layout, tint, tinting))
++    return false;
++  lift.peak = PeakWithRoom(tinting, lift.peak);
++
++  // the authored source maximum, before it is rewritten
++  if (!SetSourceMax(lift, GetBits(rpu, layout.sourceMax, 12)) ||
++      (lift.rolloff && !layout.usePrevious && layout.log2Denom < ROLLOFF_MIN_LOG2_DENOM))
++    return false;
++
++  EditMetadata(rpu, layout, lift);
++  EditTint(rpu, layout, tinting);
++
++  std::array<uint8_t, MAX_RPU_OUT> result;
++  CBitWriter writer(result.data(), result.size() - TAIL_BYTES);
++  size_t from = 0;
++  if (!layout.usePrevious && !WriteMapping(writer, rpu, layout, lift, chroma, from))
++    return false;
++  // the curves moved the bit position, so the alignments are redone
++  for (int set = 0; set < layout.numSets; ++set)
++  {
++    writer.Copy(rpu, from, layout.countEnd[set]);
++    writer.Align();
++    from = layout.blocksBegin[set];
++  }
++  writer.Copy(rpu, from, layout.dataEnd);
++  writer.Align();
++  writer.Copy(rpu, layout.restBegin, crcAt * 8);
++  if (!writer.Ok())
++    return false;
++
++  size_t end = writer.Bytes();
++  const uint32_t crc = Crc32(result.data() + 1, end - 1);
++  for (int shift = 24; shift >= 0; shift -= 8)
++    result[end++] = static_cast<uint8_t>(crc >> shift);
++  result[end++] = RPU_FINAL_BYTE;
++
++  out.reserve(2 + end + trailing + (end + trailing) / 2);
++  out.push_back(NAL_HEADER_0);
++  out.push_back(NAL_HEADER_1);
++  int zeros = 0;
++  for (size_t i = 0; i < end + trailing; ++i)
++  {
++    const uint8_t byte = i < end ? result[i] : 0;
++    if (zeros >= 2 && byte <= 3)
++    {
++      out.push_back(3);
++      zeros = 0;
++    }
++    out.push_back(byte);
++    zeros = byte == 0 ? zeros + 1 : 0;
++  }
++  return true;
++}
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLRpuBoost.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLRpuBoost.h
+new file mode 100644
+index 0000000..601e6fc
+--- /dev/null
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLRpuBoost.h
+@@ -0,0 +1,105 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++
++namespace AMLRpuBoost
++{
++//! Largest RPU NAL unit that is looked at
++constexpr size_t MAX_NAL_SIZE = 4096;
++
++//! A white balance, as linear light gains on the BT.2020 primaries; what
++//! counts is their ratio, as white keeps its luminance
++struct Tint
++{
++  double red{1.0};
++  double green{1.0};
++  double blue{1.0};
++};
++
++/*!
++ * \brief Apply a linear-light brightness gain to a Dolby Vision RPU
++ *
++ * The luma reshaping curve, which has to be polynomial, is refitted so that the
++ * decoded light is multiplied by the gain. The chroma output, polynomial or MMR,
++ * is scaled about its centre. The source maximum, L1 and L3 follow, and L6
++ * MaxCLL and MaxFALL are multiplied too. All other bits are kept.
++ *
++ * The output of the luma curve is taken to PQ with the luma weight and offset of
++ * the DM YCC to RGB matrix, so narrow range signals are lifted correctly; there
++ * a curve piece that rises out of black is made to keep black where it is.
++ *
++ * Where the authored luma pieces cannot follow the lifted curve within 16 codes
++ * of 12 bit PQ above 1 nit, the curve is given new pivots between the authored
++ * first and last one, with up to the 8 pieces the format has, meeting without
++ * steps. If that does not get within the 16 codes either, false is returned.
++ *
++ * An RPU with use_prev_vdr_rpu_flag carries no mapping: only its metadata is
++ * edited. The caller has to see to it that the mapping it refers to was boosted
++ * with the same arguments, as nothing is remembered between calls for that: see
++ * ReusesMapping.
++ *
++ * Where the gain would take the source maximum of the RPU above peakNits, the
++ * top of the range is rolled off in PQ after the manner of BT.2390, so that the
++ * source maximum lands on peakNits and darker tones keep the whole gain. The
++ * curve, the metadata and L6 then stay at or below peakNits.
++ *
++ * Optionally the shadows are spared: light up to shadowLoNits is left alone,
++ * light from shadowHiNits gets the whole gain, and in between the gain eases in,
++ * smoothly in log light. With shadowHiNits not above shadowLoNits the gain is
++ * the same everywhere.
++ *
++ * A tint other than neutral goes into the luma column of the DM YCC to RGB
++ * matrix: each of its three rows is scaled so that a middle grey (about 5
++ * nits) comes out in that white balance. The rows are scaled in PQ, so the
++ * balance grows with the level: asked for 0.91 of green to red, it is near
++ * 0.93 in the shadows, 0.87 at 100 nits and 0.81 at 2500. Black stays black.
++ * The roll-off aims low enough that no channel of a tinted grey passes
++ * peakNits.
++ *
++ * \param nal HEVC NAL unit of type 62, with its 7C 01 header and emulation prevention
++ * \param size size of the NAL unit in bytes
++ * \param gain linear-light gain, finite and greater than zero
++ * \param chroma chroma curve scale, finite and not negative
++ * \param peakNits peak of the sink, finite and not negative; zero for no limit
++ * \param[out] out the rewritten NAL unit, empty when false is returned. May reuse
++ *             its capacity from the previous call, and may hold the input.
++ * \param shadowLoNits light up to which nothing is changed, finite and not
++ *        negative; greater than zero if shadowHiNits is above it
++ * \param shadowHiNits light from which the whole gain applies, finite and not negative
++ * \param tint white balance of the picture; each gain between 0.5 and 1.5
++ * \return false if the RPU is damaged or uses anything not handled here, or the
++ *         arguments are out of range, in which case the original is to be passed
++ *         through. That includes a peak so far below the boosted source maximum
++ *         that the roll-off would reach black, and a roll-off with coefficients
++ *         of less than 12 fraction bits.
++ */
++bool Apply(const uint8_t* nal,
++           size_t size,
++           double gain,
++           double chroma,
++           double peakNits,
++           std::vector<uint8_t>& out,
++           double shadowLoNits = 0.0,
++           double shadowHiNits = 0.0,
++           const Tint& tint = {});
++
++/*!
++ * \brief Whether an RPU takes its mapping from an earlier one
++ *
++ * To be passed through when the RPU whose mapping it reuses was passed through.
++ *
++ * \return true for an RPU NAL unit with a good CRC32 whose header has
++ *         use_prev_vdr_rpu_flag, whether or not Apply handles the rest of it
++ */
++bool ReusesMapping(const uint8_t* nal, size_t size);
++} // namespace AMLRpuBoost
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+index a7f7e0e..4cf9277 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/CMakeLists.txt
+@@ -15,17 +15,22 @@ endif()
+ if(TARGET ${APP_NAME_LC}::AML)
+   list(APPEND SOURCES AMLCodec.cpp
+                       AMLGenlock.cpp
++                      AMLGlassesBooster.cpp
+                       AMLHdr10Plus.cpp
+                       AMLHdr10PlusToDv.cpp
+                       AMLHdr10PlusHook.cpp
+                       AMLLatency.cpp
++                      AMLRpuBoost.cpp
+                       DVDVideoCodecAmlogic.cpp)
+   list(APPEND HEADERS AMLCodec.h
+                       AMLGenlock.h
++                      AMLGlassesBoostMath.h
++                      AMLGlassesBooster.h
+                       AMLHdr10Plus.h
+                       AMLHdr10PlusToDv.h
+                       AMLHdr10PlusHook.h
+                       AMLLatency.h
++                      AMLRpuBoost.h
+                       DVDVideoCodecAmlogic.h)
+ endif()
+ 
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index 8fcf0c3..26af611 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -119,6 +119,7 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+ 
+   m_hints = hints;
+   m_hints.pClock = hints.pClock;
++  m_glassesBooster = {};
+ 
+   m_mvcParams = MvcParams::UNKNOWN;
+   m_mvcParamsWait = 0;
+@@ -961,6 +962,13 @@ bool CDVDVideoCodecAmlogic::AddData(const DemuxPacket &packet)
+       iSize = static_cast<int>(m_mvBuffer.size());
+     }
+ 
++    if (m_hints.codec == AV_CODEC_ID_HEVC && !m_hints.cryptoSession &&
++        m_glassesBooster.Process(pData, iSize, m_glassesBuffer))
++    {
++      pData = m_glassesBuffer.data();
++      iSize = static_cast<uint32_t>(m_glassesBuffer.size());
++    }
++
+     FrameRateTracking( pData, iSize, packet.dts, packet.pts);
+ 
+     if (!m_opened)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+index 8235efd..2c4ad8d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include "AMLGlassesBooster.h"
+ #include "AMLFrameMetadata.h"
+ #include "AMLHdr10PlusHook.h"
+ #include "AMLInbandDovi.h"
+@@ -136,6 +137,9 @@ protected:
+   // MVC: avoid frame_num wrap-arounds in the MVC firmware
+   std::unique_ptr<CMVCFrameNumRewriter> m_frameNumRewriter;
+   std::vector<uint8_t> m_frameNumBuffer;
++  // Dolby Vision brightened for shutter glasses while 3D alternates the eyes
++  CAMLGlassesBooster m_glassesBooster;
++  std::vector<uint8_t> m_glassesBuffer;
+   std::unique_ptr<CHevcMultiviewRewriter> m_mvRewriter;
+   std::vector<uint8_t> m_mvBuffer;
+   int m_hevcMvPairDoubleWrite{0};

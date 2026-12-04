@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 18:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display: one mode set at the stop of a film
+ on the desktop's mode
+
+A 3D film whose frame-packed mode carries the desktop's name (30 fps on a
+1080p60 desktop) is left by a forced commit of that same name. The drivers
+set the mode in it, but with neither the name nor the 1000/1001 policy
+changing UPDATE followed and set it again: the TV re-synced twice.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.cpp b/xbmc/windowing/amlogic/AMLDisplay.cpp
+index 31c16c9..1d46fa5 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.cpp
++++ b/xbmc/windowing/amlogic/AMLDisplay.cpp
+@@ -542,7 +542,7 @@ std::string CAMLDRMUtils::aml_get_drmDevice_modes(void)
+ // set mode of drmDevice
+ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::string mode,
+   const RenderStereoMode stereo_mode, std::string framebuffer_name, bool force_mode_switch,
+-  bool hotplug_mode_switch, bool fs3d_emulated)
++  bool hotplug_mode_switch, bool fs3d_emulated, bool fs3d_leaves)
+ {
+   std::unique_lock<CCriticalSection> lock(m_drmSection);
+   bool ret = false;
+@@ -609,8 +609,9 @@ bool CAMLDRMUtils::aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::strin
+ 
+   if (ret)
+   {
+-    if (AMLFs3d::UpdateAfterModeSet(_force_mode_switch, _hotplug_mode_switch, mode_changes,
+-                                    frac_changes))
++    // a commit that leaves the emulation is a full mode set, whatever the name
++    if (AMLFs3d::UpdateAfterModeSet(_force_mode_switch, _hotplug_mode_switch,
++                                    mode_changes || fs3d_leaves, frac_changes))
+       set_drmProp(m_connector->connector_id, "UPDATE", DRM_MODE_OBJECT_CONNECTOR, 1, NULL);
+ 
+     aml_set_framebuffer_resolution(res.iWidth, res.iHeight, framebuffer_name);
+@@ -1338,9 +1339,14 @@ bool CAMLDisplay::set_display_resolution(const RESOLUTION_INFO &res, std::string
+   else
+     CLog::Log(LOGDEBUG, "CAMLDisplay::{}: try to set mode: {}", __FUNCTION__, mode.c_str());
+ 
++  // read before the commit: the drivers leave in it
++  const bool emulated = aml_display_3d_emulated();
++  const bool leaves =
++      emulated && m_stereo_mode != RenderStereoMode::HARDWAREBASED && aml_fs3d_emulating();
++
+   return m_amlDRMUtils->aml_set_drmDevice_mode(res, mode, m_stereo_mode, framebuffer_name,
+-                                               force_mode_switch, hotplug_mode_switch,
+-                                               aml_display_3d_emulated());
++                                               force_mode_switch, hotplug_mode_switch, emulated,
++                                               leaves);
+ }
+ 
+ std::string CAMLDisplay::aml_get_preferred_mode()
+diff --git a/xbmc/windowing/amlogic/AMLDisplay.h b/xbmc/windowing/amlogic/AMLDisplay.h
+index ea03fa9..8ca7699 100644
+--- a/xbmc/windowing/amlogic/AMLDisplay.h
++++ b/xbmc/windowing/amlogic/AMLDisplay.h
+@@ -102,9 +102,10 @@ public:
+   std::string aml_get_drmDevice_mode();
+   std::string aml_get_drmDevice_modes();
+   //! fs3d_emulated: the drivers emulate frame packing for this sink (AMLFs3d::PlaneHeight)
++  //! fs3d_leaves: this commit takes the drivers out of their emulation
+   bool aml_set_drmDevice_mode(const RESOLUTION_INFO &res, std::string mode,
+     const RenderStereoMode stereo_mode, std::string framebuffer_name, bool force_mode_switch,
+-    bool hotplug_mode_switch, bool fs3d_emulated = false);
++    bool hotplug_mode_switch, bool fs3d_emulated = false, bool fs3d_leaves = false);
+   int aml_get_drmProperty(std::string name,
+                           unsigned int obj_type,
+                           void* data = nullptr,

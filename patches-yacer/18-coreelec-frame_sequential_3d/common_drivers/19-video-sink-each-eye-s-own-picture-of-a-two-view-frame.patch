@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 23:05:46 -0500
+Subject: [PATCH] video sink: show each eye's own picture of a two-view frame
+
+A stereo frame can carry a second full picture of the same size and format
+(vf->view2), compressed at any bit depth. While frame-sequential 3D
+alternates the eyes, the AFBC reader is given the picture of each vsync's
+eye; otherwise the left eye's. The frame keeper holds both pictures through
+a pause or a seek.
+
+The field is appended to struct vframe_s.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/drivers/media/video_sink/video.c b/drivers/media/video_sink/video.c
+index f58545d..9f1798d 100644
+--- a/drivers/media/video_sink/video.c
++++ b/drivers/media/video_sink/video.c
+@@ -5640,6 +5640,17 @@ static bool fs3d_toggle(int *toggle)
+ 	return true;
+ }
+ 
++/*
++ * A frame with two views (vf->view2): whether the registers written now go
++ * out on a right eye. False while not emulating: the left eye's view.
++ */
++bool fs3d_view2_right_eye(void)
++{
++	int toggle;
++
++	return fs3d_toggle(&toggle) && toggle == OUT_FA_A_FRAME;
++}
++
+ /* emulating: the axis in frame-packed space becomes the eye's window */
+ static void fs3d_axis_to_window(int *p)
+ {
+diff --git a/drivers/media/video_sink/video_hw.c b/drivers/media/video_sink/video_hw.c
+index 3558bf0..e83afbe 100644
+--- a/drivers/media/video_sink/video_hw.c
++++ b/drivers/media/video_sink/video_hw.c
+@@ -5759,6 +5759,28 @@ static void fa_mvc_show_eye(struct video_layer_s *layer,
+ 	}
+ }
+ 
++/*
++ * A frame of two full views, compressed at any bit depth: load the view of
++ * this vsync's eye into the AFBC reader. Written every vsync, after a new
++ * frame's own addresses.
++ */
++static void view2_show_eye(struct video_layer_s *layer, struct vframe_s *vf)
++{
++	u8 vpp_index = layer->vpp_index;
++	bool first = fs3d_view2_right_eye() ==
++		     !!(vf->view2.flags & VF_VIEW2_FIRST_IS_RIGHT);
++
++	if (!(vf->type & VIDTYPE_COMPRESS) ||
++	    glayer_info[layer->layer_id].need_no_compress)
++		return;
++	cur_dev->rdma_func[vpp_index].rdma_wr
++		(layer->vd_afbc_reg.afbc_head_baddr,
++		(first ? vf->compHeadAddr : vf->view2.compHeadAddr) >> 4);
++	cur_dev->rdma_func[vpp_index].rdma_wr
++		(layer->vd_afbc_reg.afbc_body_baddr,
++		(first ? vf->compBodyAddr : vf->view2.compBodyAddr) >> 4);
++}
++
+ void switch_3d_view_per_vsync(struct video_layer_s *layer)
+ {
+ 	struct vpp_frame_par_s *cur_frame_par;
+@@ -5792,6 +5814,11 @@ void switch_3d_view_per_vsync(struct video_layer_s *layer)
+ 	vd2_mif_reg = &vd_layer[1].vd_mif_reg;
+ 	vd_afbc_reg = &layer->vd_afbc_reg;
+ 
++	if (layer->layer_id == 0 && (dispbuf->view2.flags & VF_VIEW2_VALID)) {
++		view2_show_eye(layer, dispbuf);
++		return;
++	}
++
+ 	/* never the psel path here: vd1's second picture is not kept current */
+ 	if (FA_enable && cur_dev->mif_linear && layer->layer_id == 0 &&
+ 	    (dispbuf->type & VIDTYPE_MVC)) {
+diff --git a/drivers/media/video_sink/video_keeper.c b/drivers/media/video_sink/video_keeper.c
+index 31ce7e9..3bba580 100644
+--- a/drivers/media/video_sink/video_keeper.c
++++ b/drivers/media/video_sink/video_keeper.c
+@@ -62,6 +62,8 @@ static int keep_dw_id[MAX_VD_LAYER];
+ static int keep_el_id[MAX_VD_LAYER];
+ static int keep_el_head_id[MAX_VD_LAYER];
+ static int keep_el_dw_id[MAX_VD_LAYER];
++static int keep_view2_id[MAX_VD_LAYER];
++static int keep_view2_head_id[MAX_VD_LAYER];
+ 
+ #define Y_BUFFER_SIZE   0x600000	/* for 1920*1088 */
+ #define U_BUFFER_SIZE   0x100000	/* compatible with NV21 */
+@@ -896,6 +898,16 @@ static int video_keeper_frame_keep_locked(u8 layer_id,
+ 		(cur_buf->mem_dw_handle,
+ 		MEM_TYPE_CODEC_MM,
+ 		&keep_dw_id[layer_id]);
++	if (cur_buf->view2.flags & VF_VIEW2_VALID) {
++		video_keeper_update_keeper_mem
++			(cur_buf->view2.mem_handle,
++			type,
++			&keep_view2_id[layer_id]);
++		video_keeper_update_keeper_mem
++			(cur_buf->view2.mem_head_handle,
++			MEM_TYPE_CODEC_MM,
++			&keep_view2_head_id[layer_id]);
++	}
+ 
+ 	if (layer_id == 0 || layer_id == 1) {
+ 		if (cur_buf_el) {
+@@ -951,6 +963,16 @@ void video_keeper_new_frame_notify(u8 layer_id)
+ 		codec_mm_keeper_unmask_keeper(keep_dw_id[layer_id], 120);
+ 		keep_dw_id[layer_id] = 0;
+ 	}
++	if (keep_view2_id[layer_id] > 0) {
++		/*wait 80 ms for vsync post.*/
++		codec_mm_keeper_unmask_keeper(keep_view2_id[layer_id], 120);
++		keep_view2_id[layer_id] = 0;
++	}
++	if (keep_view2_head_id[layer_id] > 0) {
++		/*wait 80 ms for vsync post.*/
++		codec_mm_keeper_unmask_keeper(keep_view2_head_id[layer_id], 120);
++		keep_view2_head_id[layer_id] = 0;
++	}
+ 
+ 	if (layer_id == 0 || layer_id == 1) {
+ 		if (keep_el_id[layer_id] > 0) {
+diff --git a/drivers/media/video_sink/video_priv.h b/drivers/media/video_sink/video_priv.h
+index f6b5eb9..336240e 100644
+--- a/drivers/media/video_sink/video_priv.h
++++ b/drivers/media/video_sink/video_priv.h
+@@ -1348,5 +1348,8 @@ struct vinfo_s *get_current_vinfo(void);
+ #ifndef CONFIG_AMLOGIC_MEDIA_FRC
+ static inline int frc_get_n2m_setting(void) { return 1; }
+ #endif
++/* a frame of two views: whether the next registers go out on a right eye */
++bool fs3d_view2_right_eye(void);
++
+ #endif
+ /*VIDEO_PRIV_HEADER_HH*/
+diff --git a/include/linux/amlogic/media/vfm/vframe.h b/include/linux/amlogic/media/vfm/vframe.h
+index dddfcd5..bbd4af9 100644
+--- a/include/linux/amlogic/media/vfm/vframe.h
++++ b/include/linux/amlogic/media/vfm/vframe.h
+@@ -618,6 +618,22 @@ struct vf_lcevc_t {
+ #define SRC_CROP_MAGIC_CODE 0x554450FF
+ #define is_src_crop_valid(ud) ((ud.magic_code) == SRC_CROP_MAGIC_CODE)
+ 
++/*
++ * A stereo frame kept as two full pictures of the same size and format: the
++ * frame's own, and this second view. The video layer shows the one of the
++ * eye on screen while it alternates eyes, the left eye's otherwise.
++ */
++#define VF_VIEW2_VALID		0x1
++/* the frame's own picture is the right eye */
++#define VF_VIEW2_FIRST_IS_RIGHT	0x2
++struct vf_view2_s {
++	u32 flags;
++	ulong compHeadAddr;
++	ulong compBodyAddr;
++	void *mem_handle;
++	void *mem_head_handle;
++};
++
+ struct src_crop_s {
+ 	u32 magic_code;
+ 	u32 top;
+@@ -855,6 +871,8 @@ struct vframe_s {
+ 	enum dec_set_screen_mode_t dec_set_screen_mode;
+ 	enum dec_fence_status_t dec_fence_status;
+ 	struct vf_lcevc_t scaler_coeff;
++	/* a second view of the same picture, for the other eye */
++	struct vf_view2_s view2;
+ } /*vframe_t */;
+ 
+ #define VC_FLAG_AI_SR		0x1

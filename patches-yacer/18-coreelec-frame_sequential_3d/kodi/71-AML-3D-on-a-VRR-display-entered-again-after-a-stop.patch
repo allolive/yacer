@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 17:00:00 -0500
+Subject: [PATCH] AML: 3D on a VRR display entered again after a stop
+
+A film's stop sets the desktop mode while still hardware based, and the
+stereo mode going off after that makes no window, so the mode last seen
+stayed hardware based. The next 3D film then forced no mode switch. Where its
+frame-packed mode carries the desktop's name (a 30 fps film on a 1080p60
+desktop), the commit set nothing: the drivers never entered 3D and one view
+played in 2D until Kodi was restarted.
+
+The stereo mode is recorded where the window is kept. Where the drivers left
+with Kodi still hardware based (quitting stereo mode on stop turned off), a
+frame-packed mode asked for while not emulating forces the switch, once per
+film, so a refused entry is not forced again.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/windowing/amlogic/AMLFs3d.h b/xbmc/windowing/amlogic/AMLFs3d.h
+index 4664ec5..162dd58 100644
+--- a/xbmc/windowing/amlogic/AMLFs3d.h
++++ b/xbmc/windowing/amlogic/AMLFs3d.h
+@@ -235,6 +235,37 @@ inline std::optional<bool> EmulatedStereoChangeForces(bool emulated,
+   return before != now && (now == RenderStereoMode::HARDWAREBASED) != emulating;
+ }
+ 
++//! The entry's guard, for a film whose frame-packed mode carries the name of
++//! the mode already set (1080p60): without a forced switch that commit sets
++//! nothing. The drivers can have left unseen (a stop that keeps hardware
++//! based, a replug), so the first time a frame-packed mode is asked for while
++//! not emulating forces one. Once: asked again before another mode or the
++//! film's stop, a refused entry is left alone.
++class EntryOnce
++{
++public:
++  bool Force(bool emulated,
++             bool hardwareBased,
++             bool framePacked,
++             bool emulating,
++             std::string_view mode)
++  {
++    if (!emulated || !hardwareBased || !framePacked)
++    {
++      Reset();
++      return false;
++    }
++    const bool first = m_mode != mode;
++    m_mode = mode;
++    return first && !emulating;
++  }
++
++  void Reset() { m_mode.clear(); }
++
++private:
++  std::string m_mode;
++};
++
+ //! A listed mode, as the frame-packed re-pick sees it
+ struct ListedMode
+ {
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -712,6 +712,9 @@
+   if (flag == ANNOUNCEMENT::Player && message == "OnStop" && m_amlDisplay &&
+       m_fs3dControlPending.exchange(false))
+     Fs3dControlChanged();
++  // the next film's entry is forced again
++  if (flag == ANNOUNCEMENT::Player && message == "OnStop")
++    m_fs3dFilmStopped = true;
+ }
+ 
+ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.h b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+index d313110..fc5564f 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.h
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.h
+@@ -8,6 +8,7 @@
+ 
+ #include "interfaces/IAnnouncer.h"
+ #include "AMLDisplay.h"
++#include "AMLFs3d.h"
+ #include "DynamicDll.h"
+ 
+ #include "platform/linux/input/LibInputHandler.h"
+@@ -150,6 +151,9 @@ protected:
+   CCriticalSection m_resourceSection;
+   std::vector<IDispResource*> m_resources;
+   std::unique_ptr<CLibInputHandler> m_libinput;
++  // 3D on a VRR display: a frame-packed entry is forced once per film
++  AMLFs3d::EntryOnce m_fs3dEntry;
++  std::atomic<bool> m_fs3dFilmStopped{false};
+   bool m_force_mode_switch;
+   bool m_hotplug_mode_switch{false};
+   bool m_presentationReady{false};
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+index b2b5581..250b301 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogicGLESContext.cpp
+@@ -162,6 +162,16 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+   bool force_mode_switch_by_stereo_mode =
+       force_by_emulation ? *force_by_emulation
+                          : m_amlDisplay->aml_display_support_3d() && m_stereo_mode != stereo_mode;
++  // not for the fallback to the mode still set, after a refused one
++  if (!m_modeSwitchFallback)
++  {
++    if (m_fs3dFilmStopped.exchange(false))
++      m_fs3dEntry.Reset();
++    if (m_fs3dEntry.Force(m_amlDisplay->aml_display_3d_emulated(),
++                          stereo_mode == RenderStereoMode::HARDWAREBASED,
++                          res.dwFlags & D3DPRESENTFLAG_MODE3DFP, fs3d_emulating, res.strId))
++      force_mode_switch_by_stereo_mode = true;
++  }
+   bool force_mode_switch_by_fractional_rate = (cur_fractional_rate != fractional_rate);
+   bool force_mode_switch_by_hotplug = m_amlDisplay->GetHotPlug();
+ 
+@@ -245,6 +255,9 @@ bool CWinSystemAmlogicGLESContext::CreateNewWindow(const std::string& name,
+       !force_mode_switch_by_stereo_mode)
+   {
+     CLog::Log(LOGDEBUG, "CWinSystemAmlogicGLESContext::{}: No need to create a new window", __FUNCTION__);
++    // the stereo mode asked for holds with the window kept (a stop's, going
++    // off after the desktop's mode): the next change is judged from it
++    m_stereo_mode = stereo_mode;
+     return true;
+   }
+ 

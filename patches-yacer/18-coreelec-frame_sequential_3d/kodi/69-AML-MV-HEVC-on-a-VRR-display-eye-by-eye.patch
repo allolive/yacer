@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 02 Dec 2026 23:05:46 -0500
+Subject: [PATCH] AML: MV-HEVC in 3D on a VRR display, eye by eye
+
+Frame packing packs the views into an 8-bit 1080p picture for a TV that
+takes it. 3D on a VRR display alternates the eyes itself and showed that
+picture whole. There, vh265 is asked for both views as full pictures
+(hevc_mv_eyes): the source's size and bit depth, scaled into each eye. What
+plays in 3D is still what the demuxer flags as such: 3840x2160, 1920x1080 or
+1088, or a stream whose container states a stereo mode.
+Invert swaps the output's eyes; a TV with HDMI 3D keeps frame packing.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 69a82eb..f39e591 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2824,10 +2824,14 @@ bool CAMLCodec::OpenDecoder(CDVDStreamInfo &hints, bool doviIsFEL, StreamHdrType
+   std::string config_data = GetHDRStaticMetadata(dv_enable);
+   if (m_hevcMvPairDoubleWrite)
+   {
+-    config_data += StringUtils::Format("{}hevc_mv_pair:{};hevc_double_write_mode:{}",
+-                                       config_data.empty() ? "" : ";", m_hevcMvPairPocOffset,
+-                                       m_hevcMvPairDoubleWrite);
+-    m_hevcMvPairSwap = m_hevcMvPairBaseLeft != m_processInfo.GetVideoSettings().m_StereoInvert;
++    if (HevcMvPacked())
++      config_data += StringUtils::Format("{}hevc_mv_pair:{};hevc_double_write_mode:{}",
++                                         config_data.empty() ? "" : ";", m_hevcMvPairPocOffset,
++                                         m_hevcMvPairDoubleWrite);
++    else
++      config_data += StringUtils::Format("{}hevc_mv_eyes:{}", config_data.empty() ? "" : ";",
++                                         m_hevcMvPairPocOffset);
++    m_hevcMvPairSwap = HevcMvSwap(m_processInfo.GetVideoSettings().m_StereoInvert);
+     CSysfsPath(MVHEVC_SWAP_VIEWS, m_hevcMvPairSwap ? 1 : 0);
+   }
+ 
+@@ -4090,7 +4094,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+ 
+   if (m_hevcMvPairDoubleWrite)
+   {
+-    const bool swap = m_hevcMvPairBaseLeft != m_processInfo.GetVideoSettings().m_StereoInvert;
++    const bool swap = HevcMvSwap(m_processInfo.GetVideoSettings().m_StereoInvert);
+     if (m_hevcMvPairSwap != swap)
+     {
+       m_hevcMvPairSwap = swap;
+@@ -4237,10 +4241,10 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+       dst_rect.x2 *= 2.0f;
+     else if (videoStereoMode == "top_bottom" || videoStereoMode == "bottom_top")
+       dst_rect.y2 *= 2.0f;
+-    else if (m_hevcMvPairDoubleWrite)
++    else if (HevcMvPacked())
+       dst_rect.y1 -= dst_rect.Height() * MVHEVC_ABOVE_LOWER_EYE / MVHEVC_EYE_HEIGHT;
+   }
+-  else if (m_guiStereoMode == RenderStereoMode::OFF && m_hevcMvPairDoubleWrite)
++  else if (m_guiStereoMode == RenderStereoMode::OFF && HevcMvPacked())
+     dst_rect.y1 -= dst_rect.Height() * MVHEVC_ABOVE_LOWER_EYE / MVHEVC_EYE_HEIGHT;
+   else if (m_guiStereoMode == RenderStereoMode::SPLIT_VERTICAL)
+   {
+@@ -4251,7 +4255,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+   {
+     dst_rect.y1 = video_res_info.Overscan.top * display.Height() / gui.Height();
+     dst_rect.y2 = video_res_info.Overscan.bottom * display.Height() / gui.Height();
+-    if (m_hevcMvPairDoubleWrite)
++    if (HevcMvPacked())
+       dst_rect.y1 -= dst_rect.Height() * MVHEVC_ABOVE_LOWER_EYE / MVHEVC_EYE_HEIGHT;
+   }
+   else if (m_guiStereoMode == RenderStereoMode::HARDWAREBASED)
+@@ -4288,6 +4292,17 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+       halves = AML_3D_LR;
+     else if (layout == "top_bottom" || layout == "bottom_top")
+       halves = AML_3D_TB;
++    // eye by eye (mv-hevc): the drivers show each eye's view of the frame;
++    // Invert swaps the output's eyes, as for halves
++    if (m_hevcMvPairDoubleWrite == HEVC_MV_PAIR_EYES)
++    {
++      const int swap = m_stereoInvert ? 1 : 0;
++      if (swap != m_fpSwap)
++      {
++        CSysfsPath(CAMLDisplay::FS3D_SWAP, swap);
++        m_fpSwap = swap;
++      }
++    }
+     if (halves)
+     {
+       const bool rightFirst = layout == "right_left" || layout == "bottom_top";
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index 3efc884..f7da71b 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -96,6 +96,9 @@ public:
+   void          SetDrain(bool drain){m_drain = drain;};
+   void          RestartDecoderTimeout();
+   void          SetDoviZeroLevel5(bool value);
++  // instead of a double write mode: the views stay two full pictures, which
++  // 3D on a VRR display shows one per eye
++  static constexpr int HEVC_MV_PAIR_EYES = -1;
+   void          SetHevcMvPair(int doubleWriteMode, int pocOffset)
+   {
+     m_hevcMvPairDoubleWrite = doubleWriteMode;
+@@ -103,6 +106,14 @@ public:
+     m_hevcMvPairBaseLeft = true;
+   }
+   void          SetHevcMvPairBaseLeft(bool baseLeft) { m_hevcMvPairBaseLeft = baseLeft; }
++  // one frame packing picture of both views
++  bool          HevcMvPacked() const { return m_hevcMvPairDoubleWrite > 0; }
++  // vh265's mvhevc_swap_views: packed, the eye order with Invert; eye by eye,
++  // whether the base view is the right eye (the output's eyes take Invert)
++  bool          HevcMvSwap(bool invert) const
++  {
++    return HevcMvPacked() ? m_hevcMvPairBaseLeft != invert : !m_hevcMvPairBaseLeft;
++  }
+   void          SetVideoRect(const CRect &SrcRect, const CRect &DestRect);
+   void          SetVideoRate(int videoRate);
+   uint64_t      GetOMXPts() const { return m_cur_pts; }
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+index bc83e28..8fcf0c3 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecAmlogic.cpp
+@@ -371,16 +371,22 @@ bool CDVDVideoCodecAmlogic::Open(CDVDStreamInfo &hints, CDVDCodecOptions &option
+         goto FAIL;
+       }
+       m_pFormatName = "am-h265";
+-      if (!m_hints.cryptoSession && aml_support_hevc_mv_pair() &&
+-          m_hints.stereo_mode == "block_lr" &&
+-          static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())
+-              ->GetAmlDisplay()
+-              ->aml_display_support_3d())
++      if (!m_hints.cryptoSession && m_hints.stereo_mode == "block_lr")
+       {
+-        if (m_hints.width == 3840 && m_hints.height == 2160)
+-          m_hevcMvPairDoubleWrite = 4;
+-        else if (m_hints.width == 1920 && (m_hints.height == 1080 || m_hints.height == 1088))
+-          m_hevcMvPairDoubleWrite = 1;
++        auto* amlDisplay =
++            static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->GetAmlDisplay();
++        const bool threeD = amlDisplay->aml_display_support_3d();
++        // 3D on a VRR display alternates two full pictures: any size, at the
++        // source's bit depth
++        if (threeD && amlDisplay->aml_display_3d_emulated() && aml_support_hevc_mv_eyes())
++          m_hevcMvPairDoubleWrite = CAMLCodec::HEVC_MV_PAIR_EYES;
++        else if (threeD && aml_support_hevc_mv_pair())
++        {
++          if (m_hints.width == 3840 && m_hints.height == 2160)
++            m_hevcMvPairDoubleWrite = 4;
++          else if (m_hints.width == 1920 && (m_hints.height == 1080 || m_hints.height == 1088))
++            m_hevcMvPairDoubleWrite = 1;
++        }
+       }
+       m_bitstream = new CBitstreamConverter();
+       m_bitstream->SetKeepHevcLayers(m_hevcMvPairDoubleWrite != 0);
+diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
+index 9e98985..fde7a16 100644
+--- a/xbmc/utils/AMLUtils.cpp
++++ b/xbmc/utils/AMLUtils.cpp
+@@ -203,6 +203,16 @@ bool aml_support_hevc_mv_pair()
+   return (has_hevc_mv_pair == 1);
+ }
+ 
++bool aml_support_hevc_mv_eyes()
++{
++  static int has_hevc_mv_eyes = -1;
++
++  if (has_hevc_mv_eyes == -1)
++    has_hevc_mv_eyes = aml_support_vcodec_profile("\\bhevc_mv_eyes:");
++
++  return (has_hevc_mv_eyes == 1);
++}
++
+ AML_SUPPORT_H264_4K2K aml_support_h264_4k2k()
+ {
+   static AML_SUPPORT_H264_4K2K has_h264_4k2k = AML_SUPPORT_H264_4K2K_UNINIT;
+diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
+index 8329887..5c3381e 100644
+--- a/xbmc/utils/AMLUtils.h
++++ b/xbmc/utils/AMLUtils.h
+@@ -67,6 +67,8 @@ bool aml_support_hevc_10bit();
+ bool aml_support_h266();
+ bool aml_support_h264mvc();
+ bool aml_support_hevc_mv_pair();
++// vh265 can give each view of a rewritten mv-hevc stream as its own full picture
++bool aml_support_hevc_mv_eyes();
+ AML_SUPPORT_H264_4K2K aml_support_h264_4k2k();
+ bool aml_support_vp9();
+ bool aml_support_av1();

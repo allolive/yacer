@@ -1,0 +1,78 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] amdolby_vision: drop a turn-on left pending when the engine
+ is disabled
+
+Stopping a Dolby Vision stream within a few frames of its start can disable the
+engine while a turn-on is still pending (amdv_wait_on, target IPT tunnel). The
+engine is not run while disabled, so the wait stays for ever, is_amdv_on()
+stays true, and the menus that follow are processed as Dolby Vision: a green
+picture until the next Dolby Vision playback or a reboot.
+
+Drop the pending turn-on from vsync when the engine is disabled and not on.
+While it waits, the driver may already have sent the sink the Dolby Vision
+VSIF ahead of the picture: that is taken back with it, as no mode set need
+follow.
+
+Seen on an S6 (S905X5) with a stop 100 to 140 ms after the decoder opened.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/drivers/media/enhancement/amdolby_vision/amdv.c
++++ b/drivers/media/enhancement/amdolby_vision/amdv.c
+@@ -14283,6 +14283,35 @@
+ }
+ EXPORT_SYMBOL(get_amdv_hdr_policy);
+ 
++/*
++ * A turn-on that was asked for and had not happened when the engine was
++ * disabled never happens: nothing runs the engine while it is disabled. Left
++ * pending, is_amdv_on() stays true and everything shown afterwards, menus
++ * included, is handled as Dolby Vision. Seen when playback stops within a few
++ * frames of its start. Called from vsync, like the processing it stands in for.
++ */
++void amdv_drop_pending_wait(void)
++{
++	const struct vinfo_s *vinfo;
++
++	if (dolby_vision_enable || dolby_vision_on || !amdv_wait_on)
++		return;
++
++	pr_info("dolby vision disabled before it came on: pending turn-on dropped\n");
++	/* the sink may have been told Dolby Vision is coming: take that back */
++	vinfo = get_current_vinfo();
++	if (amdv_target_mode != AMDV_OUTPUT_MODE_BYPASS && vinfo &&
++	    vinfo->vout_device && vinfo->vout_device->fresh_tx_vsif_pkt)
++		vinfo->vout_device->fresh_tx_vsif_pkt(0, 0, NULL, true);
++	amdv_target_mode = AMDV_OUTPUT_MODE_BYPASS;
++	dolby_vision_mode = AMDV_OUTPUT_MODE_BYPASS;
++	dolby_vision_status = BYPASS_PROCESS;
++	cur_csc_type[VD1_PATH] = VPP_MATRIX_NULL;
++	clear_dolby_vision_wait();
++	amdv_set_toggle_flag(0);
++}
++EXPORT_SYMBOL(amdv_drop_pending_wait);
++
+ void amdv_update_backlight(void)
+ {
+ #ifdef CONFIG_AMLOGIC_LCD
+--- a/include/linux/amlogic/media/amdolbyvision/dolby_vision.h
++++ b/include/linux/amlogic/media/amdolbyvision/dolby_vision.h
+@@ -164,6 +164,7 @@
+ int get_amdv_mode(void);
+ int get_amdv_target_mode(void);
+ void amdv_set_toggle_flag(int flag);
++void amdv_drop_pending_wait(void);
+ int amdv_wait_metadata(struct vframe_s *vf, enum vd_path_e vd_path);
+ int amdv_pop_metadata(void);
+ int amdv_update_metadata(struct vframe_s *vf, enum vd_path_e vd_path, bool drop_flag);
+--- a/drivers/media/video_sink/video_func.c
++++ b/drivers/media/video_sink/video_func.c
+@@ -800,6 +800,8 @@
+ 		/*update setting according to vd1*/
+ 		if (!is_aml_hw5())
+ 			amdv_update_setting(disp_vf_1);
++	} else {
++		amdv_drop_pending_wait();
+ 	}
+ }
+ #endif

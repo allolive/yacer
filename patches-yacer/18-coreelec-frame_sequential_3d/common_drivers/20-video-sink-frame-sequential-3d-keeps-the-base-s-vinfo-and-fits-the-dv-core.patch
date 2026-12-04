@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Thu, 03 Dec 2026 16:00:00 -0500
+Subject: [PATCH] video sink: frame-sequential 3D keeps the base's vinfo and fits the DV core
+
+A seamless commit while frame packing is emulated validated the
+frame-packed mode's name, which wrote that mode's timing over the vinfo of
+the base on the wire (1080p24 over 1080p165) and left it there. The commit
+sets nothing, so it now returns before validating.
+
+The video layer read a compressed 3840x2160 picture whole under the wrong
+numbers: the speed check, run on them, asked for no skip. It still reads a
+compressed picture whole, now by leaving that check out while emulating, so
+that the truthful numbers change nothing there. Whether the base's line time
+holds every such read has not been measured. Dolby Vision's core does not: it
+reads the source lines ahead of the scaler, and the picture broke up into
+dashes. There the AFBC reader averages two lines and two pixels into one on
+every axis it must, at the stream's bit depth.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/drivers/drm/meson_crtc.c b/drivers/drm/meson_crtc.c
+index ed38858..cf88827 100644
+--- a/drivers/drm/meson_crtc.c
++++ b/drivers/drm/meson_crtc.c
+@@ -746,6 +746,14 @@ static void am_meson_crtc_atomic_enable(struct drm_crtc *crtc,
+ 	 *}
+ 	 */
+ 
++	/*
++	 * A seamless commit while frame packing is emulated sets nothing:
++	 * validating its mode name would write the frame-packed mode's timing
++	 * over the vinfo of the base on the wire.
++	 */
++	if (meson_crtc_state->seamless && meson_crtc_state->fs3d.active)
++		return;
++
+ 	/*update mode*/
+ 	name = adjusted_mode->name;
+ 	if (crtc->state->vrr_enabled) {
+diff --git a/drivers/media/video_sink/vpp.c b/drivers/media/video_sink/vpp.c
+index a934093..8e90462 100644
+--- a/drivers/media/video_sink/vpp.c
++++ b/drivers/media/video_sink/vpp.c
+@@ -27,6 +27,8 @@
+ #endif
+ #include <linux/amlogic/media/vfm/vframe.h>
+ #include <linux/amlogic/media/video_sink/video.h>
++#include <linux/amlogic/media/video_sink/fs3d.h>
++#include <linux/amlogic/media/video_sink/fs3d_core1.h>
+ #include <linux/amlogic/media/video_sink/vpp.h>
+ 
+ #include "videolog.h"
+@@ -1655,6 +1657,7 @@ static int vpp_set_filters_internal
+ 	bool hskip_adjust = false;
+ 	bool src_crop_adjust = false;
+ 	bool force_dw = false, force_skip_update = false;
++	bool fs3d_read;
+ 	u32 force_vskip_cnt = 0, force_hskip_cnt = 0, slice_num = 0;
+ 	bool vd1s1_vd2_prebld_en = false;
+ 	u32 w_out, h_out;
+@@ -2540,8 +2543,34 @@ RESTART:
+ 	 * if we need skip half resolution on source side for progressive
+ 	 * frames.
+ 	 */
++	/*
++	 * Frame-sequential 3D emulation: a compressed picture is read whole,
++	 * as the frame-packed mode's own rate let it be, and not skipped for
++	 * the real base's rate. Only the Dolby Vision core cannot take every
++	 * line in time: the reader then averages two into one.
++	 */
++	fs3d_read = input->layer_id == 0 && amvideo_fs3d_active() &&
++		(vf->type & VIDTYPE_COMPRESS) && !next_frame_par->nocomp;
++	if (fs3d_read &&
++	    (is_amdv_on() || (is_amdv_enable() && is_amdv_frame(vf))) &&
++	    vinfo->video_clk &&
++	    fs3d_core1_reduce(next_frame_par->VPP_hd_end_lines_ -
++			      next_frame_par->VPP_hd_start_lines_ + 1,
++			      next_frame_par->VPP_vd_end_lines_ -
++			      next_frame_par->VPP_vd_start_lines_ + 1,
++			      next_frame_par->VPP_hsc_endp -
++			      next_frame_par->VPP_hsc_startp + 1,
++			      next_frame_par->VPP_vsc_endp -
++			      next_frame_par->VPP_vsc_startp + 1,
++			      div_u64((u64)vpu_clk_get() * vinfo->htotal,
++				      vinfo->video_clk * 1000),
++			      &next_frame_par->hscale_skip_count,
++			      &next_frame_par->vscale_skip_count))
++		goto RESTART;
++
+ 	/* check vskip and hskip */
+-	if ((next_frame_par->vscale_skip_count < MAX_VSKIP_COUNT ||
++	if (!fs3d_read &&
++	    (next_frame_par->vscale_skip_count < MAX_VSKIP_COUNT ||
+ 	     !next_frame_par->hscale_skip_count) &&
+ 	    (!(vpp_flags & VPP_FLAG_VSCALE_DISABLE))) {
+ 		if (cur_dev->frm2fld_support && id == 0)
+diff --git a/include/linux/amlogic/media/video_sink/fs3d_core1.h b/include/linux/amlogic/media/video_sink/fs3d_core1.h
+new file mode 100644
+index 0000000..c0fc1e2
+--- /dev/null
++++ b/include/linux/amlogic/media/video_sink/fs3d_core1.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
++/*
++ * Frame-sequential 3D emulation: what the Dolby Vision core can read in the
++ * real base's line time. Pure, as fs3d_logic.h: the host tests build it.
++ */
++#ifndef _FS3D_CORE1_H_
++#define _FS3D_CORE1_H_
++
++#include "fs3d_logic.h"
++
++/*
++ * The Dolby Vision core reads the video layer's source lines ahead of the
++ * scaler, within the real base's line time: a window of src_w x src_h shown
++ * as out_w x out_h needs (w + 128) clocks per source line, and has
++ * line_clocks per output line. When that is too few, halve in the video
++ * reader every axis that is at least twice its output; else the vertical
++ * and then the horizontal one. True when a skip was added: ask again.
++ */
++#define FS3D_CORE1_LINE_EXTRA	128
++
++static inline bool fs3d_core1_reduce(u32 src_w, u32 src_h, u32 out_w, u32 out_h,
++				     u32 line_clocks, u32 *hskip, u32 *vskip)
++{
++	u32 w = src_w / (*hskip + 1), h = src_h / (*vskip + 1);
++	bool half_w, half_h;
++	u64 need;
++
++	if (!out_w || !out_h || !line_clocks)
++		return false;
++	need = div_u64((u64)(w + FS3D_CORE1_LINE_EXTRA) * (h > out_h ? h : out_h),
++		       out_h);
++	if (need <= line_clocks)
++		return false;
++	half_w = !*hskip && w >= 2 * out_w;
++	half_h = !*vskip && h >= 2 * out_h;
++	if (!half_w && !half_h) {
++		if (!*vskip && h > out_h)
++			half_h = true;
++		else if (!*hskip)
++			half_w = true;
++		else
++			return false;
++	}
++	if (half_w)
++		*hskip = 1;
++	if (half_h)
++		*vskip = 1;
++	return true;
++}
++
++#endif

@@ -18,6 +18,7 @@
 
 extern "C"
 {
+#include "fs3d_core1.h"
 #include "fs3d_logic.h"
 }
 
@@ -983,4 +984,69 @@ TEST(Fs3dCapability, RatesFitUnderTheBasesOwnRate)
   ASSERT_TRUE(fs3d_fit_rates(FS3D_BASE_60, 24, false, &kTv, 60, &r));
   EXPECT_EQ(r.n, 2u);
   EXPECT_FALSE(fs3d_fit_rates(FS3D_BASE_60, 50, false, &kTv, 60, &r));
+}
+
+namespace
+{
+
+// clocks per output line of a 1080p165 base on a 666.67 MHz VPU
+constexpr u32 kLineClocks = 3456;
+
+struct Reduce
+{
+  u32 h = 0, v = 0, rounds = 0;
+};
+
+Reduce FitCore1(u32 srcW, u32 srcH, u32 outW, u32 outH)
+{
+  Reduce r;
+  while (fs3d_core1_reduce(srcW, srcH, outW, outH, kLineClocks, &r.h, &r.v) && r.rounds < 4)
+    r.rounds++;
+  return r;
+}
+
+} // namespace
+
+TEST(Fs3dCore1, A4kPictureIsHalvedOnBothAxesAtOnce)
+{
+  for (u32 outH : {1080u, 804u})
+  {
+    const Reduce r = FitCore1(3840, outH * 2, 1920, outH);
+    EXPECT_EQ(r.h, 1u);
+    EXPECT_EQ(r.v, 1u);
+    EXPECT_EQ(r.rounds, 1u);
+  }
+  const Reduce wide = FitCore1(4096, 2160, 1920, 1012);
+  EXPECT_EQ(wide.h, 1u);
+  EXPECT_EQ(wide.v, 1u);
+}
+
+TEST(Fs3dCore1, APictureThatFitsIsLeftWhole)
+{
+  const Reduce r = FitCore1(1920, 1080, 1920, 1080);
+  EXPECT_EQ(r.h + r.v, 0u);
+}
+
+TEST(Fs3dCore1, OnlyTheAxisThatIsTwiceItsOutputIsHalved)
+{
+  const Reduce sbs = FitCore1(1920, 2160, 1920, 1080);
+  EXPECT_EQ(sbs.h, 0u);
+  EXPECT_EQ(sbs.v, 1u);
+  const Reduce tab = FitCore1(3840, 1080, 1920, 1080);
+  EXPECT_EQ(tab.h, 1u);
+  EXPECT_EQ(tab.v, 0u);
+}
+
+TEST(Fs3dCore1, AZoomedPictureLosesTheVerticalAxisFirst)
+{
+  const Reduce r = FitCore1(3200, 1800, 1920, 1080);
+  EXPECT_EQ(r.h, 0u);
+  EXPECT_EQ(r.v, 1u);
+}
+
+TEST(Fs3dCore1, NothingIsAskedWithoutAnOutputOrAClock)
+{
+  u32 h = 0, v = 0;
+  EXPECT_FALSE(fs3d_core1_reduce(3840, 2160, 0, 1080, kLineClocks, &h, &v));
+  EXPECT_FALSE(fs3d_core1_reduce(3840, 2160, 1920, 1080, 0, &h, &v));
 }

@@ -13,6 +13,10 @@ execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/patch_new_f
   "${fs3d_patches}" "include/linux/amlogic/media/video_sink/fs3d_logic.h"
   "${CMAKE_CURRENT_BINARY_DIR}/fs3d/fs3d_logic.h"
   COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/patch_new_file.py"
+  "${fs3d_patches}" "include/linux/amlogic/media/video_sink/fs3d_core1.h"
+  "${CMAKE_CURRENT_BINARY_DIR}/fs3d/fs3d_core1.h"
+  COMMAND_ERROR_IS_FATAL ANY)
 
 yacer_add_test(
   NAME Fs3dLogic

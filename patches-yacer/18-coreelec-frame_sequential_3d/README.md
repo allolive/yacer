@@ -184,4 +184,19 @@ subtitle depth are the shutter3d add-on's; 49's film file is 23_04.
 Gone to upstream's own reading of the disc's subtitle depth (CoreELEC/xbmc
 840aacc9ac, 1c628974d3, 45dde9dc21) and 30-coreelec-mvc_subtitle_depth on
 top of it: 09 (our parser and tables), 38 (every subtitle, zeros), 55 (the
-film's offset), 67 (the latch) and 69 (the offset's reset).
+film's offset), 67 (the latch) and an earlier 69 (the offset's reset).
+
+MV-HEVC 3D films (upstream rewrites their two views into one HEVC stream)
+play eye by eye here: the decoder keeps both views as full pictures at the
+source's size and bit depth (media_modules-aml 06), the video layer shows
+each eye its own (common_drivers 19), and Kodi asks for it (kodi 69).
+The demuxer flags such a film as 3D at 3840x2160 and 1920x1080 or 1088, or
+where the container states a stereo mode; other sizes play the base view.
+The rewritten stream keeps the film's own reorder depth (kodi 70): a fixed 9
+used up every buffer eye by eye.
+Frame-sequential 3D keeps the vinfo of the base on the wire, and a Dolby
+Vision picture larger than its core can read in the base's line time is
+averaged two into one by the video layer's reader (common_drivers 20).
+- 71 enters 3D again for the film after a stop, where the frame-packed mode
+  carries the desktop mode's name.
+- 72 sets the mode once where such a film is left.
