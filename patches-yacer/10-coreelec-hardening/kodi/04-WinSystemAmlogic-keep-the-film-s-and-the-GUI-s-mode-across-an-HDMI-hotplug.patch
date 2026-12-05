@@ -42,10 +42,15 @@ kept as either mode.
 The hotplug itself came from the sink: the kernel logged a plain HPD LOW
 with nothing from the box before it.
 
+CoreELEC has since made a hotplug keep a GUI mode other than the desktop
+("WinSystemAmlogic: keep the gui mode on a hotplug"). That is one of the cases
+above, and its selection is replaced here: left in front, the mode it picks
+would also stand in for a lost desktop while a video plays.
+
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
-index f16c74d261..cafa71e46f 100644
+index 41f1648..bd2d0c9 100644
 --- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 +++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
 @@ -11,8 +11,11 @@
@@ -105,26 +110,40 @@ index f16c74d261..cafa71e46f 100644
    try
    {
      m_amlDisplay->aml_init_drmDevice();
-@@ -227,6 +264,18 @@ void CWinSystemAmlogic::HotplugEvent()
+@@ -227,19 +264,21 @@ void CWinSystemAmlogic::HotplugEvent()
  
    CDisplaySettings::GetInstance().ClearCustomResolutions();
    RefreshResolutions();
+-  CDisplaySettings::GetInstance().ApplyCalibrations();
+-
+-  const std::string screen_mode = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
+-    CSettings::SETTING_VIDEOSCREEN_SCREENMODE);
+-
+-  if (screen_mode != "DESKTOP")
 +  RESOLUTION desktop = FindListedMode(lostDesktop);
 +  if (desktop != RES_INVALID)
 +    lostDesktop = RESOLUTION_INFO(0, 0);
 +  else
-+  {
+   {
+-    res = CDisplaySettings::GetInstance().GetDisplayResolution();
+-
+-    CLog::Log(LOGDEBUG, "CWinSystemAmlogic - HotplugEvent, gui mode: {}, display mode: {}",
+-      screen_mode, CDisplaySettings::GetInstance().GetResolutionInfo(res).strId);
 +    desktop = FindListedMode(oldDesktop);
 +    if (desktop == RES_INVALID && lostDesktop.iWidth <= 0 && oldDesktop.iWidth > 0 &&
 +        !StringUtils::EqualsNoCase(oldDesktop.strId, "dummy_l"))
 +      lostDesktop = oldDesktop;
-+  }
+   }
+-  else if (!preferred_mode.empty())
 +  if (desktop != RES_INVALID)
 +    displays.GetResolutionInfo(RES_DESKTOP) = displays.GetResolutionInfo(desktop);
-   CDisplaySettings::GetInstance().ApplyCalibrations();
- 
-   if (!preferred_mode.empty())
-@@ -248,9 +297,46 @@ void CWinSystemAmlogic::HotplugEvent()
++  CDisplaySettings::GetInstance().ApplyCalibrations();
++
++  if (!preferred_mode.empty())
+   {
+     for (size_t resolution = RES_DESKTOP; resolution < CDisplaySettings::GetInstance().ResolutionInfoSize(); resolution++)
+     {
+@@ -258,9 +297,46 @@ void CWinSystemAmlogic::HotplugEvent()
      CLog::Log(LOGWARNING, "CWinSystemAmlogic - HotplugEvent, no preferred mode defined, use display mode: {}",
        CDisplaySettings::GetInstance().GetResolutionInfo(res).strId);
  
