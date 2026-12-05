@@ -23,9 +23,11 @@ endif()
 option(YACER_SANITIZE "build the tests with the address and undefined-behaviour sanitizers" OFF)
 option(YACER_COVERAGE "instrument the tests and the production code they compile, for gcov" OFF)
 
-# These cases run in milliseconds. A generous timeout only means a deadlocked
-# case holds the run for that long before failing.
-if(YACER_SANITIZE)
+# These cases run in milliseconds, the speech fit's in seconds. A generous
+# timeout only means a deadlocked case holds the run for that long before
+# failing. The instrumented builds (sanitizers; coverage, Debug) run the fit's
+# searches some ten times slower.
+if(YACER_SANITIZE OR YACER_COVERAGE)
   set(YACER_TEST_TIMEOUT 120)
 else()
   set(YACER_TEST_TIMEOUT 30)
