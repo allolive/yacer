@@ -114,10 +114,10 @@ index 03ce479..74f034e 100644
  	ret = aml_card_add_controls(&priv->snd_card);
  	if (ret < 0) {
 diff --git a/sound/soc/amlogic/auge/ddr_mngr.c b/sound/soc/amlogic/auge/ddr_mngr.c
-index bb827f0..502ee39 100644
+index e076e2b..d643de3 100644
 --- a/sound/soc/amlogic/auge/ddr_mngr.c
 +++ b/sound/soc/amlogic/auge/ddr_mngr.c
-@@ -1740,6 +1740,71 @@ unsigned int aml_frddr_get_fifo_id(struct frddr *fr)
+@@ -1760,6 +1760,67 @@ unsigned int aml_frddr_get_fifo_id(struct frddr *fr)
  	return fr->fifo_id;
  }
  
@@ -136,9 +136,7 @@ index bb827f0..502ee39 100644
 + * The count is in units of FIFO_BURST bytes, the unit the depth field of
 + * CTRL1 is programmed in (aml_frddr_set_fifos); the TODDR's count is compared
 + * against its FIFO in the same unit (aml_toddr_burst_finished's 0x40).
-+ * FRDDR_FIFO_CNT spans bit 17, which aml_frddr_burst_finished reads as
-+ * stop_ddr_done, so a count beyond the depth is taken without that bit, and
-+ * one still beyond it is not reported.
++ * A count beyond the depth is not reported.
 + */
 +int aml_frddr_fifo_of(struct device *dev, struct snd_pcm_substream *ss,
 +		      int *depth_bytes, int *fill_bytes)
@@ -175,8 +173,6 @@ index bb827f0..502ee39 100644
 +		status = aml_audiobus_read(fr->actrl,
 +			calc_frddr_address(EE_AUDIO_FRDDR_A_STATUS1, fr->reg_base));
 +		words = (status & FRDDR_FIFO_CNT) >> 8;
-+		if (words * FIFO_BURST > depth)
-+			words &= ~(1u << 9);
 +		if (words * FIFO_BURST <= depth)
 +			*fill_bytes = words * FIFO_BURST;
 +	}
@@ -190,10 +186,10 @@ index bb827f0..502ee39 100644
  	unsigned int chnum,
  	unsigned int rate,
 diff --git a/sound/soc/amlogic/auge/ddr_mngr.h b/sound/soc/amlogic/auge/ddr_mngr.h
-index dc6b053..57a43d3 100644
+index 1a01f6f..d121587 100644
 --- a/sound/soc/amlogic/auge/ddr_mngr.h
 +++ b/sound/soc/amlogic/auge/ddr_mngr.h
-@@ -347,6 +347,8 @@ int aml_check_sharebuffer_valid(struct frddr *fr, int ss_sel);
+@@ -348,6 +348,8 @@ int aml_check_sharebuffer_valid(struct frddr *fr, int ss_sel);
  void aml_frddr_set_fifos(struct frddr *fr,
  		unsigned int depth, unsigned int threshold);
  unsigned int aml_frddr_get_fifo_id(struct frddr *fr);
