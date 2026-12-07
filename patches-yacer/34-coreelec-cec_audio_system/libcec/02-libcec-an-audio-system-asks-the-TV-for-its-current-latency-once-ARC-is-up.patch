@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 09:30:00 -0500
+Subject: [PATCH] libcec: an audio system asks the TV for its current latency once ARC is up
+
+HDMI 2.0 lets a source ask a display what it delays the picture by (Request
+Current Latency, 0xA7, naming the display's physical address; the display
+answers Report Current Latency, 0xA8). This libCEC knows neither opcode, so
+the request is sent as the raw opcode, broadcast with the TV's physical
+address, once the audio return channel is open: at the client's start, at
+wake and at every restart of the channel (an input change comes through
+there). The answer, if the TV gives one, is seen in the log as the frame it
+is; nothing acts on it. It is a probe: whether this TV reports its latency
+when asked is not known.
+
+---
+diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+--- a/src/libcec/devices/CECAudioSystem.cpp
++++ b/src/libcec/devices/CECAudioSystem.cpp
+@@ -162,7 +162,16 @@
+ bool CCECAudioSystem::InitiateArc(void)
+ {
+   SetArcActive(false);
+-  return TransmitArc(CEC_OPCODE_START_ARC, true);
++  const bool bStarted = TransmitArc(CEC_OPCODE_START_ARC, true);
++  if (bStarted)
++  {
++    /* once the channel is up, and at every input change (a restart comes through here): does the TV say
++       what it delays the picture by? */
++    CCECBusDevice* tv = m_processor->GetDevice(CECDEVICE_TV);
++    if (tv)
++      m_handler->TransmitRequestCurrentLatency(m_iLogicalAddress, tv->GetCurrentPhysicalAddress());
++  }
++  return bStarted;
+ }
+ 
+ bool CCECAudioSystem::TerminateArc(bool bForce /* = false */)
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -440,6 +440,18 @@
+   return Transmit(command, true, false);
+ }
+ 
++/* The HDMI 2.0 latency messages are not in this libCEC's opcode list: sent as the raw opcode, the answer
++   (<Report Current Latency>, 0xA8) is seen in the log as the frame it is. */
++#define CEC_OPCODE_REQUEST_CURRENT_LATENCY_RAW 0xA7
++bool CCECCommandHandler::TransmitRequestCurrentLatency(const cec_logical_address iInitiator, uint16_t iPhysicalAddress)
++{
++  cec_command command;
++  cec_command::Format(command, iInitiator, CECDEVICE_BROADCAST, static_cast<cec_opcode>(CEC_OPCODE_REQUEST_CURRENT_LATENCY_RAW));
++  command.parameters.PushBack((iPhysicalAddress >> 8) & 0xFF);
++  command.parameters.PushBack(iPhysicalAddress & 0xFF);
++  return Transmit(command, false, false);
++}
++
+ int CCECCommandHandler::HandleRequestArcStart(const cec_command &command)
+ {
+   if (!IsOurAudioSystem(m_processor, GetDevice(command.destination), command.destination))
+diff --git a/src/libcec/implementations/CECCommandHandler.h b/src/libcec/implementations/CECCommandHandler.h
+--- a/src/libcec/implementations/CECCommandHandler.h
++++ b/src/libcec/implementations/CECCommandHandler.h
+@@ -92,6 +92,10 @@
+     virtual bool TransmitAudioStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, uint8_t state, bool bIsReply);
+     /*! Audio return channel command from an audio system to the TV; no wait for an answer here. */
+     virtual bool TransmitArcCommand(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_opcode opcode);
++    /*!
++     * @brief <Request Current Latency> (HDMI 2.0, 0xA7) for the device at the given physical address, broadcast.
++     */
++    virtual bool TransmitRequestCurrentLatency(const cec_logical_address iInitiator, uint16_t iPhysicalAddress);
+     virtual bool TransmitSetSystemAudioMode(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_system_audio_status state, bool bIsReply);
+     virtual bool TransmitSystemAudioModeStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_system_audio_status state, bool bIsReply);
+     virtual bool TransmitDeckStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_deck_info state, bool bIsReply);
+-- 
+2.43.0

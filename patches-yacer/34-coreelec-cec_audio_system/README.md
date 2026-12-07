@@ -16,3 +16,7 @@ The audio system also keeps the TV's picture of the audio return channel true: i
 when it is up (Kodi's CEC client start, and wake), ending first whatever the TV believed from
 before, and ends it when it goes down (sleep through Kodi, reboot / shutdown / Kodi stopping
 through libCEC's client close), as Android's audio system does, one second at most per step.
+
+Once the channel is open (and at every restart of it, which an input change comes through) the
+audio system also asks the TV for its current latency over CEC (HDMI 2.0 Request Current Latency).
+It is a probe, only logged: whether this TV answers when asked is what it finds out.
