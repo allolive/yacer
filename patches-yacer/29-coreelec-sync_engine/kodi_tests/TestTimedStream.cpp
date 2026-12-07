@@ -303,3 +303,24 @@ TEST(TimedStreamSeam, ASavedSpotStartsItsSoundALeadInAhead)
   EXPECT_LT(seek, audio);
   EXPECT_LT(audio, video);
 }
+
+// 29_25: a buffering hold's end on the engine's device asks the engine (the timed un-pause, on
+// the grid) and restarts the clock on its instant; with no answer, on the player's own grid
+// instant as before
+TEST(TimedStreamSeam, TheBufferingHoldsEndIsTimedByTheEngine)
+{
+  const std::string codec = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
+  const std::string grid = Between(codec, "m_processInfo.SetGridResume(", "});");
+  ASSERT_FALSE(grid.empty());
+  const size_t asked = grid.find("if (const auto in = AMLSyncEngine::TimedUnpause(grid, period))");
+  const size_t at = grid.find("at = AMLSyncEngine::RawNowNs() + std::llround(*in * 1000.0);");
+  const size_t own = grid.find("at = AMLSyncEngine::NextGridNs(grid, period, now);");
+  const size_t wait = grid.find("const int64_t restart = AMLSyncEngine::WaitForRawNs(at);");
+  const size_t said = grid.find("ClockChanged(std::llround(stoppedAt), restart,");
+  for (size_t p : {asked, at, own, wait, said})
+    ASSERT_NE(p, std::string::npos);
+  EXPECT_LT(asked, at);
+  EXPECT_LT(at, own);
+  EXPECT_LT(own, wait);
+  EXPECT_LT(wait, said);
+}

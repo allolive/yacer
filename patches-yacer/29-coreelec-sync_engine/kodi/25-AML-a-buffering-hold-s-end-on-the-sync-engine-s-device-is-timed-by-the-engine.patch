@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 19:00:00 -0500
+Subject: [PATCH] AML: a buffering hold's end on the sync engine's device is
+ timed by the engine
+
+29_23 ends a buffering hold on the display's grid: the clock stays stopped
+until the grid instant, then the page says the clock restarted there and
+the engine releases the held sound when it sees that. A core tick later
+than the engine's release budget allows then releases the sound late, and
+nothing can place it earlier: the content stands that much late on the
+clock. The rig (yse, a core tick 4.157 ms late under load): the release
+took effect 4.56 ms later than asked, the content 4.5 ms late after it.
+
+On the engine's device the restart is now the timed un-pause (29_15 with
+the grid of 29_16): asked with the clock still stopped, the engine answers
+the grid instant its release budget ahead, releases the held sound on it,
+and the player restarts the clock there. A late core tick within the
+budget moves nothing (the rig: 6 ms late, the content -0.04 ms). With no
+answer the grid instant is the player's own, as before.
+
+AML code only (the AML codec's grid resume).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index abe7253..5994217 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2452,8 +2452,18 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+             CAMLGenlock::Phase(rate, stoppedAt, m_processInfo, m_hints.hdrType, pts);
+         if (!phase)
+           return;
+-        const int64_t at = AMLSyncEngine::NextGridNs(AMLSyncEngine::StartGridNs(now, *phase),
+-                                                     std::llround(1e9 / rate), now);
++        const int64_t grid = AMLSyncEngine::StartGridNs(now, *phase);
++        const int64_t period = std::llround(1e9 / rate);
++        // On the sync engine's device the engine times the restart, as an un-pause: it
++        // releases the held sound on the instant it answers (on the grid, its release
++        // budget ahead), so a late tick of its own within that budget moves nothing; a
++        // restart it only sees on the page it releases when it sees it, as late as it is
++        // (the rig: a core tick 4.157 ms late, the sound 4.56 ms late on the clock)
++        int64_t at = 0;
++        if (const auto in = AMLSyncEngine::TimedUnpause(grid, period))
++          at = AMLSyncEngine::RawNowNs() + std::llround(*in * 1000.0);
++        else
++          at = AMLSyncEngine::NextGridNs(grid, period, now);
+         const int64_t restart = AMLSyncEngine::WaitForRawNs(at);
+         AMLSyncEngine::CPageWriter::GetInstance().ClockChanged(std::llround(stoppedAt), restart,
+                                                                clock->GetClockSpeed());
