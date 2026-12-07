@@ -1,0 +1,29 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] libcec: an audio system announces the system audio mode as on, not unknown
+
+When the TV first asks an audio system for its system audio mode, libCEC announces the mode once to
+everyone, as an amplifier does when it comes on. The announcement sent the mode the device held at
+that moment, which is "unknown" until the announcement has been heard: the frame on the bus was
+<Set System Audio Mode> with the value 02, which is not a valid value, and the TV did not hand its
+sound to the box. Measured on the AM9 Pro after a reboot: the TV completed the audio return channel
+exchange and asked for the audio mode four times in a second, but sent no sound; a <Set System Audio
+Mode> "on" (5f 72 01) sent by hand made the TV enable the box as its sound output and the capture
+carried audio at once.
+
+The announcement now states "on", which is what it means, and the device still counts the mode as
+on only once the frame went out.
+
+---
+diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+--- a/src/libcec/devices/CECAudioSystem.cpp
++++ b/src/libcec/devices/CECAudioSystem.cpp
+@@ -139,7 +139,8 @@
+   }
+   /* the mode is on only once it has been announced: a transmit that failed is tried again at the next
+      question, and the state never claims a mode nobody heard */
+-  if (!TransmitSetSystemAudioMode(CECDEVICE_BROADCAST, false))
++  LIB_CEC->AddLog(CEC_LOG_DEBUG, "<< %x -> %x: set system audio mode 'on'", m_iLogicalAddress, CECDEVICE_BROADCAST);
++  if (!m_handler->TransmitSetSystemAudioMode(m_iLogicalAddress, CECDEVICE_BROADCAST, CEC_SYSTEM_AUDIO_STATUS_ON, false))
+     return false;
+   CLockObject lock(m_mutex);
+   if (m_systemAudioModeStatus == CEC_SYSTEM_AUDIO_STATUS_UNKNOWN)
