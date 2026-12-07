@@ -1,0 +1,24 @@
+# eARC input on the Ugoos AM9 Pro
+
+The AM9 Pro's HDMI port can receive audio sent back by a TV over eARC: its
+S905X5 has an eARC receiver, which the shipped device tree leaves off. These
+patches let the receiver and its sound card come up, and add a switch in
+dtb.xml (default on) that turns both on. Without an eARC partner the receiver's
+discovery times out and nothing else happens; a TV set to eARC then sends its
+audio to the box. Measured with a TV playing: eARC connected, Dolby TrueHD
+(MAT) and Dolby Digital Plus with Atmos captured intact, the TrueHD decoding to
+the same samples as the source.
+
+Probe failures unpublish the receiver (05), and after a suspend the receiver attends
+the cable again once hdmitx has reported it (06): the board has no hdmitx_5v pin whose
+pulse would do it.
+
+## Known limitation
+
+The box cannot make the TV start eARC discovery: the TV drives the hot-plug line, the
+receiver only senses it, and this board has no +5 V control. After the box boots or
+resumes with the TV already on, the TV settles on CEC ARC (Dolby Digital / Digital Plus
+work); lossless eARC starts when the TV restarts its own eARC engine: its "eARC support"
+setting off and on, or a cable reseat. A TV power cycle keeps eARC once it is running.
+Software on the box that was tried without effect: HDMI mode change, output off and on,
+display off, CEC terminate / re-initiate, receiver restarts, a full HDMI suspend and resume.

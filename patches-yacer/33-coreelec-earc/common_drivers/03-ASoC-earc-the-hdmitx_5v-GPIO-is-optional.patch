@@ -1,0 +1,17 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: earc: the hdmitx_5v GPIO is optional
+
+Boards without it logged an invalid GPIO.
+
+--- a/sound/soc/amlogic/auge/earc.c
++++ b/sound/soc/amlogic/auge/earc.c
+@@ -3416,7 +3416,8 @@
+ 			}
+ 		}
+ 
+-		p_earc->hdmitx_5v_desc = gpiod_get(dev, "hdmitx_5v", GPIOF_OUT_INIT_HIGH);
++		p_earc->hdmitx_5v_desc = gpiod_get_optional(dev, "hdmitx_5v",
++							  GPIOF_OUT_INIT_HIGH);
+ 		gpiod_direction_output(p_earc->hdmitx_5v_desc, GPIOF_OUT_INIT_HIGH);
+ 
+ 		p_earc->irq_earc_rx =

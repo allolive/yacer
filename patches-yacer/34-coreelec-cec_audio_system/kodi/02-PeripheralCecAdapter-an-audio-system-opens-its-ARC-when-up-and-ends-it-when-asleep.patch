@@ -1,0 +1,47 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] PeripheralCecAdapter: an audio system opens its ARC when it is up and ends it when it sleeps
+
+Kodi only tells the TV about the active source, and an audio system never is one, so
+nothing told the TV that this device had come up or gone to sleep: after a suspend or
+a reboot the TV kept an audio return channel open to a device that no longer took it.
+For a client that is an audio system, libCEC now maps SetActiveSource (once Kodi's CEC
+client is up, and on wake) to opening that channel, and SetInactiveView (on sleep) to
+ending it. Reboot and shutdown end it from libCEC's own client close.
+
+Shared Kodi code is touched because the sleep and wake announcements and the client
+start are handled in the CEC plugin; the Amlogic CEC code has no hook for them. Three
+guarded calls through libCEC's public API, nothing for any other device type.
+
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -212,6 +212,9 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+       std::unique_lock lock(m_critSection);
+       m_bGoingToStandby = true;
+     }
++    // ... and going to sleep ends it, so the TV does not keep a channel nobody is on
++    if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++      m_cecAdapter->SetInactiveView();
+     UnregisterDevice();
+   }
+   else if (flag == ANNOUNCEMENT::System && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+@@ -228,6 +231,8 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+       }
+       if (bActivate)
+         ActivateSource();
++      if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++        m_cecAdapter->SetActiveSource();
+     }
+   }
+   else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+@@ -484,6 +489,10 @@ void CPeripheralCecAdapter::Process(void)
+       RequestAmpAudioStatus();
+   }
+ 
++  // an audio system is never the active source: for it this opens its audio return channel with the TV
++  if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++    m_cecAdapter->SetActiveSource();
++
+   CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
+       this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
+ 

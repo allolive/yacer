@@ -1,0 +1,36 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] dtb.xml: offer the eARC input on the Ugoos AM9 Pro
+
+The AM9 Pro's HDMI port can take audio from a TV over eARC once the receiver
+and its sound card link are enabled in the device tree. Both stay disabled
+there; this option turns both on or off together at install time, like the
+other dtb.xml options. Default on: without an eARC partner the receiver's
+discovery times out and nothing else happens, and with a TV set to eARC the
+box then takes its audio. Version 1 replaces an older saved "off".
+
+diff --git a/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml b/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml
+--- a/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml
++++ b/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml
+@@ -225,4 +225,22 @@
+     </initrd_high>
+   </logo_addr>
+ 
++  <earc_input status="on" dt_id="s6_s905x5_ugoos_am9_pro" version="1">
++    <earc_input_on name="on">
++      <cmd path="/soc/bus@fe333000/earc@0 status" type="s">
++        <value>okay</value>
++      </cmd>
++      <cmd path="/auge_sound/aml-audio-card,dai-link@7 status" type="s">
++        <value>okay</value>
++      </cmd>
++    </earc_input_on>
++    <earc_input_off name="off">
++      <cmd path="/soc/bus@fe333000/earc@0 status" type="s">
++        <value>disabled</value>
++      </cmd>
++      <cmd path="/auge_sound/aml-audio-card,dai-link@7 status" type="s">
++        <value>disabled</value>
++      </cmd>
++    </earc_input_off>
++  </earc_input>
+ </dtb-settings>

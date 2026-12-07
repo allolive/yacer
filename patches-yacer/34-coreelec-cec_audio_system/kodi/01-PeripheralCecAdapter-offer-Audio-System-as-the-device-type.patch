@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 18:00:00 -0500
+Subject: [PATCH] PeripheralCecAdapter: offer Audio System as the device type
+
+The CEC client device mode only offered Recording, Playback and Tuner. A TV
+talks audio over CEC (System Audio Mode, ARC and eARC requests) only to a
+device that says it is an audio system, which is how an AVR or a sound bar
+appears, so a box that takes the TV's eARC audio itself could not ask for
+that. The mode list gains Audio System, handed to libCEC as
+CEC_DEVICE_TYPE_AUDIO_SYSTEM. The default stays Recording Device.
+
+Kept to the CEC plugin's own setting: one define, one case, one list entry
+and its string. No other behaviour changes.
+
+Shared Kodi code is touched because the device type list lives in the
+plugin; the Amlogic CEC code has no setting of its own for it.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+ addons/resource.language.en_gb/resources/strings.po | 7 ++++++-
+ system/peripherals.xml                              | 2 +-
+ xbmc/peripherals/devices/PeripheralCecAdapter.cpp   | 4 ++++
+ 3 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index e8e6565..ec48888 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -20700,7 +20700,12 @@ msgctxt "#36062"
+ msgid "Wake-Up by active route"
+ msgstr ""
+ 
+-#empty strings from id 36063 to 36095
++#: system/peripherals.xml
++msgctxt "#36063"
++msgid "Audio System"
++msgstr ""
++
++#empty strings from id 36064 to 36095
+ 
+ #. Label of setting "System / Display / Use system HDR/SDR brightness balance"
+ #: system/settings/settings.xml
+diff --git a/system/peripherals.xml b/system/peripherals.xml
+index 3894bfe..c5033de 100644
+--- a/system/peripherals.xml
++++ b/system/peripherals.xml
+@@ -32,7 +32,7 @@
+     <setting key="double_tap_timeout_ms" type="int" min="0" max="1000" step="50" value="0" label="36054" order="17" />
+     <setting key="button_repeat_rate_ms" type="int" min="0" max="250" step="10" value="0" label="36048" order="18" />
+     <setting key="button_release_delay_ms" type="int" min="0" max="500" step="50" value="0" label="36049" order="19" />
+-    <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053" order="20" />
++    <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053|36063" order="20" />
+     <setting key="appearance" type="addon" addontype="kodi.game.controller" value="game.controller.cec.adapter" configurable="0"/>
+ 
+     <setting key="device_name" type="string" value="CoreELEC" order="20" label="36059" />
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 9436f49..9db147e 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -115,6 +115,7 @@ using namespace XBMCAddon;
+ #define LOCALISED_ID_RECORDING_DEVICE 36051
+ #define LOCALISED_ID_PLAYBACK_DEVICE 36052
+ #define LOCALISED_ID_TUNER_DEVICE 36053
++#define LOCALISED_ID_AUDIO_SYSTEM 36063
+ #define LOCALISED_ID_ALWAYS 36055
+ #define LOCALISED_ID_UNLESS_PLAYING 36056
+ #define LOCALISED_ID_VOLUME_ALWAYS 20422
+@@ -1884,6 +1885,9 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+     case LOCALISED_ID_TUNER_DEVICE:
+       m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_TUNER);
+       break;
++    case LOCALISED_ID_AUDIO_SYSTEM:
++      m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
++      break;
+     case LOCALISED_ID_RECORDING_DEVICE:
+     default:
+       m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_RECORDING_DEVICE);

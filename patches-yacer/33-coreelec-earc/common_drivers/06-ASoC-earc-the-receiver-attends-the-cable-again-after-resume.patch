@@ -1,0 +1,74 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: earc: the receiver attends the cable again after a resume
+
+After a suspend the receiver is shut down, and nothing brings it back on a board
+without the hdmitx_5v pin: the hdmitx callback only fires when the hot-plug line
+changes and it did not. Measured on the AM9 Pro: after a resume the receiver reports
+that nothing is attended while the TV still believes ARC is active.
+
+earc_resume() now schedules one work, 500 ms later, that registers the hdmitx callback
+again. hdmitx reads the real hot-plug line on registration and calls back if it is high,
+exactly as the probe does at boot, so a cable that went away during the suspend is not
+re-armed. Boards with the pin keep the pulse. Run once per resume, cancelled on
+suspend, never from a timer loop or a CEC message.
+
+--- a/sound/soc/amlogic/auge/earc.c
++++ b/sound/soc/amlogic/auge/earc.c
+@@ -204,6 +204,7 @@ struct earc {
+ 	struct delayed_work rx_stable_work;
+ 	struct delayed_work rx_pll_detect_work;
+ 	struct delayed_work hdmitx_5v_work;
++	struct delayed_work rx_rearm_work;
+ 
+ 	struct samesource_info ss_info;
+ 
+@@ -2382,6 +2383,9 @@ static void earc_resume(void)
+ 		/* keep 5v low for 300ms */
+ 		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
+ 		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
++		/* no pin to pulse: let hdmitx report the cable again, see above */
++		if (!p_earc->hdmitx_5v_desc)
++			schedule_delayed_work(&p_earc->rx_rearm_work, msecs_to_jiffies(500));
+ 	}
+ 	if (!p_earc->chipinfo->tx_enable) {
+ 		p_earc->resumed = true;
+@@ -3164,6 +3168,23 @@ void earc_hdmitx_hpdst(bool st)
+ 	earcrx_init(st);
+ }
+ 
++/*
++ * After a resume nothing tells the receiver the cable is still there: the
++ * hdmitx callback only fires when the hot-plug line changes, and it did not.
++ * A board with the hdmitx_5v pin gets that event from the pulse on it; a board
++ * without the pin gets it here. Registering the callback again makes hdmitx
++ * read the real hot-plug line and call back if it is high, which is what the
++ * probe does at boot. Once per resume, never from a timer or a CEC message.
++ */
++static void rx_rearm_work_func(struct work_struct *p_work)
++{
++	struct earc *p_earc = container_of(p_work, struct earc, rx_rearm_work.work);
++
++	if (!p_earc->resumed)
++		return;
++	register_earcrx_callback(earc_hdmitx_hpdst);
++}
++
+ static int earcrx_cmdc_setup(struct earc *p_earc)
+ {
+ 	int ret = 0;
+@@ -3556,6 +3577,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 		INIT_DELAYED_WORK(&p_earc->rx_stable_work, rx_stable_work_func);
+ 		INIT_DELAYED_WORK(&p_earc->rx_pll_detect_work, rx_pll_detect_work_func);
+ 		INIT_DELAYED_WORK(&p_earc->hdmitx_5v_work, hdmitx_5v_work_func);
++		INIT_DELAYED_WORK(&p_earc->rx_rearm_work, rx_rearm_work_func);
+ 		if (!p_earc->chipinfo->ana_auto_cal)
+ 			earcrx_efuse_trim_set(p_earc->rx_top_map);
+ 
+@@ -3627,6 +3649,7 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 		cancel_delayed_work(&p_earc->rx_stable_work);
+ 		cancel_delayed_work(&p_earc->rx_pll_detect_work);
+ 		cancel_delayed_work(&p_earc->hdmitx_5v_work);
++		cancel_delayed_work_sync(&p_earc->rx_rearm_work);
+ 	}
+ 	if (p_earc->chipinfo->tx_enable) {
+ 		cancel_delayed_work(&p_earc->tx_resume_work);

@@ -1,0 +1,685 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:00:00 -0500
+Subject: [PATCH] libcec: an audio system answers the TV's ARC, audio format and power questions
+
+A TV that has been told to send its sound to an audio system asks that system
+a few things over CEC: whether it is on, which sound formats it takes (Request
+Short Audio Descriptors), the system audio mode, and to start the audio return
+channel (Request ARC Initiation). libCEC answered "standby" to the first
+(the LG handler reports every device the TV is not showing as standby, which is
+right for a playback device and wrong for the sound system), sent its own
+"unknown" value as the audio mode, and refused the other two as unknown
+opcodes. The TV gave up after a few seconds, went back to its own speakers and
+asked again every fourteen seconds, each time restarting the audio path of the
+playing source.
+
+For a device libCEC runs as an audio system (CEC_DEVICE_TYPE_AUDIO_SYSTEM):
+
+ - Give Device Power Status is answered "on", also by the LG handler, and so are its
+   vendor power commands (SimpLink init, power on, power status), which otherwise answer
+   standby or "in transition" as for a source the TV is switching to;
+ - the system audio mode is never "unknown" on the bus: an audio system that is on and
+   answering is amplifying, so a mode nobody has set is turned on and announced once to
+   everyone when the TV first asks (the mode counts as on once the announcement was sent), as an amplifier does when it comes on, and the TV then
+   hands it the sound without being told to. A mode the TV has turned off stays off;
+ - Request ARC Initiation is answered with Initiate ARC and Request ARC Termination
+   with Terminate ARC. Initiate ARC and Terminate ARC go from the audio system to the TV,
+   so an audio system that receives them refuses them; Report ARC Initiated / Terminated
+   from the TV is what sets the audio system's ARC state;
+ - the audio system opens and ends the channel itself, as an audio system does: coming up
+   (SetActiveSource, which for an audio system is never an active-source claim) it ends
+   whatever the TV believes from before and opens the channel once, and it waits one
+   second at most for the TV's report; going down (SetInactiveView) and on client close
+   (reboot, shutdown, Kodi stopping, before the link is torn down) it ends the channel
+   if it is open. No retry, never from the processor thread, which is what receives the
+   answer. A TV that does not answer leaves things as they were;
+ - Request Short Audio Descriptors is answered from the formats the platform
+   reports. libCEC holds no list of its own: an adapter may now say which short
+   audio descriptors its device takes (IAdapterCommunication::GetShortAudioDescriptors,
+   by default none), and a request is refused when it cannot. The AOCEC adapter
+   takes them from the box's eARC receiver, the Capabilities Data Structure it
+   advertises to the TV (the "eARC_RX CDS" sound control: the audio data block of
+   its CTA-861 descriptors), so the TV is told the same thing over CEC and over
+   eARC and the list lives in one place.
+
+ - the LG handler no longer makes an audio system pretend to be an LG device. An LG TV
+   runs its proprietary SimpLink handshake with anything that says it is LG, and a sound
+   system of another make is not expected to know it (the commands were refused, and the
+   TV never moved on); as itself it gets the standard exchange, as any other sound system.
+
+This is the exchange the Linux CEC follower implements for an audio system. Any
+other device type still refuses these opcodes as before.
+
+---
+ src/libcec/CECClient.cpp                           |  36 +++++++
+ src/libcec/CECClient.h                             |   2 +-
+ src/libcec/CECProcessor.cpp                        |   5 +
+ src/libcec/CECProcessor.h                          |   1 +
+ .../adapter/AOCEC/AOCECAdapterCommunication.cpp    |  74 +++++++++++++++
+ .../adapter/AOCEC/AOCECAdapterCommunication.h      |   1 +
+ src/libcec/adapter/AdapterCommunication.h          |  10 ++
+ src/libcec/devices/CECAudioSystem.cpp              |  84 ++++++++++++++++-
+ src/libcec/devices/CECAudioSystem.h                |  13 +++
+ src/libcec/implementations/CECCommandHandler.cpp   | 105 +++++++++++++++++++++
+ src/libcec/implementations/CECCommandHandler.h     |   6 ++
+ src/libcec/implementations/SLCommandHandler.cpp    |  38 +++++++-
+ 12 files changed, 369 insertions(+), 6 deletions(-)
+
+diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
+index a31b0dd..f765b20 100644
+--- a/src/libcec/CECClient.cpp
++++ b/src/libcec/CECClient.cpp
+@@ -110,6 +110,22 @@ void CCECClient::SetRegistered(bool bSetTo)
+   m_bRegistered = bSetTo;
+ }
+ 
++void CCECClient::OnUnregister(void)
++{
++  /* an audio system going away (reboot, shutdown, Kodi stopping) ends the audio return channel it opened,
++     while the processor and the link are still up: the TV is not left believing in a channel nobody is on */
++  CCECBusDevice *primary = GetPrimaryDevice();
++  if (primary && primary->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM && m_processor->CECInitialised())
++  {
++    CCECAudioSystem *audio = CCECBusDevice::AsAudioSystem(primary);
++    if (audio)
++      audio->TerminateArc();
++  }
++  SetRegistered(false);
++  SetInitialised(false);
++  ResetKeypressState();
++}
++
+ bool CCECClient::OnRegister(void)
+ {
+   // return false if already initialised
+@@ -625,6 +641,16 @@ bool CCECClient::SendStandbyDevices(const cec_logical_address address /* = CECDE
+ 
+ bool CCECClient::SendSetActiveSource(const cec_device_type type /* = CEC_DEVICE_TYPE_RESERVED */)
+ {
++  /* an audio system is never the active source: "come up" for it means opening its audio return channel */
++  {
++    CCECBusDevice *primary = GetPrimaryDevice();
++    if (primary && primary->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++    {
++      CCECAudioSystem *audio = CCECBusDevice::AsAudioSystem(primary);
++      return m_processor->CECInitialised() && audio && audio->RestartArc();
++    }
++  }
++
+   // get the devices that are controlled by us
+   CECDEVICEVEC devices;
+   m_processor->GetDevices()->GetByLogicalAddresses(devices, m_configuration.logicalAddresses);
+@@ -738,6 +764,16 @@ bool CCECClient::SendSetMenuState(const cec_menu_state state, bool bSendUpdate /
+ 
+ bool CCECClient::SendSetInactiveView(void)
+ {
++  /* ... and "go down" for it means ending that channel */
++  {
++    CCECBusDevice *primary = GetPrimaryDevice();
++    if (primary && primary->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++    {
++      CCECAudioSystem *audio = CCECBusDevice::AsAudioSystem(primary);
++      return !m_processor->CECInitialised() || !audio || audio->TerminateArc();
++    }
++  }
++
+   CECDEVICEVEC devices;
+ 
+   // mark all devices that are controlled by us as inactive source
+diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
+index e995e81..ae08f81 100644
+--- a/src/libcec/CECClient.h
++++ b/src/libcec/CECClient.h
+@@ -372,7 +372,7 @@ namespace CEC
+     /*!
+      * @brief Called by the processor when this client is unregistered
+      */
+-    virtual void OnUnregister(void) { SetRegistered(false); SetInitialised(false); ResetKeypressState(); }
++    virtual void OnUnregister(void);
+ 
+     /*!
+      * @brief Set the registered state of this client.
+diff --git a/src/libcec/CECProcessor.cpp b/src/libcec/CECProcessor.cpp
+index 8497384..8e6a5da 100644
+--- a/src/libcec/CECProcessor.cpp
++++ b/src/libcec/CECProcessor.cpp
+@@ -591,6 +591,11 @@ uint16_t CCECProcessor::GetDetectedPhysicalAddress(void) const
+   return m_communication ? m_communication->GetPhysicalAddress() : CEC_INVALID_PHYSICAL_ADDRESS;
+ }
+ 
++bool CCECProcessor::GetShortAudioDescriptors(std::vector<uint8_t> &descriptors) const
++{
++  return m_communication && m_communication->GetShortAudioDescriptors(descriptors);
++}
++
+ bool CCECProcessor::ClearLogicalAddresses(void)
+ {
+   cec_logical_addresses addresses; addresses.Clear();
+diff --git a/src/libcec/CECProcessor.h b/src/libcec/CECProcessor.h
+index cb3d8e9..dc9a5d3 100644
+--- a/src/libcec/CECProcessor.h
++++ b/src/libcec/CECProcessor.h
+@@ -90,6 +90,7 @@ namespace CEC
+       bool UnregisterClient(CECClientPtr client);
+       void UnregisterClients(void);
+       uint16_t GetPhysicalAddressFromEeprom(void);
++      bool GetShortAudioDescriptors(std::vector<uint8_t> &descriptors) const;
+       CECClientPtr GetPrimaryClient(void);
+       CECClientPtr GetClient(const cec_logical_address address);
+ 
+diff --git a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp
+index d6e401e..bdca537 100644
+--- a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp
++++ b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp
+@@ -37,6 +37,10 @@
+ #include "platform/util/timeutils.h"
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
++#include <dirent.h>
++#include <string.h>
++#include <unistd.h>
++#include <sound/asound.h>
+ 
+ #if defined(HAVE_AOCEC_API)
+ #include "AOCEC.h"
+@@ -189,6 +193,76 @@ cec_vendor_id CAOCECAdapterCommunication::GetVendorId(void)
+   return cec_vendor_id(vendor_id);
+ }
+ 
++/* The audio system's formats are what its eARC receiver advertises: the Capabilities Data Structure
++   (CDS) the receiver hands to the TV. Read it from the sound card's control, and take the short audio
++   descriptors out of its CTA-861 audio data block, so the TV is told the same thing over CEC and over
++   eARC and the list lives in one place. */
++#define EARC_RX_CDS_CONTROL  "eARC_RX CDS"
++#define CDS_BLOCK_AUDIO      1    /* CTA-861 data block tag: audio data block */
++
++static bool ReadEarcRxCds(uint8_t *cds, size_t size)
++{
++  DIR *dir = opendir("/dev/snd");
++  if (!dir)
++    return false;
++
++  bool found = false;
++  struct dirent *entry;
++  while (!found && (entry = readdir(dir)) != NULL)
++  {
++    if (strncmp(entry->d_name, "controlC", 8) != 0)
++      continue;
++
++    std::string path = std::string("/dev/snd/") + entry->d_name;
++    int fd = open(path.c_str(), O_RDONLY);
++    if (fd < 0)
++      continue;
++
++    struct snd_ctl_elem_value value;
++    memset(&value, 0, sizeof(value));
++    value.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
++    snprintf((char *)value.id.name, sizeof(value.id.name), "%s", EARC_RX_CDS_CONTROL);
++    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) == 0)
++    {
++      memcpy(cds, value.value.bytes.data, size < sizeof(value.value.bytes.data) ? size : sizeof(value.value.bytes.data));
++      found = true;
++    }
++    close(fd);
++  }
++  closedir(dir);
++  return found;
++}
++
++bool CAOCECAdapterCommunication::GetShortAudioDescriptors(std::vector<uint8_t> &descriptors)
++{
++  uint8_t cds[256];
++  if (!ReadEarcRxCds(cds, sizeof(cds)))
++    return false;
++
++  /* CDS: version, block id, payload length, then CTA-861 data blocks (header byte: tag in bits 5-7,
++     length in bits 0-4) */
++  if (cds[0] != 0x01)
++    return false;
++  size_t i = 3;
++  size_t end = 3 + (size_t)cds[2];
++  if (end > sizeof(cds))
++    end = sizeof(cds);
++  descriptors.clear();
++  while (i < end)
++  {
++    uint8_t tag = cds[i] >> 5;
++    size_t length = cds[i] & 0x1f;
++    i++;
++    if (i + length > end)
++      break;
++    if (tag == CDS_BLOCK_AUDIO)
++      for (size_t j = 0; j + 3 <= length; j += 3)
++        descriptors.insert(descriptors.end(), cds + i + j, cds + i + j + 3);
++    i += length;
++  }
++  return !descriptors.empty();
++}
++
+ uint16_t CAOCECAdapterCommunication::GetPhysicalAddress(void)
+ {
+   int phys_addr = CEC_INVALID_PHYSICAL_ADDRESS;
+diff --git a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h
+index 71c3507..0cc2d7d 100644
+--- a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h
++++ b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h
+@@ -78,6 +78,7 @@ namespace CEC
+     uint16_t GetPhysicalAddress(void);
+     bool SetControlledMode(bool UNUSED(controlled)) { return true; }
+     cec_vendor_id GetVendorId(void);
++    bool GetShortAudioDescriptors(std::vector<uint8_t> &descriptors);
+     bool SupportsSourceLogicalAddress(const cec_logical_address address) { return address > CECDEVICE_TV && address <= CECDEVICE_BROADCAST; }
+     cec_adapter_type GetAdapterType(void) { return ADAPTERTYPE_AOCEC; }
+     uint16_t GetAdapterVendorId(void) const { return 1; }
+diff --git a/src/libcec/adapter/AdapterCommunication.h b/src/libcec/adapter/AdapterCommunication.h
+index 4aedf38..00e7058 100644
+--- a/src/libcec/adapter/AdapterCommunication.h
++++ b/src/libcec/adapter/AdapterCommunication.h
+@@ -34,6 +34,7 @@
+ 
+ #include "env.h"
+ #include <string>
++#include <vector>
+ 
+ namespace CEC
+ {
+@@ -209,6 +210,15 @@ namespace CEC
+      */
+     virtual cec_vendor_id GetVendorId(void) = 0;
+ 
++    /*!
++     * @brief The sound formats this device takes when it is an audio system, as CEA-861 short
++     *        audio descriptors, if the platform can tell. An adapter that cannot says so, and a
++     *        request for them is then refused rather than answered from a guess.
++     * @param descriptors Filled with the descriptors, 3 bytes each
++     * @return True when the platform supplied them
++     */
++    virtual bool GetShortAudioDescriptors(std::vector<uint8_t> &UNUSED(descriptors)) { return false; }
++
+     /*!
+      * @brief Checks whether a logical address is supported by the adapter.
+      * @param address The address to check.
+diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+index 267d15c..ff9f30b 100644
+--- a/src/libcec/devices/CECAudioSystem.cpp
++++ b/src/libcec/devices/CECAudioSystem.cpp
+@@ -33,6 +33,7 @@
+ 
+ #include "env.h"
+ #include "platform/util/timeutils.h"
++#include <unistd.h>
+ #include "CECAudioSystem.h"
+ 
+ #include "CECProcessor.h"
+@@ -49,7 +50,8 @@ CCECAudioSystem::CCECAudioSystem(CCECProcessor *processor, cec_logical_address a
+     CCECBusDevice(processor, address, iPhysicalAddress),
+     m_iLastAudioStatusUpdate(0),
+     m_systemAudioModeStatus(CEC_SYSTEM_AUDIO_STATUS_UNKNOWN),
+-    m_audioStatus(CEC_AUDIO_VOLUME_STATUS_UNKNOWN)
++    m_audioStatus(CEC_AUDIO_VOLUME_STATUS_UNKNOWN),
++    m_arcActive(false)
+ {
+   m_type = CEC_DEVICE_TYPE_AUDIO_SYSTEM;
+ }
+@@ -105,12 +107,92 @@ bool CCECAudioSystem::TransmitSetSystemAudioMode(cec_logical_address dest, bool
+   return m_handler->TransmitSetSystemAudioMode(m_iLogicalAddress, dest, state, bIsReply);
+ }
+ 
++/* An audio system that is on and answering is amplifying, so until the TV has said otherwise its system
++   audio mode is on, and it says so once to everyone, as an amplifier does when it comes on: the TV then
++   hands it the sound. Once the TV has turned the mode off it stays off - this only acts on a mode nobody
++   has set yet, so a user who switched it off is not argued with. Returns true when it announced. */
++bool CCECAudioSystem::StartSystemAudioMode(void)
++{
++  {
++    CLockObject lock(m_mutex);
++    if (m_systemAudioModeStatus != CEC_SYSTEM_AUDIO_STATUS_UNKNOWN)
++      return false;
++  }
++  /* the mode is on only once it has been announced: a transmit that failed is tried again at the next
++     question, and the state never claims a mode nobody heard */
++  if (!TransmitSetSystemAudioMode(CECDEVICE_BROADCAST, false))
++    return false;
++  CLockObject lock(m_mutex);
++  if (m_systemAudioModeStatus == CEC_SYSTEM_AUDIO_STATUS_UNKNOWN)
++    m_systemAudioModeStatus = CEC_SYSTEM_AUDIO_STATUS_ON;
++  return true;
++}
++
++void CCECAudioSystem::SetArcActive(bool bActive)
++{
++  CLockObject lock(m_mutex);
++  m_arcActive = bActive;
++}
++
++bool CCECAudioSystem::IsArcActive(void)
++{
++  CLockObject lock(m_mutex);
++  return m_arcActive;
++}
++
++/* The audio system tells the TV (Initiate ARC / Terminate ARC) and the TV reports (Report ARC Initiated /
++   Terminated), as in the CEC audio return channel exchange of an audio system. A TV that never answers
++   leaves the state as it was: no retry, one second at most. */
++#define CEC_ARC_REPLY_WAIT_MS 1000
++bool CCECAudioSystem::TransmitArc(cec_opcode opcode, bool bExpectActive)
++{
++  if (!m_handler->TransmitArcCommand(m_iLogicalAddress, CECDEVICE_TV, opcode))
++    return false;
++
++  const int64_t iUntil = GetTimeMs() + CEC_ARC_REPLY_WAIT_MS;
++  while (GetTimeMs() < iUntil)
++  {
++    if (IsArcActive() == bExpectActive)
++      return true;
++    usleep(20000);
++  }
++  return IsArcActive() == bExpectActive;
++}
++
++bool CCECAudioSystem::InitiateArc(void)
++{
++  SetArcActive(false);
++  return TransmitArc(CEC_OPCODE_START_ARC, true);
++}
++
++bool CCECAudioSystem::TerminateArc(bool bForce /* = false */)
++{
++  /* when this process has not told the TV, nothing to end - unless the TV may still hold the state of
++     a previous run (bForce), and no second is wasted on a TV that does not answer */
++  if (!bForce && !IsArcActive())
++    return true;
++  SetArcActive(true);
++  return TransmitArc(CEC_OPCODE_END_ARC, false);
++}
++
++/* Coming up (start, wake): whatever the TV believes from before is ended, then the channel is opened
++   again, once. */
++bool CCECAudioSystem::RestartArc(void)
++{
++  TerminateArc(true);
++  return InitiateArc();
++}
++
+ bool CCECAudioSystem::TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply)
+ {
+   cec_system_audio_status state;
+   {
+     CLockObject lock(m_mutex);
+     LIB_CEC->AddLog(CEC_LOG_DEBUG, "<< %x -> %x: system audio mode '%s'", m_iLogicalAddress, dest, ToString((cec_system_audio_status)m_systemAudioModeStatus));
++    /* "unknown" is libCEC's own value, not one that goes on the bus: until the TV has asked for
++       system audio mode it is off */
++    if (m_systemAudioModeStatus == CEC_SYSTEM_AUDIO_STATUS_UNKNOWN)
++      m_systemAudioModeStatus = CEC_SYSTEM_AUDIO_STATUS_OFF;
+     state = (cec_system_audio_status)m_systemAudioModeStatus;
+   }
+ 
+diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSystem.h
+index 7e77f24..b2cf1c3 100644
+--- a/src/libcec/devices/CECAudioSystem.h
++++ b/src/libcec/devices/CECAudioSystem.h
+@@ -47,6 +47,16 @@ namespace CEC
+     bool SetSystemAudioModeStatus(const cec_system_audio_status mode);
+     bool TransmitAudioStatus(cec_logical_address dest, bool bIsReply);
+     bool TransmitSetSystemAudioMode(cec_logical_address dest, bool bIsReply);
++    bool StartSystemAudioMode(void);
++
++    /*! Tell the TV the audio return channel is on / off, and wait up to a second for its report, as an
++        audio system does when it comes up and goes down. Never call these from the processor thread:
++        it is the thread that receives the answer. */
++    bool InitiateArc(void);
++    bool TerminateArc(bool bForce = false);
++    bool RestartArc(void);
++    void SetArcActive(bool bActive);
++    bool IsArcActive(void);
+     bool TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply);
+ 
+     uint8_t VolumeUp(const cec_logical_address source, bool bSendRelease = true);
+@@ -65,5 +75,8 @@ namespace CEC
+     int64_t                 m_iLastAudioStatusUpdate;
+     uint8_t                 m_systemAudioModeStatus;
+     uint8_t                 m_audioStatus;
++    bool                    m_arcActive;
++
++    bool TransmitArc(cec_opcode opcode, bool bExpectActive);
+   };
+ }
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+index f7ce92c..00b1ef5 100644
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -123,6 +123,19 @@ bool CCECCommandHandler::HandleCommand(const cec_command &command)
+   case CEC_OPCODE_GET_CEC_VERSION:
+     iHandled = HandleGetCecVersion(command);
+     break;
++  case CEC_OPCODE_REQUEST_SHORT_AUDIO_DESCRIPTORS:
++    iHandled = HandleRequestShortAudioDescriptors(command);
++    break;
++  case CEC_OPCODE_REQUEST_ARC_START:
++    iHandled = HandleRequestArcStart(command);
++    break;
++  case CEC_OPCODE_REQUEST_ARC_END:
++    iHandled = HandleRequestArcEnd(command);
++    break;
++  case CEC_OPCODE_REPORT_ARC_STARTED:
++  case CEC_OPCODE_REPORT_ARC_ENDED:
++    iHandled = HandleReportArc(command);
++    break;
+   case CEC_OPCODE_USER_CONTROL_PRESSED:
+     iHandled = HandleUserControlPressed(command);
+     break;
+@@ -359,6 +372,10 @@ int CCECCommandHandler::HandleGiveDevicePowerStatus(const cec_command &command)
+     CCECBusDevice *device = GetDevice(command.destination);
+     if (device)
+     {
++      /* an audio system that is answering is on: the TV only hands its sound to a device that says so */
++      if (device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM &&
++          device->GetCurrentPowerStatus() != CEC_POWER_STATUS_ON)
++        device->SetPowerStatus(CEC_POWER_STATUS_ON);
+       device->TransmitPowerState(command.initiator, true);
+       return COMMAND_HANDLED;
+     }
+@@ -368,6 +385,93 @@ int CCECCommandHandler::HandleGiveDevicePowerStatus(const cec_command &command)
+   return CEC_ABORT_REASON_INVALID_OPERAND;
+ }
+ 
++/* the CEC commands below are for an audio system that libCEC runs; for any other device they
++   are refused as before */
++static bool IsOurAudioSystem(CCECProcessor *processor, CCECBusDevice *device, const cec_logical_address destination)
++{
++  return processor->CECInitialised() &&
++         processor->IsHandledByLibCEC(destination) &&
++         device && device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM;
++}
++
++int CCECCommandHandler::HandleRequestShortAudioDescriptors(const cec_command &command)
++{
++  CCECBusDevice *device = GetDevice(command.destination);
++  if (!IsOurAudioSystem(m_processor, device, command.destination))
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++  if (command.parameters.size == 0 || command.parameters.size > 4)
++    return CEC_ABORT_REASON_INVALID_OPERAND;
++
++  /* the formats come from the platform, which knows what the device takes; without them the
++     request is refused, not answered from a guess */
++  std::vector<uint8_t> descriptors;
++  if (!m_processor->GetShortAudioDescriptors(descriptors))
++    return CEC_ABORT_REASON_REFUSED;
++
++  cec_command response;
++  cec_command::Format(response, command.destination, command.initiator, CEC_OPCODE_REPORT_SHORT_AUDIO_DESCRIPTORS);
++  for (uint8_t i = 0; i < command.parameters.size; i++)
++  {
++    if ((command.parameters[i] & 0xc0) != 0)
++      continue; /* only the CEA-861 audio format codes are asked for here */
++    for (size_t j = 0; j + 3 <= descriptors.size(); j += 3)
++    {
++      /* a descriptor's format code is bits 3-6 of its first byte */
++      if (((descriptors[j] >> 3) & 0x0f) == (command.parameters[i] & 0x3f) && response.parameters.size + 3 <= 12 /* at most four descriptors fit a CEC frame */)
++      {
++        response.PushBack(descriptors[j]);
++        response.PushBack(descriptors[j + 1]);
++        response.PushBack(descriptors[j + 2]);
++      }
++    }
++  }
++  if (response.parameters.size == 0)
++    return CEC_ABORT_REASON_INVALID_OPERAND;
++
++  Transmit(response, false, true);
++  return COMMAND_HANDLED;
++}
++
++/* audio return channel: the TV asks, the audio system starts it, the TV reports it started */
++bool CCECCommandHandler::TransmitArcCommand(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_opcode opcode)
++{
++  cec_command command;
++  cec_command::Format(command, iInitiator, iDestination, opcode);
++  return Transmit(command, true, false);
++}
++
++int CCECCommandHandler::HandleRequestArcStart(const cec_command &command)
++{
++  if (!IsOurAudioSystem(m_processor, GetDevice(command.destination), command.destination))
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++
++  cec_command response;
++  cec_command::Format(response, command.destination, command.initiator, CEC_OPCODE_START_ARC);
++  Transmit(response, false, true);
++  return COMMAND_HANDLED;
++}
++
++int CCECCommandHandler::HandleRequestArcEnd(const cec_command &command)
++{
++  if (!IsOurAudioSystem(m_processor, GetDevice(command.destination), command.destination))
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++
++  cec_command response;
++  cec_command::Format(response, command.destination, command.initiator, CEC_OPCODE_END_ARC);
++  Transmit(response, false, true);
++  return COMMAND_HANDLED;
++}
++
++int CCECCommandHandler::HandleReportArc(const cec_command &command)
++{
++  /* the TV's answer to our Initiate ARC / Terminate ARC; only the TV can report it */
++  CCECAudioSystem *audio = CCECBusDevice::AsAudioSystem(GetDevice(command.destination));
++  if (!IsOurAudioSystem(m_processor, audio, command.destination) || command.initiator != CECDEVICE_TV)
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++  audio->SetArcActive(command.opcode == CEC_OPCODE_REPORT_ARC_STARTED);
++  return COMMAND_HANDLED;
++}
++
+ int CCECCommandHandler::HandleGiveDeviceVendorId(const cec_command &command)
+ {
+   if (m_processor->CECInitialised() && m_processor->IsHandledByLibCEC(command.destination))
+@@ -437,6 +541,7 @@ int CCECCommandHandler::HandleGiveSystemAudioModeStatus(const cec_command &comma
+     CCECAudioSystem *device = CCECBusDevice::AsAudioSystem(GetDevice(command.destination));
+     if (device)
+     {
++      device->StartSystemAudioMode();
+       device->TransmitSystemAudioModeStatus(command.initiator, true);
+       return COMMAND_HANDLED;
+     }
+diff --git a/src/libcec/implementations/CECCommandHandler.h b/src/libcec/implementations/CECCommandHandler.h
+index 070d4a5..5bc3aeb 100644
+--- a/src/libcec/implementations/CECCommandHandler.h
++++ b/src/libcec/implementations/CECCommandHandler.h
+@@ -90,6 +90,8 @@ namespace CEC
+     virtual bool TransmitPowerState(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_power_status state, bool bIsReply);
+     virtual bool TransmitVendorID(const cec_logical_address iInitiator, const cec_logical_address iDestination, uint64_t iVendorId, bool bIsReply);
+     virtual bool TransmitAudioStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, uint8_t state, bool bIsReply);
++    /*! Audio return channel command from an audio system to the TV; no wait for an answer here. */
++    virtual bool TransmitArcCommand(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_opcode opcode);
+     virtual bool TransmitSetSystemAudioMode(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_system_audio_status state, bool bIsReply);
+     virtual bool TransmitSystemAudioModeStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_system_audio_status state, bool bIsReply);
+     virtual bool TransmitDeckStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_deck_info state, bool bIsReply);
+@@ -123,6 +125,10 @@ namespace CEC
+     virtual int HandleGiveAudioStatus(const cec_command &command);
+     virtual int HandleGiveDeckStatus(const cec_command &command);
+     virtual int HandleGiveDevicePowerStatus(const cec_command &command);
++    virtual int HandleRequestShortAudioDescriptors(const cec_command &command);
++    virtual int HandleRequestArcStart(const cec_command &command);
++    virtual int HandleRequestArcEnd(const cec_command &command);
++    virtual int HandleReportArc(const cec_command &command);
+     virtual int HandleGiveDeviceVendorId(const cec_command &command);
+     virtual int HandleGiveOSDName(const cec_command &command);
+     virtual int HandleGivePhysicalAddress(const cec_command &command);
+diff --git a/src/libcec/implementations/SLCommandHandler.cpp b/src/libcec/implementations/SLCommandHandler.cpp
+index 9cd57ab..05f5376 100644
+--- a/src/libcec/implementations/SLCommandHandler.cpp
++++ b/src/libcec/implementations/SLCommandHandler.cpp
+@@ -101,8 +101,11 @@ bool CSLCommandHandler::InitHandler(void)
+   CCECBusDevice *primary = m_processor->GetPrimaryDevice();
+   if (primary && primary->GetLogicalAddress() != CECDEVICE_UNREGISTERED)
+   {
+-    /* imitate LG devices */
+-    if (m_busDevice->GetLogicalAddress() != primary->GetLogicalAddress())
++    /* imitate LG devices - but not as an audio system: an LG TV runs its proprietary SimpLink handshake
++       with anything that says it is LG, and a sound system that is not an LG product is not expected
++       to know it. as itself it gets the standard CEC exchange, as any other make of sound system does */
++    if (primary->GetType() != CEC_DEVICE_TYPE_AUDIO_SYSTEM &&
++        m_busDevice->GetLogicalAddress() != primary->GetLogicalAddress())
+     {
+       primary->SetVendorId(CEC_VENDOR_LG);
+       primary->ReplaceHandler(false);
+@@ -159,7 +162,12 @@ void CSLCommandHandler::HandleVendorCommandSLInit(const cec_command &command)
+   CCECBusDevice* dev = m_processor->GetDevice(command.destination);
+   if (dev && dev->IsHandledByLibCEC())
+   {
+-    if (!dev->IsActiveSource())
++    if (dev->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++    {
++      dev->SetPowerStatus(CEC_POWER_STATUS_ON);
++      dev->TransmitPowerState(command.initiator, true);
++    }
++    else if (!dev->IsActiveSource())
+     {
+       dev->SetPowerStatus(CEC_POWER_STATUS_STANDBY);
+       dev->TransmitPowerState(command.initiator, true);
+@@ -189,6 +197,13 @@ void CSLCommandHandler::HandleVendorCommandPowerOn(const cec_command &command, b
+   IgnoreTvRoutingChanges();
+ 
+   CCECBusDevice *device = m_processor->GetPrimaryDevice();
++  if (device && device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++  {
++    /* the TV is picking a source, which an audio system is not */
++    device->SetPowerStatus(CEC_POWER_STATUS_ON);
++    device->TransmitPowerState(command.initiator, true);
++    return;
++  }
+   if (device)
+   {
+     bool wasActive = device->IsActiveSource();
+@@ -215,7 +230,13 @@ void CSLCommandHandler::HandleVendorCommandPowerOnStatus(const cec_command &comm
+   if (command.destination != CECDEVICE_BROADCAST)
+   {
+     CCECBusDevice *device = m_processor->GetPrimaryDevice();
+-    if (device)
++    if (device && device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++    {
++      /* an audio system that answers is on; 'in transition' is for a source the TV is switching to */
++      device->SetPowerStatus(CEC_POWER_STATUS_ON);
++      device->TransmitPowerState(command.initiator, true);
++    }
++    else if (device)
+     {
+       device->SetPowerStatus(CEC_POWER_STATUS_IN_TRANSITION_STANDBY_TO_ON);
+       device->TransmitPowerState(command.initiator, true);
+@@ -294,6 +315,15 @@ int CSLCommandHandler::HandleGiveDevicePowerStatus(const cec_command &command)
+   if (!device)
+     return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+ 
++  /* an audio system is not one of the sources the TV picks between: it is on while it answers.
++     reporting it as standby makes the TV drop it as its sound system */
++  if (device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++  {
++    device->SetPowerStatus(CEC_POWER_STATUS_ON);
++    device->TransmitPowerState(command.initiator, true);
++    return COMMAND_HANDLED;
++  }
++
+   /* the TV picks the source it wants with the vendor 'power on' command, and gets confused
+      when a device that it isn't showing also claims to be powered on */
+   if (!device->IsActiveSource())

@@ -1,0 +1,24 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: aml-card: keep the error of the DAI name lookup
+
+Every failure became -EINVAL, -EPROBE_DEFER included: a card whose DAI was not
+registered yet failed for good instead of being probed again.
+
+--- a/sound/soc/amlogic/auge/card_utils.c
++++ b/sound/soc/amlogic/auge/card_utils.c
+@@ -153,10 +153,11 @@
+ 	if (dai_name) {
+ 		ret = snd_soc_of_get_dai_name(node, dai_name);
+ 		if (ret < 0) {
+-			pr_err("%s, node=%p failed to get dai name:%s\n",
+-			       __func__, node,
+-			       *dai_name);
+-			return -EINVAL;
++			if (ret != -EPROBE_DEFER)
++				pr_err("%s, node=%p failed to get dai name: %d\n",
++				       __func__, node, ret);
++			of_node_put(args.np);
++			return ret;
+ 		}
+ 	}
+ 

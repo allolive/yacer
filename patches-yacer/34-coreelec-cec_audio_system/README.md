@@ -1,0 +1,18 @@
+# CEC: the box as an audio system
+
+A TV talks audio over CEC (System Audio Mode, ARC and eARC requests) only to a
+device that says it is an audio system. The CEC client device mode in Kodi offers
+Recording, Playback and Tuner; this adds Audio System, so a box that takes the TV's
+eARC audio itself can present itself as the TV's sound system, as an AVR does.
+The default does not change.
+
+A TV that sends its sound to an audio system asks it over CEC whether it is on, which
+sound formats it takes, and to start the audio return channel. libCEC refused the last
+two as unknown, so the TV gave up and asked again every few seconds, restarting the
+playing source's audio each time. The libcec patch answers them for a device libCEC runs
+as an audio system: on, the formats the box takes, and the ARC start/stop exchange.
+
+The audio system also keeps the TV's picture of the audio return channel true: it opens it
+when it is up (Kodi's CEC client start, and wake), ending first whatever the TV believed from
+before, and ends it when it goes down (sleep through Kodi, reboot / shutdown / Kodi stopping
+through libCEC's client close), as Android's audio system does, one second at most per step.
