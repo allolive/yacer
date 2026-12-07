@@ -115,6 +115,21 @@ yacer_add_test(
   LIBRARIES pthread
 )
 
+# A stream's timed start (29_24): a film's start, a seek and a saved spot ask
+# the engine with the clock stopped, the clock reads its start value at the
+# instant answered and ActiveAE takes no correction; against a stand-in core,
+# and where the player, the audio player, ActiveAE and the AML codec take part,
+# read from the patched tree.
+yacer_add_test(
+  NAME TimedStream
+  STANDARD 20
+  SOURCES TestTimedStream.cpp
+  KODI_SOURCES xbmc/utils/AMLSyncEngine.cpp
+  INCLUDES ${YACER_SHIMS}
+  DEFINES KODI_SOURCE_DIR="${KODI_SOURCE}"
+  LIBRARIES pthread
+)
+
 # Virtual Sound on or off mid-film: the sink open on the engine's device
 # reopens only when what it opened needs the new capabilities, and a flush of a
 # stream's queue restarts its sync; the decision, and where ActiveAE and the

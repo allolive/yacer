@@ -1,0 +1,305 @@
+/*
+ *  SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+// A stream's timed start (29_24): a film's start, a seek and a saved spot on the sync engine's
+// device ask the engine (page proto 4, start_kind SPOT, the first sample's offset) with the clock
+// still stopped; the clock reads its start value at the instant answered and ActiveAE takes no
+// correction from the first sample. A saved spot starts its sound the lead-in configured ahead of
+// it. The request, the answer and the arming against a stand-in core; where the player, the audio
+// player, ActiveAE and the AML codec take part, read from the patched tree.
+
+#include "utils/AMLSyncEngine.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+using namespace AMLSyncEngine;
+
+namespace
+{
+int64_t RawNow()
+{
+  struct timespec ts{};
+  clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+  return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
+}
+
+std::string Read(const std::string& rel)
+{
+  std::ifstream in(std::string(KODI_SOURCE_DIR) + "/" + rel);
+  std::stringstream s;
+  s << in.rdbuf();
+  return s.str();
+}
+
+// the text between two markers of a source, from the first
+std::string Between(const std::string& src, const std::string& from, const std::string& to)
+{
+  const size_t a = src.find(from);
+  if (a == std::string::npos)
+    return {};
+  const size_t b = src.find(to, a);
+  return src.substr(a, b == std::string::npos ? std::string::npos : b - a);
+}
+
+class TimedStream : public ::testing::Test
+{
+protected:
+  void SetUp() override
+  {
+    char tmpl[] = "/tmp/yse-spot-XXXXXX";
+    ASSERT_NE(mkdtemp(tmpl), nullptr);
+    m_dir = tmpl;
+    m_page = m_dir + "/page";
+    m_start = m_dir + "/start";
+    TakeTimedStart();
+  }
+  void TearDown() override
+  {
+    CPageWriter::GetInstance().Close();
+    SetEngineStreamOpen(false);
+    TakeTimedStart();
+    unlink(m_page.c_str());
+    unlink(m_start.c_str());
+    unlink((m_start + ".tmp").c_str());
+    rmdir(m_dir.c_str());
+  }
+
+  // as the core writes it: whole, through a rename
+  void Answer(uint32_t seq, int64_t atNs, uint32_t cfgMs = 500)
+  {
+    StartAnswer a{START_MAGIC, START_PROTO, seq, 0, atNs, 0, cfgMs};
+    const std::string tmp = m_start + ".tmp";
+    std::ofstream(tmp, std::ios::binary).write(reinterpret_cast<const char*>(&a), sizeof(a));
+    ASSERT_EQ(rename(tmp.c_str(), m_start.c_str()), 0);
+  }
+
+  std::string m_dir;
+  std::string m_page;
+  std::string m_start;
+};
+} // namespace
+
+// The request is a SPOT with the grid and the first sample's offset, its number written last; the
+// answer gives how long from now the clock reads its start value, and arms ActiveAE's start once
+TEST_F(TimedStream, AStartAsksASpotAndTakesTheInstantAnswered)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0);
+  SetEngineStreamOpen(true);
+  std::atomic<bool> stop{false};
+  std::atomic<int64_t> answered{0};
+  std::thread core(
+      [this, &stop, &answered]
+      {
+        uint32_t seen = 0;
+        while (!stop)
+        {
+          const auto p = CPageWriter::GetInstance().Read();
+          if (p && p->start_seq != seen)
+          {
+            seen = p->start_seq;
+            EXPECT_EQ(p->start_kind, START_SPOT);
+            EXPECT_EQ(p->start_frame, 0u);
+            EXPECT_EQ(p->start_grid_ns, 1'000'000'000);
+            EXPECT_EQ(p->start_period_ns, 41'708'333);
+            EXPECT_EQ(p->start_offset_ns, 12'500'000);
+            const int64_t now = RawNow();
+            answered = now;
+            Answer(seen, now + 80'000'000);
+          }
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+      });
+  const auto in = TimedStart(1'000'000'000, 41'708'333, 12'500'000, m_start);
+  const int64_t done = RawNow();
+  stop = true;
+  core.join();
+  ASSERT_TRUE(in);
+  const int64_t at = answered + 80'000'000;
+  EXPECT_GE(*in, (at - done) / 1e3);
+  EXPECT_LE(*in, (at - answered) / 1e3);
+  EXPECT_TRUE(TakeTimedStart());
+  EXPECT_FALSE(TakeTimedStart()); // once
+}
+
+// A negative offset (the first sample before the start value: never asked so) goes as none
+TEST_F(TimedStream, TheOffsetIsNeverNegative)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0, 20);
+  SetEngineStreamOpen(true);
+  EXPECT_FALSE(TimedStart(0, 0, -5'000'000, m_start));
+  EXPECT_EQ(CPageWriter::GetInstance().Read()->start_offset_ns, 0);
+}
+
+// No stream on the engine's device: no request, nothing armed
+TEST_F(TimedStream, NoEngineStreamNoTimedStart)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0);
+  SetEngineStreamOpen(false);
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  EXPECT_EQ(CPageWriter::GetInstance().Read()->start_seq, 0u);
+  EXPECT_FALSE(TakeTimedStart());
+}
+
+// No answer within the configured wait: the player starts as it would, nothing armed; an earlier
+// start's arming does not outlive the next request
+TEST_F(TimedStream, NoAnswerNothingArmed)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0, 20);
+  SetEngineStreamOpen(true);
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  EXPECT_EQ(CPageWriter::GetInstance().Read()->start_seq, 1u); // it did ask
+  EXPECT_FALSE(TakeTimedStart());
+}
+
+// The saved spot's lead-in: the engine's configured one, on its device only
+TEST_F(TimedStream, ALeadInOnTheEnginesDeviceOnly)
+{
+  Answer(0, 0, 500);
+  EXPECT_EQ(ResumeLeadInMs("hdmi:CARD=YSE,DEV=0", m_start), 500);
+  EXPECT_FALSE(ResumeLeadInMs("hdmi:CARD=AMLAUGESOUND,DEV=0", m_start));
+  Answer(0, 0, 0);
+  EXPECT_FALSE(ResumeLeadInMs("hdmi:CARD=YSE,DEV=0", m_start));
+  unlink(m_start.c_str());
+  EXPECT_FALSE(ResumeLeadInMs("hdmi:CARD=YSE,DEV=0", m_start));
+}
+
+// The player asks at the streams' sync, after the translation hold is decided and before the
+// clock's discontinuity and the stream players' resync, from the first sample's time and the
+// first picture's; it puts the clock on the answer once the caching ends (the clock runs)
+TEST(TimedStreamSeam, ThePlayerStartsTheClockOnTheAnswer)
+{
+  const std::string src = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  const std::string sync =
+      Between(src, "bool translationHold = false;", "m_syncTimer.Set(3000ms);");
+  ASSERT_FALSE(sync.empty());
+  const size_t asked =
+      sync.find("timedIn = m_processInfo->GetTimedStart(start, m_CurrentAudio.firsttime, video);");
+  const size_t clock = sync.find("clock = start;");
+  const size_t disc = sync.find("m_clock.Discontinuity(clock);");
+  const size_t resync = sync.find("CDVDMsg::GENERAL_RESYNC, clock)");
+  const size_t done = sync.find("SetCaching(CACHESTATE_DONE);");
+  const size_t anchor = sync.find("m_clock.Discontinuity(clock, timedAt);");
+  for (size_t at : {asked, clock, disc, resync, done, anchor})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(asked, clock);
+  EXPECT_LT(clock, disc);
+  EXPECT_LT(disc, resync);
+  EXPECT_LT(resync, done);
+  EXPECT_LT(done, anchor);
+  // only at normal speed, on a stream that is not live, the translation hold not taken
+  EXPECT_NE(sync.find("if (!translationHold && m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&"),
+            std::string::npos);
+  EXPECT_NE(sync.find("m_CurrentAudio.firsttime != DVD_NOPTS_VALUE && !m_pInputStream->IsRealtime()"),
+            std::string::npos);
+  // the clock starts at the first sample, or at the first picture when it comes first
+  EXPECT_NE(sync.find("std::min(m_CurrentAudio.firsttime, video)"), std::string::npos);
+  // paused, the un-pause is the start
+  EXPECT_NE(sync.find("m_timedStartOnUnpause = true;"), std::string::npos);
+}
+
+// After a seek while paused, the un-pause is the stream's timed start
+TEST(TimedStreamSeam, TheUnpauseAfterAPausedSeekIsTheStart)
+{
+  const std::string src = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  const std::string speed = Between(src, "pMsg->IsType(CDVDMsg::PLAYER_SETSPEED)",
+                                    "m_VideoPlayerAudio->SetSpeed(speed);");
+  ASSERT_FALSE(speed.empty());
+  const size_t pending = speed.find("const bool startPending = std::exchange(m_timedStartOnUnpause, false);");
+  const size_t start =
+      speed.find("resumeIn = m_processInfo->GetTimedStart(start, m_CurrentAudio.firsttime, video);");
+  const size_t resume = speed.find("resumeIn = m_processInfo->GetTimedResume();");
+  const size_t anchor =
+      speed.find("m_clock.Discontinuity(resumeAt, m_clock.GetAbsoluteClock() + *resumeIn);");
+  for (size_t at : {pending, start, resume, anchor})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(pending, start);
+  EXPECT_LT(start, resume);
+  EXPECT_LT(resume, anchor);
+}
+
+// The audio player says the first sample it gave the output since its start began; the player
+// keeps it with the stream
+TEST(TimedStreamSeam, TheFirstSampleIsSaid)
+{
+  const std::string audio = Read("xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp");
+  const size_t from = audio.find("const double givenFrom =");
+  const size_t add = audio.find("int framesOutput = m_audioSink.AddPackets(audioframe);", from);
+  const size_t kept = audio.find("m_startPts = givenFrom;", add);
+  const size_t said = audio.find("msg.firstpts = m_startPts;", kept);
+  for (size_t at : {from, add, kept, said})
+    ASSERT_NE(at, std::string::npos);
+  // every start forgets the last one's
+  size_t starts = 0;
+  size_t resets = 0;
+  for (size_t p = audio.find("m_syncState = IDVDStreamPlayer::SYNC_STARTING;"); p != std::string::npos;
+       p = audio.find("m_syncState = IDVDStreamPlayer::SYNC_STARTING;", p + 1))
+  {
+    ++starts;
+    const size_t next = audio.find('\n', audio.find('\n', p) + 1);
+    if (audio.substr(p, next - p).find("m_startPts = DVD_NOPTS_VALUE;") != std::string::npos)
+      ++resets;
+  }
+  EXPECT_GT(starts, 0u);
+  EXPECT_EQ(resets, starts);
+  const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  EXPECT_NE(player.find("m_CurrentAudio.firsttime = msg.firstpts;"), std::string::npos);
+}
+
+// ActiveAE's start on the engine's device takes the timed start before its first-sample error:
+// no silence ahead of the first sample, none skipped
+TEST(TimedStreamSeam, ActiveAETakesNoCorrectionOnATimedStart)
+{
+  const std::string src = Read("xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp");
+  const size_t timed = src.find("if (exactDelay && AMLSyncEngine::TakeTimedStart())");
+  const size_t first = src.find("else if (exactDelay && StartError(stream, first))", timed);
+  ASSERT_NE(timed, std::string::npos);
+  ASSERT_NE(first, std::string::npos);
+  const std::string branch = src.substr(timed, first - timed);
+  EXPECT_NE(branch.find("stream->m_syncError.Correction(0);"), std::string::npos);
+  EXPECT_NE(branch.find("stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;"),
+            std::string::npos);
+}
+
+// The AML codec offers the timed start and the lead-in while it lives
+TEST(TimedStreamSeam, TheAmlCodecWiresItUp)
+{
+  const std::string codec = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
+  EXPECT_NE(codec.find("return AMLSyncEngine::TimedStart(grid, period, offset);"), std::string::npos);
+  EXPECT_NE(codec.find("m_processInfo.SetTimedStart(nullptr);"), std::string::npos);
+  EXPECT_NE(codec.find("m_processInfo.SetResumeLeadIn(nullptr);"), std::string::npos);
+}
+
+// A saved spot: the demuxer starts the lead-in earlier, the picture from the spot
+TEST(TimedStreamSeam, ASavedSpotStartsItsSoundALeadInAhead)
+{
+  const std::string src = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  const std::string prep = Between(src, "const std::chrono::milliseconds leadIn{", "SetCaching(CACHESTATE_FLUSH);");
+  ASSERT_FALSE(prep.empty());
+  const size_t asked = prep.find("m_processInfo->GetResumeLeadIn().value_or(0)");
+  const size_t earlier = prep.find("starttime = std::max(spot - leadIn, 0ms);");
+  const size_t seek = prep.find("m_pDemuxer->SeekTime(starttime.count(), true, &startpts)");
+  const size_t audio = prep.find("m_CurrentAudio.startpts = startpts;");
+  const size_t video = prep.find("m_CurrentVideo.startpts = startpts + DVD_MSEC_TO_TIME((spot - starttime).count());");
+  for (size_t at : {asked, earlier, seek, audio, video})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(asked, earlier);
+  EXPECT_LT(earlier, seek);
+  EXPECT_LT(seek, audio);
+  EXPECT_LT(audio, video);
+}

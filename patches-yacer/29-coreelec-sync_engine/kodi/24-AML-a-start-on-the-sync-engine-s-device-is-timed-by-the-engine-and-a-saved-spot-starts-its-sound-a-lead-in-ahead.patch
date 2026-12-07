@@ -1,0 +1,701 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 16:00:00 -0500
+Subject: [PATCH] AML: a start on the sync engine's device is timed by the
+ engine, and a saved spot starts its sound a lead-in ahead
+
+The owner's decision (12-07): a start (a film's, a plain seek's, a saved
+spot's) is the timed start, T: the engine says when the stream's first
+sample plays and the clock is put on it; nothing is filled with silence.
+Until now such a start was S: the clock started from the cache estimate
+and ActiveAE put the first sample on it from its measured error, padding
+silence ahead of it or skipping it. On the box (image 20261207072840,
+Virtual Sound on), ActiveAE's first-sample error was +380 to +442 ms at
+every film start and saved spot (TrueHD, E-AC-3, PCM, a DVD remux; that
+much silence padded, in 50 ms blocks on PCM), -14 to -346 ms at seeks
+(skipped), and 11_09 stepped the clock 1 to 6 s later by -11 to -151 ms.
+
+The request is the page's SPOT (yse_shm.h page proto 4: start_offset_ns,
+agreed with the engine), asked at the streams' sync with the clock still
+stopped and nothing of the new audio written: the clock starts at the
+first audio sample's time, or at the first picture's when that comes
+first (the sound then starts the offset after it), on the display's grid
+(29_16's phase, for that start value and the first picture). The engine
+answers the instant the clock reads its start value and places the
+stream's next content start (its first write after the prepare or the
+flush mark) there, its carrier ahead of it. The player puts the clock on
+that instant once the caching ends; ActiveAE's start on the engine's
+device then takes no correction (the first sample's measured error is
+said only). Paused at the sync (a seek while paused), the un-pause is the
+start. No answer: the player starts as before.
+
+An ordinary un-pause replays nothing now (the owner's decision, as the
+buffering hold of 12-02): the engine goes on from the sample the pause
+stopped at, at the instant it answers on the grid, and the clock reads
+its stop then. Only 29_15's comments change here.
+
+A start from a saved spot starts its sound the lead-in configured
+(leadin_cfg_ms, YSE_LEADIN_MS) ahead of the spot: the demuxer seeks that
+much earlier, the audio from there and the picture from the spot, the
+pictures before it decoded and never shown. Under T the clock starts at
+the audio's first sample, so the lead-in plays whole before the spot's
+picture.
+
+Shared code, each touch the only place it can be done, kept to generic
+accessors and the player's own state:
+- CProcessInfo: SetTimedStart/GetTimedStart and SetResumeLeadIn/
+  GetResumeLeadIn, as 29_15's timed resume (only the player starts the
+  clock and seeks the demuxer; the AML codec answers through them);
+- VideoPlayer: the request at the sync and the clock put on the answer,
+  the un-pause after a paused seek, the saved spot's earlier seek;
+- VideoPlayerAudio, IVideoPlayer (SStartMsg::firstpts), VideoPlayer.h
+  (CCurrentStream::firsttime): the time of the first sample the audio
+  player gave the output, which only it knows and the clock is put on;
+- ActiveAE: the start takes no correction on a timed start
+  (AMLSyncEngine::TakeTimedStart), beside 29_13's first-sample start.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index d3e8a29..1db46f8 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2779,7 +2779,30 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+     stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
+     stream->m_resampleIntegral = 0;
+     double first = 0;
+-    if (exactDelay && StartError(stream, first))
++    // A timed start (the engine said when this stream's first sample plays and the
++    // player's clock reads its time then): on the clock by construction, nothing
++    // filled or skipped; what the first sample measures is said only
++    if (exactDelay && AMLSyncEngine::TakeTimedStart())
++    {
++      double measured = 0;
++      const bool known = StartError(stream, measured);
++      stream->m_errorSaturated = false;
++      stream->m_syncError.Correction(0);
++      stream->m_syncErrorRaw.Correction(0);
++      stream->m_lastSyncSample = 0;
++      stream->m_lastSyncError = 0;
++      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
++      stream->m_startAdjust = m_mode != MODE_TRANSCODE;
++      if (known)
++        CLog::Log(LOGDEBUG,
++                  "ActiveAE - start sync of audio stream on the output's timed start, its first "
++                  "sample measured {:f}",
++                  measured);
++      else
++        CLog::Log(LOGDEBUG, "ActiveAE - start sync of audio stream on the output's timed start, its "
++                            "first sample measured at the clamp");
++    }
++    else if (exactDelay && StartError(stream, first))
+     {
+       stream->m_syncError.Correction(first);
+       stream->m_syncErrorRaw.Correction(first / stream->m_errorScale);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index f39e591..abe7253 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2373,7 +2373,8 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+           CAMLGenlock::ResetPlacement();
+         return phase;
+       });
+-  // an un-pause on the sync engine's device starts the sound ahead of the picture
++  // an un-pause on the sync engine's device: the sound goes on from where it
++  // stopped at the instant the engine answers, and the clock with it
+   m_processInfo.SetTimedResume(
+       [this]
+       {
+@@ -2399,6 +2400,39 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         }
+         return AMLSyncEngine::TimedUnpause(grid, period);
+       });
++  // a start on the sync engine's device (a film's, a seek's, a saved spot's): the
++  // engine says when the first sample plays, and the clock starts on it
++  m_processInfo.SetTimedStart(
++      [this](double startClock, double audioPts, double videoPts) -> std::optional<double>
++      {
++        // On the display's grid, as the un-pause: the phase a start now would
++        // have for the clock reading its start value and the first picture
++        const double rate = static_cast<double>(aml_resolution_rate());
++        int64_t grid = 0;
++        int64_t period = 0;
++        if (rate > 0.0 && videoPts != DVD_NOPTS_VALUE)
++        {
++          const int64_t now = AMLSyncEngine::RawNowNs();
++          if (const auto phase =
++                  CAMLGenlock::Phase(rate, startClock, m_processInfo, m_hints.hdrType, videoPts))
++          {
++            grid = AMLSyncEngine::StartGridNs(now, *phase);
++            period = std::llround(1e9 / rate);
++          }
++        }
++        // the first sample that long after the clock's start (the sound starting
++        // after the picture); at once when it is the start value itself
++        const int64_t offset = std::llround((audioPts - startClock) * 1000.0);
++        return AMLSyncEngine::TimedStart(grid, period, offset);
++      });
++  // and a start from a saved spot there begins its sound a lead-in ahead of it
++  m_processInfo.SetResumeLeadIn(
++      []
++      {
++        return AMLSyncEngine::ResumeLeadInMs(
++            CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++                CSettings::SETTING_AUDIOOUTPUT_AUDIODEVICE));
++      });
+   // buffering mid-film ends on the display's grid, with nothing played again: the
+   // clock stays stopped until the instant at which its restart puts the picture
+   // at the phase it had, then the page says the clock reads where it stopped
+@@ -2431,6 +2465,8 @@ CAMLCodec::~CAMLCodec()
+ {
+   m_processInfo.SetPresentationPhase(nullptr);
+   m_processInfo.SetTimedResume(nullptr);
++  m_processInfo.SetTimedStart(nullptr);
++  m_processInfo.SetResumeLeadIn(nullptr);
+   m_processInfo.SetGridResume(nullptr);
+   delete am_private;
+   am_private = NULL;
+diff --git a/xbmc/cores/VideoPlayer/IVideoPlayer.h b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+index fb96beb..da3027f 100644
+--- a/xbmc/cores/VideoPlayer/IVideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/IVideoPlayer.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "DVDClock.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
+ 
+ #include <string>
+ #include <utility>
+@@ -75,6 +76,9 @@ struct SStartMsg
+   double cachetotal;
+   // The worker is still starting and can send an updated timestamp.
+   bool timestampPending{false};
++  // The audio player: the time of the first sample it gave the output since its
++  // start began (DVD_NOPTS_VALUE: not known).
++  double firstpts{DVD_NOPTS_VALUE};
+ };
+ 
+ struct SStateMsg
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+index d6e09eb..5c45de7 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+@@ -153,6 +153,45 @@ public:
+     return m_timedResume();
+   }
+ 
++  // A start (a film's, a seek's, a saved spot's) on a platform whose output says
++  // when a stream's first sample plays: asked with the clock still stopped and
++  // nothing of the new audio given to the output, for the clock's start value
++  // and the first audio and video times; how long from now until the clock
++  // should read its start value, in microseconds (the first sample then plays
++  // when the clock reaches its time, nothing filled ahead of it). None: the
++  // player starts as it would. Asked on the player's thread, which waits for it.
++  using TimedStart = std::function<std::optional<double>(double clock, double audioPts, double videoPts)>;
++  void SetTimedStart(TimedStart start)
++  {
++    std::unique_lock lock(m_timedStartLock);
++    m_timedStart = std::move(start);
++  }
++  std::optional<double> GetTimedStart(double clock, double audioPts, double videoPts) const
++  {
++    std::unique_lock lock(m_timedStartLock);
++    if (!m_timedStart)
++      return std::nullopt;
++    return m_timedStart(clock, audioPts, videoPts);
++  }
++
++  // A start from a saved spot, on a platform whose output starts a resume with a
++  // lead-in: how far ahead of the spot the sound starts, in milliseconds (the
++  // picture starts at the spot, held there while the lead-in plays). None: the
++  // sound starts with the picture. Asked by the player before it seeks.
++  using ResumeLeadIn = std::function<std::optional<int>()>;
++  void SetResumeLeadIn(ResumeLeadIn leadIn)
++  {
++    std::unique_lock lock(m_resumeLeadInLock);
++    m_resumeLeadIn = std::move(leadIn);
++  }
++  std::optional<int> GetResumeLeadIn() const
++  {
++    std::unique_lock lock(m_resumeLeadInLock);
++    if (!m_resumeLeadIn)
++      return std::nullopt;
++    return m_resumeLeadIn();
++  }
++
+   // Leaving buffering that stopped the clock mid-film, a platform whose picture
+   // lands on a display's refresh grid holds the player, the clock still stopped,
+   // until restarting it keeps the picture's phase against that grid. Called on
+@@ -274,6 +313,10 @@ protected:
+   PresentationPhase m_presentationPhase;
+   mutable std::mutex m_timedResumeLock;
+   TimedResume m_timedResume;
++  mutable std::mutex m_timedStartLock;
++  TimedStart m_timedStart;
++  mutable std::mutex m_resumeLeadInLock;
++  ResumeLeadIn m_resumeLeadIn;
+   mutable std::mutex m_gridResumeLock;
+   GridResume m_gridResume;
+   static std::mutex& AudioFlushLock()
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 014214b..8341ed8 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -1741,6 +1741,22 @@ void CVideoPlayer::Prepare()
+ 
+   if (starttime > 0ms)
+   {
++    // From a saved spot, a platform may start the sound a lead-in ahead of it: the
++    // demuxer starts that much earlier, the audio from there and the picture from the
++    // spot, the pictures before it decoded and never shown. Only the player owns the
++    // demuxer and the streams' start points: no platform code can.
++    const std::chrono::milliseconds leadIn{
++        (m_playerOptions.starttime > 0 && m_CurrentAudio.id >= 0 && m_CurrentVideo.id >= 0)
++            ? m_processInfo->GetResumeLeadIn().value_or(0)
++            : 0};
++    const std::chrono::milliseconds spot = starttime;
++    if (leadIn > 0ms)
++    {
++      starttime = std::max(spot - leadIn, 0ms);
++      CLog::Log(LOGDEBUG, "{} - the sound from {} ms, a lead-in of {} ms ahead of the spot",
++                __FUNCTION__, starttime.count(), (spot - starttime).count());
++    }
++
+     double startpts = DVD_NOPTS_VALUE;
+     if (m_pDemuxer)
+     {
+@@ -1750,6 +1766,12 @@ void CVideoPlayer::Prepare()
+         CLog::Log(LOGDEBUG, "{} - failed to start demuxing from: {}", __FUNCTION__,
+                   starttime.count());
+     }
++    // the demuxer's time for where it seeked: the audio from there, the picture from the spot
++    if (starttime < spot && startpts != DVD_NOPTS_VALUE)
++    {
++      m_CurrentAudio.startpts = startpts;
++      m_CurrentVideo.startpts = startpts + DVD_MSEC_TO_TIME((spot - starttime).count());
++    }
+ 
+     if (m_pSubtitleDemuxer)
+     {
+@@ -2973,9 +2995,48 @@ void CVideoPlayer::HandlePlaySpeed()
+       // A film's start is already out of its buffering (the speed request Prepare queues): one
+       // whose subtitle translation is waited for goes back into it, the stream players paused,
+       // for SetCaching to hold.
++      bool translationHold = false;
+       if (!m_State.streamsReady && m_caching == CACHESTATE_DONE &&
+           HoldForSubtitleTranslation(clock))
++      {
+         SetCaching(CACHESTATE_INIT);
++        translationHold = true;
++      }
++      // A platform whose output says when a stream's first sample plays (a timed
++      // start): the clock starts at the first sample's time, or at the first
++      // picture's when that comes first, and reads it when the output answers, so
++      // the first sample plays on the clock with nothing filled ahead of it. Only
++      // the player starts the clock, ahead of the stream players: asked here, with
++      // it still stopped. Paused, it is asked at the un-pause.
++      std::optional<double> timedIn;
++      double timedAt = 0;
++      m_timedStartOnUnpause = false;
++      if (!translationHold && m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_WAITSYNC &&
++          m_CurrentAudio.firsttime != DVD_NOPTS_VALUE && !m_pInputStream->IsRealtime())
++      {
++        if (m_playSpeed == DVD_PLAYSPEED_NORMAL)
++        {
++          const double video =
++              m_CurrentVideo.id >= 0 && m_CurrentVideo.starttime != DVD_NOPTS_VALUE
++                  ? m_CurrentVideo.starttime
++                  : DVD_NOPTS_VALUE;
++          const double start = video != DVD_NOPTS_VALUE ? std::min(m_CurrentAudio.firsttime, video)
++                                                        : m_CurrentAudio.firsttime;
++          timedIn = m_processInfo->GetTimedStart(start, m_CurrentAudio.firsttime, video);
++          if (timedIn)
++          {
++            timedAt = m_clock.GetAbsoluteClock() + *timedIn;
++            clock = start;
++            CLog::Log(LOGDEBUG,
++                      "VideoPlayer::Sync - timed start: the clock reads {:.3f} in {:.3f} ms, the "
++                      "first sample {:.3f} ms after it",
++                      clock / DVD_TIME_BASE, *timedIn / 1000.0,
++                      (m_CurrentAudio.firsttime - clock) / 1000.0);
++          }
++        }
++        else if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
++          m_timedStartOnUnpause = true;
++      }
+       m_clock.Discontinuity(clock);
+       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
+       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
+@@ -2987,6 +3048,9 @@ void CVideoPlayer::HandlePlaySpeed()
+       m_VideoPlayerVideo->SendMessage(
+           std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
+       SetCaching(CACHESTATE_DONE);
++      // the clock running again, it reads its start when the output answered
++      if (timedIn)
++        m_clock.Discontinuity(clock, timedAt);
+       UpdatePlayState(0);
+ 
+       m_syncTimer.Set(3000ms);
+@@ -4241,18 +4305,30 @@ void CVideoPlayer::HandleMessages()
+ 
+       m_srcUnderrunHold = false;
+       m_caching = CACHESTATE_DONE;
+-      // Leaving a pause, the output may play the end of what was heard again
+-      // ahead of the picture: the clock then reaches where it stopped as that
+-      // ends, running meanwhile over the sound played again (a frame before the
+-      // stop was shown before it, so the picture holds). Asked with the clock
+-      // still stopped. Only the player restarts the master clock, ahead of the
+-      // stream players: no platform code can.
+-      const double stoppedAt = m_clock.GetClock();
+-      const std::optional<double> resumeIn =
+-          unpause ? m_processInfo->GetTimedResume() : std::nullopt;
++      // Leaving a pause, the output may say when the sound goes on from where it
++      // stopped: the clock reads its stop then (the picture holding until it).
++      // After a seek while paused the sound has not started: the output says when
++      // its first sample plays, and the clock reads that sample's time then (or the
++      // picture's, when it comes first). Asked with the clock still stopped. Only
++      // the player restarts the master clock, ahead of the stream players: no
++      // platform code can.
++      double resumeAt = m_clock.GetClock();
++      std::optional<double> resumeIn;
++      const bool startPending = std::exchange(m_timedStartOnUnpause, false);
++      if (unpause && startPending && m_CurrentAudio.firsttime != DVD_NOPTS_VALUE)
++      {
++        const double video = m_CurrentVideo.starttime != DVD_NOPTS_VALUE ? m_CurrentVideo.starttime
++                                                                         : resumeAt;
++        const double start = std::min(m_CurrentAudio.firsttime, video);
++        resumeIn = m_processInfo->GetTimedStart(start, m_CurrentAudio.firsttime, video);
++        if (resumeIn)
++          resumeAt = start;
++      }
++      else if (unpause)
++        resumeIn = m_processInfo->GetTimedResume();
+       m_clock.SetSpeed(speed);
+       if (resumeIn)
+-        m_clock.Discontinuity(stoppedAt, m_clock.GetAbsoluteClock() + *resumeIn);
++        m_clock.Discontinuity(resumeAt, m_clock.GetAbsoluteClock() + *resumeIn);
+       m_VideoPlayerAudio->SetSpeed(speed);
+       m_VideoPlayerVideo->SetSpeed(speed);
+       m_streamPlayerSpeed = speed;
+@@ -4278,6 +4354,7 @@ void CVideoPlayer::HandleMessages()
+         m_CurrentAudio.cachetime = msg.cachetime;
+         m_CurrentAudio.cachetotal = msg.cachetotal;
+         m_CurrentAudio.starttime = msg.timestamp;
++        m_CurrentAudio.firsttime = msg.firstpts;
+       }
+       if (msg.player == VideoPlayer_VIDEO)
+       {
+@@ -5625,6 +5702,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+     m_CurrentAudio.inited = false;
+     m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_FORCE;
+     m_CurrentAudio.starttime = DVD_NOPTS_VALUE;
++    m_CurrentAudio.firsttime = DVD_NOPTS_VALUE;
+     m_CurrentVideo.inited = false;
+     m_CurrentVideo.avsync = CCurrentStream::AV_SYNC_FORCE;
+     m_CurrentVideo.starttime = DVD_NOPTS_VALUE;
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.h b/xbmc/cores/VideoPlayer/VideoPlayer.h
+index bea62e5..a6f9911 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.h
+@@ -141,6 +141,7 @@ public:
+   IDVDStreamPlayer::ESyncState syncState;
+   double starttime;
+   bool starttimePending;
++  double firsttime; // the audio player's first sample given to the output since its start began
+   double cachetime;
+   double cachetotal;
+   const StreamType type;
+@@ -182,6 +183,7 @@ public:
+     syncState = IDVDStreamPlayer::SYNC_STARTING;
+     starttime = DVD_NOPTS_VALUE;
+     starttimePending = false;
++    firsttime = DVD_NOPTS_VALUE;
+     startpts = DVD_NOPTS_VALUE;
+     lastdts = DVD_NOPTS_VALUE;
+     avsync = AV_SYNC_FORCE;
+@@ -609,6 +611,9 @@ protected:
+ 
+   ECacheState  m_caching;
+   XbmcThreads::EndTime<> m_cachingTimer;
++  //! the streams were put on the clock while paused and the sound has not
++  //! started: the un-pause is the stream's timed start
++  bool m_timedStartOnUnpause{false};
+   bool m_srcUnderrunHold{false};
+   bool m_srcUnderrunResuming{false};
+   //! buffering stopped the running clock mid-film: it restarts on the display's grid
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+index db6097b..c8c665a 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
+@@ -117,6 +117,7 @@ CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
+   m_stalled = true;
+   m_paused = false;
+   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
++  m_startPts = DVD_NOPTS_VALUE;
+   m_synctype = SYNC_DISCON;
+   m_prevsynctype = -1;
+   m_prevskipped = false;
+@@ -206,6 +207,7 @@ void CVideoPlayerAudio::OpenStream(CDVDStreamInfo& hints, std::unique_ptr<CDVDAu
+ 
+   m_messageParent.Put(std::make_shared<CDVDMsg>(CDVDMsg::PLAYER_AVCHANGE));
+   m_syncState = IDVDStreamPlayer::SYNC_STARTING;
++  m_startPts = DVD_NOPTS_VALUE;
+ }
+ 
+ void CVideoPlayerAudio::CloseStream(bool bWaitForBuffers)
+@@ -431,6 +433,7 @@ void CVideoPlayerAudio::Process()
+       m_audioClock = 0;
+       audioframe.nb_frames = 0;
+       m_syncState = IDVDStreamPlayer::SYNC_STARTING;
++      m_startPts = DVD_NOPTS_VALUE;
+       // Nothing will publish again until packets flow, and the reporter
+       // samples every frame: left standing, one stale reading is counted
+       // once per frame for as long as the audio is gone.
+@@ -453,6 +456,7 @@ void CVideoPlayerAudio::Process()
+       if (sync)
+       {
+         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
++        m_startPts = DVD_NOPTS_VALUE;
+         m_audioSink.Pause();
+       }
+ 
+@@ -520,6 +524,7 @@ void CVideoPlayerAudio::Process()
+         }
+         m_preroll.Disarm();
+         m_syncState = IDVDStreamPlayer::SYNC_STARTING;
++        m_startPts = DVD_NOPTS_VALUE;
+         continue;
+       }
+ 
+@@ -613,6 +618,7 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+ 
+       m_audioSink.Destroy(false);
+ 
++m_startPts = DVD_NOPTS_VALUE; // a new stream: its first frame is the next one given
+       if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
+         CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
+ 
+@@ -789,7 +795,14 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+     return true;
+   }
+ 
++  const double givenFrom =
++      audioframe.pts + audioframe.duration * audioframe.framesOut / audioframe.nb_frames;
+   int framesOutput = m_audioSink.AddPackets(audioframe);
++  // the first sample the output was given since the start began: the time a
++  // timed start puts the clock on when that sample plays
++  if (m_syncState == IDVDStreamPlayer::SYNC_STARTING && framesOutput > 0 &&
++      m_startPts == DVD_NOPTS_VALUE && audioframe.hasTimestamp)
++    m_startPts = givenFrom;
+ 
+   // guess next pts
+   m_audioClock += audioframe.duration * ((double)framesOutput / audioframe.nb_frames);
+@@ -810,6 +823,8 @@ bool CVideoPlayerAudio::ProcessDecoderOutput(DVDAudioFrame &audioframe)
+       msg.cachetotal = m_audioSink.GetMaxDelay() * DVD_TIME_BASE;
+       msg.cachetime = m_audioSink.GetDelay();
+       msg.timestamp = audioframe.hasTimestamp ? audioframe.pts : DVD_NOPTS_VALUE;
++      msg.firstpts = m_startPts;
++      m_startPts = DVD_NOPTS_VALUE;
+       m_messageParent.Put(std::make_shared<CDVDMsgType<SStartMsg>>(CDVDMsg::PLAYER_STARTED, msg));
+ 
+       m_streaminfo.channels = audioframe.format.m_channelLayout.Count();
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+index 974d2b9..a1090e3 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
++++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.h
+@@ -107,6 +107,7 @@ protected:
+   bool m_stalled;
+   bool m_paused;
+   IDVDStreamPlayer::ESyncState m_syncState;
++  double m_startPts{DVD_NOPTS_VALUE}; //!< the first sample given to the output since the start began
+   XbmcThreads::EndTime<> m_syncTimer;
+ 
+   int m_synctype;
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 92fc1b7..400c8ff 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -681,7 +681,8 @@ std::optional<Page> CPageWriter::Read() const
+   return std::nullopt;
+ }
+ 
+-uint32_t CPageWriter::RequestStart(StartKind kind, uint64_t frame, int64_t gridNs, int64_t periodNs)
++uint32_t CPageWriter::RequestStart(
++    StartKind kind, uint64_t frame, int64_t gridNs, int64_t periodNs, int64_t offsetNs)
+ {
+   std::unique_lock lock(m_write);
+   if (!m_page)
+@@ -690,6 +691,7 @@ uint32_t CPageWriter::RequestStart(StartKind kind, uint64_t frame, int64_t gridN
+   m_page->start_frame = frame;
+   m_page->start_grid_ns = gridNs;
+   m_page->start_period_ns = periodNs;
++  m_page->start_offset_ns = offsetNs;
+   uint32_t seq = __atomic_load_n(&m_page->start_seq, __ATOMIC_RELAXED) + 1;
+   if (seq == 0)
+     seq = 1; // 0 is never asked
+@@ -764,6 +766,7 @@ int64_t WaitForRawNs(int64_t atNs)
+ namespace
+ {
+ std::atomic<bool> engineStreamOpen{false};
++std::atomic<bool> timedStartArmed{false};
+ } // namespace
+ 
+ std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
+@@ -821,13 +824,57 @@ std::optional<double> TimedUnpause(int64_t gridNs, int64_t periodNs, const std::
+     return std::nullopt;
+   }
+   const int64_t in = a->at_ns - RawNowNs();
+-  CLog::Log(LOGDEBUG, "AMLSyncEngine: un-pause {}: {} ms replayed, the clock reaches the stop in {:.3f} ms",
+-            seq, a->leadin_ms, in / 1e6);
+-  // with nothing to replay (a cut left none) the answer still places the
+-  // first held frame, and the clock starts on it
++  CLog::Log(LOGDEBUG, "AMLSyncEngine: un-pause {}: the clock reaches the stop in {:.3f} ms", seq,
++            in / 1e6);
+   if (in <= 0)
+     return std::nullopt;
+   return in / 1e3;
+ }
+ 
++std::optional<double> TimedStart(int64_t gridNs,
++                                 int64_t periodNs,
++                                 int64_t offsetNs,
++                                 const std::string& startPath)
++{
++  timedStartArmed.store(false);
++  if (!EngineStreamOpen())
++    return std::nullopt;
++  const auto wait = StartAnswerWaitNs(startPath);
++  if (!wait)
++    return std::nullopt;
++  const uint32_t seq = CPageWriter::GetInstance().RequestStart(START_SPOT, 0, gridNs, periodNs,
++                                                               std::max<int64_t>(offsetNs, 0));
++  const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
++  if (!a)
++  {
++    if (seq)
++      CLog::Log(LOGWARNING, "AMLSyncEngine: no answer to the timed start {}: the player starts as it would",
++                seq);
++    return std::nullopt;
++  }
++  const int64_t in = a->at_ns - RawNowNs();
++  CLog::Log(LOGDEBUG,
++            "AMLSyncEngine: timed start {}: the clock reads its start in {:.3f} ms, the first frame "
++            "{:.3f} ms after it",
++            seq, in / 1e6, offsetNs / 1e6);
++  // the clock may not start in the past: the first frame would be late by that
++  timedStartArmed.store(true);
++  return std::max<int64_t>(in, 0) / 1e3;
++}
++
++bool TakeTimedStart()
++{
++  return timedStartArmed.exchange(false);
++}
++
++std::optional<int> ResumeLeadInMs(const std::string& audioDevice, const std::string& startPath)
++{
++  if (!IsEngineDevice(audioDevice))
++    return std::nullopt;
++  const auto a = ReadStartAnswer(startPath);
++  if (!a || !a->leadin_cfg_ms)
++    return std::nullopt;
++  return static_cast<int>(a->leadin_cfg_ms);
++}
++
+ } // namespace AMLSyncEngine
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index a332dcf..054e082 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -65,14 +65,14 @@ constexpr const char* ENGINE_CTL = "hw:CARD=YSE";
+ constexpr const char* CODEC_CONTROL = "Audio Codec";
+ 
+ 
+-//! \brief The player page (yse_shm.h struct yse_kpage, proto 3). Kodi writes it,
++//! \brief The player page (yse_shm.h struct yse_kpage, proto 4). Kodi writes it,
+ //! under a seqlock; the engine reads it for the landing and its ALSA plugin, in
+ //! this process, for the flush and generation marks. Created once, never
+ //! removed: a reader keeps its mapping across a Kodi restart.
+ constexpr const char* PAGE_DIR = "/run/yse";
+ constexpr const char* PAGE_PATH = "/run/yse/page";
+ constexpr uint32_t PAGE_MAGIC = 0x31475059; // "YPG1"
+-constexpr uint32_t PROTO = 3;
++constexpr uint32_t PROTO = 4;
+ 
+ //! \brief What a timed start asks of the engine (yse_shm.h enum yse_start_kind).
+ enum StartKind : uint32_t
+@@ -124,6 +124,10 @@ struct Page
+   //! vblank period) from it; 0 = no grid
+   int64_t start_grid_ns;
+   int64_t start_period_ns;
++  //! proto 4, a stream's timed start (SPOT): the first frame plays this long
++  //! after the instant the clock reads its start value (0: the first frame's
++  //! time is the start value)
++  int64_t start_offset_ns;
+ };
+ 
+ static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
+@@ -136,7 +140,8 @@ static_assert(offsetof(Page, seq) == 8 && offsetof(Page, flush_gen) == 12 &&
+                   offsetof(Page, err_k_us) == 96 && offsetof(Page, pub_count) == 104 &&
+                   offsetof(Page, start_seq) == 112 && offsetof(Page, start_kind) == 116 &&
+                   offsetof(Page, start_frame) == 120 && offsetof(Page, start_grid_ns) == 128 &&
+-                  offsetof(Page, start_period_ns) == 136 && sizeof(Page) == 144,
++                  offsetof(Page, start_period_ns) == 136 && offsetof(Page, start_offset_ns) == 144 &&
++                  sizeof(Page) == 152,
+               "struct yse_kpage, as yse_shm.h lays it out");
+ 
+ //! \brief The frame on screen and the master clock, as the page carries them:
+@@ -399,7 +404,11 @@ public:
+ 
+   //! \brief Asks the engine for a timed start, with the clock still stopped:
+   //! the request's number, which the answer carries (0: no page).
+-  uint32_t RequestStart(StartKind kind, uint64_t frame, int64_t gridNs = 0, int64_t periodNs = 0);
++  uint32_t RequestStart(StartKind kind,
++                        uint64_t frame,
++                        int64_t gridNs = 0,
++                        int64_t periodNs = 0,
++                        int64_t offsetNs = 0);
+ 
+ private:
+   template<typename F>
+@@ -456,13 +465,37 @@ bool EngineStreamOpen();
+ 
+ //! \brief An un-pause on the engine's device, asked with the clock still
+ //! stopped: the delay, in microseconds from now, until the clock should read
+-//! what it stopped at (the engine's first held frame is told then), the
+-//! engine replaying the sound already heard meanwhile. None where there is no
++//! what it stopped at (the engine's first held frame, the sample the pause
++//! stopped at, plays then; nothing is played again). None where there is no
+ //! engine stream or no answer: the clock then starts at once.
+ std::optional<double> TimedUnpause(int64_t gridNs,
+                                    int64_t periodNs,
+                                    const std::string& startPath = START_PATH);
+ 
++//! \brief A stream's timed start on the engine's device (a film's start, a seek,
++//! a saved spot), asked with the clock still stopped and nothing of the new
++//! content written: the delay, in microseconds from now, until the clock should
++//! read its start value. The engine plays the stream's first frame \p offsetNs
++//! after that instant (the carrier ahead of it), so the first sample's error is
++//! nothing and the player fills nothing (TakeTimedStart). The instant lies on
++//! the grid (\p gridNs, \p periodNs) when one is given. None where there is no
++//! engine stream or no answer: the player starts as it would.
++std::optional<double> TimedStart(int64_t gridNs,
++                                 int64_t periodNs,
++                                 int64_t offsetNs,
++                                 const std::string& startPath = START_PATH);
++
++//! \brief Once per timed start answered: the stream's first sample is on the
++//! clock by the engine's answer (ActiveAE's start takes no correction from it).
++bool TakeTimedStart();
++
++//! \brief A start from a saved spot with the audio on the engine's device: the
++//! lead-in configured (ms, the answer file's leadin_cfg_ms), the sound starting
++//! that much ahead of the spot. None where the device is not the engine's or
++//! the engine does no timed starts.
++std::optional<int> ResumeLeadInMs(const std::string& audioDevice,
++                                  const std::string& startPath = START_PATH);
++
+ //! \brief The display grid for a timed start, in CLOCK_MONOTONIC_RAW: the
+ //! instant at which the clock reading its start value puts the picture at phase
+ //! 0, from \p phaseUs, the phase a start now would have (CAMLGenlock::Phase, in
