@@ -20,3 +20,8 @@ through libCEC's client close), as Android's audio system does, one second at mo
 Once the channel is open (and at every restart of it, which an input change comes through) the
 audio system also asks the TV for its current latency over CEC (HDMI 2.0 Request Current Latency).
 It is a probe, only logged: whether this TV answers when asked is what it finds out.
+
+An audio system also reports its own volume and mute: Kodi's level goes to libCEC (a new
+SetAudioSystemStatus), which answers a source's or the TV's Give Audio Status with it and reports a
+change to the TV while the system audio mode is on. A source that forwards its volume keys
+to the audio system (a second box on the TV) then gets a level to show instead of "unknown".

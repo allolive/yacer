@@ -1,0 +1,110 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] PeripheralCecAdapter: an audio system hands Kodi's volume to libCEC
+
+For a client that is an audio system the volume and mute are Kodi's own, and libCEC now
+has a place for them (SetAudioSystemStatus): it answers the TV's and the sources' Give Audio
+Status with them and reports a change to the TV. Kodi's volume announcements mark the level
+dirty and the CEC thread, which already runs the volume and status work, hands it to libCEC
+once at start and after each change. Nothing for any other device type.
+
+Shared Kodi code is touched because the volume announcements and the CEC thread are in
+the CEC plugin; the Amlogic CEC code has no hook for them.
+
+---
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -34,6 +34,7 @@
+ #include "interfaces/legacy/configini.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdlib>
+ #include <mutex>
+ 
+@@ -302,6 +303,13 @@
+         m_cecAdapter->SetActiveSource();
+     }
+   }
++  else if (flag == ANNOUNCEMENT::Application &&
++           sender == CAnnouncementManager::ANNOUNCEMENT_SENDER && message == "OnVolumeChanged")
++  {
++    // an audio system's level is Kodi's: libCEC is told on the CEC thread, not on this one
++    if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++      m_audioSystemStatusDirty = true;
++  }
+   else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+            message == "OnStop")
+   {
+@@ -491,10 +499,14 @@
+ 
+   // an audio system is never the active source: for it this opens its audio return channel with the TV
+   if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++  {
+     m_cecAdapter->SetActiveSource();
++    m_audioSystemStatusDirty = true;
++  }
+ 
+   CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
+-      this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
++      this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player |
++                ANNOUNCEMENT::Application);
+ 
+   m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
+   m_queryThread->Create(false);
+@@ -508,6 +520,9 @@
+       ProcessAudioStatus();
+ 
+     if (!m_bStop)
++      ProcessAudioSystemStatus();
++
++    if (!m_bStop)
+       ProcessActivateSource();
+ 
+     if (!m_bStop)
+@@ -695,6 +710,19 @@
+   m_audioStatusWanted = std::max(m_audioStatusWanted, std::chrono::steady_clock::now());
+ }
+ 
++void CPeripheralCecAdapter::ProcessAudioSystemStatus(void)
++{
++  if (!m_audioSystemStatusDirty.exchange(false))
++    return;
++
++  // for an audio system the volume and mute are Kodi's: libCEC answers the TV's and the sources'
++  // <Give Audio Status> with them, and reports a change to the TV while the system audio mode is on
++  const auto appVolume = CServiceBroker::GetAppComponents().GetComponent<CApplicationVolumeHandling>();
++  const long percent = std::clamp(std::lround(appVolume->GetVolumePercent()), 0L, 100L);
++  m_cecAdapter->SetAudioSystemStatus(
++      static_cast<uint8_t>(percent | (appVolume->IsMuted() ? 0x80 : 0)));
++}
++
+ void CPeripheralCecAdapter::ProcessAudioStatus(void)
+ {
+   const auto now = std::chrono::steady_clock::now();
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -49,6 +49,7 @@
+ #include "threads/SystemClock.h"
+ #include "threads/Thread.h"
+ 
++#include <atomic>
+ #include <chrono>
+ #include <queue>
+ #include <vector>
+@@ -185,6 +186,7 @@
+    */
+   void CloseMutedVolumeBar(void);
+   void ProcessAudioStatus(void);
++  void ProcessAudioSystemStatus(void);
+ 
+   void PushCecKeypress(const CEC::cec_keypress& key);
+   void PushCecKeypress(const CecButtonPress& key);
+@@ -315,6 +317,8 @@
+   std::chrono::steady_clock::time_point m_ampVolumeSettled;
+   int m_iExitCode;
+   bool m_bIsMuted;
++  /* Kodi's volume changed since libCEC was last told what the audio system's level is */
++  std::atomic<bool> m_audioSystemStatusDirty{false};
+   bool m_bGoingToStandby;
+   bool m_bIsRunning;
+   bool m_bDeviceRemoved;

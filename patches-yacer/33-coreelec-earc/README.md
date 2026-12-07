@@ -13,6 +13,12 @@ Probe failures unpublish the receiver (05), and after a suspend the receiver att
 the cable again once hdmitx has reported it (06): the board has no hdmitx_5v pin whose
 pulse would do it.
 
+The receiver lists LPCM as 8 channels in the capabilities it hands to the TV (07); with
+2 listed, a source the TV decoded to 5.1 or 7.1 arrived as stereo.
+
+It also lists DTS and DTS-HD (08), for TVs that send them; the LG used for the measurements
+sends only Dolby formats over eARC.
+
 ## Known limitation
 
 The box cannot make the TV start eARC discovery: the TV drives the hot-plug line, the

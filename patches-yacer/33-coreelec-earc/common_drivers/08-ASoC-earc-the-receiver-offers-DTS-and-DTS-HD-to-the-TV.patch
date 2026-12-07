@@ -1,0 +1,45 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: earc: the receiver offers DTS and DTS-HD to the TV
+
+The capabilities the receiver hands to the TV listed LPCM, Dolby MAT, Dolby Digital Plus and
+Dolby Digital; the DTS descriptors were left as comments. A TV only sends the formats a sink
+lists, so a TV that can send DTS over eARC never would to this box. The two descriptors are now
+listed: DTS (44.1 and 48 kHz, 8 channels, up to 1536 kbit/s) and DTS-HD (44.1 to 192 kHz,
+8 channels, high resolution and master audio, which also carries DTS:X). The audio block length
+(0x2c to 0x32) and the structure's payload length (0x18 to 0x1e) grow by the 6 bytes.
+
+Measured with the TV used here (an LG): it sends only Dolby formats over eARC, so a DTS source
+arrives as silence whatever the box lists; this is for TVs that do send DTS.
+
+---
+--- a/sound/soc/amlogic/auge/earc.c
++++ b/sound/soc/amlogic/auge/earc.c
+@@ -62,13 +62,13 @@
+ u8 default_rx_cds[] = {
+ 	0x01,/* Capabilities Data Structure Version = 0x1 */
+ 	0x01,/* BLOCK_ID = 0x1, Selected CTA-861-G Descriptors */
+-	0x18,/* PAYLOAD_LENGTH */
++	0x1e,/* PAYLOAD_LENGTH */
+ 	/* Data Block Header Byte,
+ 	 * Tag Code bit 5-7 = 0x1,
+ 	 * Audio Data Block(include one or more Short Audio Descriptors)
+-	 * Length of following data block payload(in bytes) bit 0-4 = 0xc
++	 * Length of following data block payload(in bytes) bit 0-4 = 0x12
+ 	 */
+-	0x2c,
++	0x32,
+ 	/* L-PCM: 32k, 44.1k, 48k, 88.2k, 96k, 176.4k, 192k, 8 channel, 16 20 24 bit.
+ 	 * The TV sends the number of channels listed here and no more: with 2 here a
+ 	 * source decoded to 5.1 or 7.1 reached the box downmixed to stereo.
+@@ -77,9 +77,8 @@
+ 	0x67, 0x04, 0x03,/* MAT */
+ 	0x57, 0x04, 0x01,/* EAC3 */
+ 	0x15, 0x07, 0x50,/* AC3 */
+-	/* 0x3f, 0x06, 0xc0, DTS */
+-	/* 0x5f, 0x7e, 0x03, DTSHD */
+-	/* 0x5f, 0x7e, 0x01, DTSHD */
++	0x3f, 0x06, 0xc0,/* DTS: 44.1k, 48k, 8 channel, up to 1536 kbit/s */
++	0x5f, 0x7e, 0x03,/* DTS-HD: 44.1k to 192k, 8 channel, HRA and MA */
+ 	/* Data Block Header Byte,
+ 	 * Tag Code bit 5-7 = 0x4,
+ 	 * Speaker Allocation Data Block
