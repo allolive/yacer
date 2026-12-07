@@ -17,9 +17,11 @@ aml_chmap dies with the control; trigger only resets chmap_layout.
 The put handler rejects a missing substream/runtime, snapshots
 runtime->channels and derives the match from the loop index. The control
 now stays present after the first playback. Not exercised on hardware.
+diff --git a/sound/soc/amlogic/auge/tdm.c b/sound/soc/amlogic/auge/tdm.c
+index af866e9..d67a0e0 100644
 --- a/sound/soc/amlogic/auge/tdm.c
 +++ b/sound/soc/amlogic/auge/tdm.c
-@@ -1900,7 +1900,7 @@
+@@ -1912,7 +1912,7 @@ static int aml_dai_tdm_chmap_ctl_get(struct snd_kcontrol *kcontrol,
  	for (layout = 0; layout < ARRAY_SIZE(channel_allocations); layout++)
  	{
  		ch = &channel_allocations[layout];
@@ -28,7 +30,7 @@ now stays present after the first playback. Not exercised on hardware.
  			break;
  		ch = NULL;
  	}
-@@ -1922,8 +1922,18 @@
+@@ -1934,8 +1934,18 @@ static int aml_dai_tdm_chmap_ctl_put(struct snd_kcontrol *kcontrol,
  	unsigned int idx = snd_ctl_get_ioffidx(kcontrol, &ucontrol->id);
  	struct snd_pcm_substream *substream = snd_pcm_chmap_substream(info, idx);
  	struct aml_chmap *prtd = info->private_data;
@@ -49,7 +51,7 @@ now stays present after the first playback. Not exercised on hardware.
  
  	if (mutex_lock_interruptible(&prtd->chmap_lock))
  		return -EINTR;
-@@ -1933,38 +1943,43 @@
+@@ -1945,38 +1955,43 @@ static int aml_dai_tdm_chmap_ctl_put(struct snd_kcontrol *kcontrol,
  	{
  		struct channel_speaker_allocation *ch = &channel_allocations[layout];
  
@@ -108,7 +110,7 @@ now stays present after the first playback. Not exercised on hardware.
  static struct snd_kcontrol *aml_dai_tdm_chmap_kctrl_get(struct snd_pcm_substream *substream)
  {
  	int str;
-@@ -1981,6 +1996,21 @@
+@@ -1993,6 +2008,21 @@ static struct snd_kcontrol *aml_dai_tdm_chmap_kctrl_get(struct snd_pcm_substream
  	return NULL;
  }
  
@@ -130,7 +132,7 @@ now stays present after the first playback. Not exercised on hardware.
  static int aml_dai_tdm_prepare(struct snd_pcm_substream *substream,
  			       struct snd_soc_dai *cpu_dai)
  {
-@@ -2048,7 +2078,8 @@
+@@ -2060,7 +2090,8 @@ static int aml_dai_tdm_prepare(struct snd_pcm_substream *substream,
  				if ((info = snd_kcontrol_chip(kctl)) != NULL)
  				{
  					prtd = info->private_data;
@@ -140,7 +142,7 @@ now stays present after the first playback. Not exercised on hardware.
  				}
  			}
  
-@@ -2105,17 +2136,34 @@
+@@ -2117,17 +2148,34 @@ static int aml_dai_tdm_prepare(struct snd_pcm_substream *substream,
  			tdmout_get_frddr_type(bit_depth));
  		aml_frddr_select_dst(fr, dst);
  		// Alsa Channel Mapping API handling
@@ -175,7 +177,7 @@ now stays present after the first playback. Not exercised on hardware.
  			for (i = 0; i < kctl->count; i++)
  				kctl->vd[i].access |= SNDRV_CTL_ELEM_ACCESS_WRITE;
  
-@@ -2123,13 +2171,10 @@
+@@ -2135,13 +2183,10 @@ static int aml_dai_tdm_prepare(struct snd_pcm_substream *substream,
  			kctl->put = aml_dai_tdm_chmap_ctl_put;
  			kctl->tlv.c = aml_dai_tdm_chmap_ctl_tlv;
  
@@ -193,9 +195,9 @@ now stays present after the first playback. Not exercised on hardware.
  		}
  	out:
  		return ret;
-@@ -2315,10 +2360,7 @@
- 
+@@ -2328,10 +2373,7 @@ static int aml_soc_tdm_trigger(struct snd_soc_component *component,
  			aml_frddr_enable(p_tdm->fddr, false);
+ 			runtime->delay = 0;
  
 -			for (i = 0; i < 2; i++) {
 -				if (substream->pcm->card && substream->pcm->streams[i].chmap_kctl)
@@ -205,9 +207,11 @@ now stays present after the first playback. Not exercised on hardware.
  		} else {
  			bool toddr_stopped = false;
  
+diff --git a/sound/soc/amlogic/auge/tdm_hw.h b/sound/soc/amlogic/auge/tdm_hw.h
+index 9774066..85496a8 100644
 --- a/sound/soc/amlogic/auge/tdm_hw.h
 +++ b/sound/soc/amlogic/auge/tdm_hw.h
-@@ -70,9 +70,12 @@
+@@ -70,9 +70,12 @@ struct pcm_setting {
  	int ext_amp_ws_inv;
  };
  
