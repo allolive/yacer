@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:14:58 -0500
+Subject: [PATCH] PeripheralCecAdapter: the CEC device type is Automatic by
+ default
+
+A box whose eARC input is on takes the TV's sound over the TV's ARC port,
+and the TV only talks audio over CEC (System Audio Mode, ARC) to a device
+that says it is an audio system. Nothing on the board says at boot which
+HDMI port the cable is in, and the TV does not answer an audio system's own
+ARC request, so the port cannot be detected. What can be read is whether the
+board's eARC input is switched on, and it only works on an ARC port.
+
+The device type list gains Automatic, now the default: an audio system where
+the eARC input is on, a recording device elsewhere. A type the user already
+chose is kept, and Recording, Playback, Tuner and Audio System stay in the
+list for a manual choice.
+
+The Amlogic side is one helper in AMLUtils: the eARC receiver driver lists a
+device only when the input is on. Shared Kodi code is touched because the
+device type setting and its list live in the CEC plugin; the plugin gets one
+case and one guarded call, no other behaviour changes.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+ .../resource.language.en_gb/resources/strings.po |  7 ++++++-
+ system/peripherals.xml                           |  2 +-
+ .../peripherals/devices/PeripheralCecAdapter.cpp | 16 ++++++++++++++++
+ xbmc/utils/AMLUtils.cpp                          | 12 ++++++++++++
+ xbmc/utils/AMLUtils.h                            |  2 ++
+ 5 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+index 55fce31..4c95739 100644
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -20705,7 +20705,12 @@ msgctxt "#36063"
+ msgid "Audio System"
+ msgstr ""
+ 
+-#empty strings from id 36064 to 36095
++#: system/peripherals.xml
++msgctxt "#36064"
++msgid "Automatic"
++msgstr ""
++
++#empty strings from id 36065 to 36095
+ 
+ #. Label of setting "System / Display / Use system HDR/SDR brightness balance"
+ #: system/settings/settings.xml
+diff --git a/system/peripherals.xml b/system/peripherals.xml
+index c5033de..e121de9 100644
+--- a/system/peripherals.xml
++++ b/system/peripherals.xml
+@@ -32,7 +32,7 @@
+     <setting key="double_tap_timeout_ms" type="int" min="0" max="1000" step="50" value="0" label="36054" order="17" />
+     <setting key="button_repeat_rate_ms" type="int" min="0" max="250" step="10" value="0" label="36048" order="18" />
+     <setting key="button_release_delay_ms" type="int" min="0" max="500" step="50" value="0" label="36049" order="19" />
+-    <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053|36063" order="20" />
++    <setting key="device_type" type="enum" value="36064" label="36013" lvalues="36064|36051|36052|36053|36063" order="20" />
+     <setting key="appearance" type="addon" addontype="kodi.game.controller" value="game.controller.cec.adapter" configurable="0"/>
+ 
+     <setting key="device_name" type="string" value="CoreELEC" order="20" label="36059" />
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 8558080..3c548c8 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -32,6 +32,9 @@
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ #include "interfaces/legacy/configini.h"
++#if defined(HAS_LIBAMCODEC)
++#include "utils/AMLUtils.h"
++#endif
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -117,6 +120,7 @@ using namespace XBMCAddon;
+ #define LOCALISED_ID_PLAYBACK_DEVICE 36052
+ #define LOCALISED_ID_TUNER_DEVICE 36053
+ #define LOCALISED_ID_AUDIO_SYSTEM 36063
++#define LOCALISED_ID_AUTOMATIC 36064
+ #define LOCALISED_ID_ALWAYS 36055
+ #define LOCALISED_ID_UNLESS_PLAYING 36056
+ #define LOCALISED_ID_VOLUME_ALWAYS 20422
+@@ -1925,6 +1929,18 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+     case LOCALISED_ID_AUDIO_SYSTEM:
+       m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
+       break;
++    case LOCALISED_ID_AUTOMATIC:
++    {
++      // an audio system where the board's eARC input is on (it only works on the TV's ARC port),
++      // a recording device elsewhere
++      bool audioSystem = false;
++#if defined(HAS_LIBAMCODEC)
++      audioSystem = aml_earc_input_present();
++#endif
++      m_configuration.deviceTypes.Add(audioSystem ? CEC_DEVICE_TYPE_AUDIO_SYSTEM
++                                                  : CEC_DEVICE_TYPE_RECORDING_DEVICE);
++      break;
++    }
+     case LOCALISED_ID_RECORDING_DEVICE:
+     default:
+       m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_RECORDING_DEVICE);
+diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
+index dcfb9a7..46dbbb3 100644
+--- a/xbmc/utils/AMLUtils.cpp
++++ b/xbmc/utils/AMLUtils.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <fcntl.h>
++#include <filesystem>
+ #include <regex>
+ #include <string.h>
+ #include <sys/ioctl.h>
+@@ -238,6 +239,17 @@ bool aml_support_dolby_vision()
+   return (support_dv == 1);
+ }
+ 
++bool aml_earc_input_present()
++{
++  // the receiver driver ("EARC") lists a device only when the board's eARC input is switched on
++  std::error_code ec;
++  for (const auto& entry : std::filesystem::directory_iterator("/sys/bus/platform/drivers/EARC", ec))
++    if (entry.is_symlink(ec))
++      return true;
++
++  return false;
++}
++
+ bool aml_dolby_vision_enabled()
+ {
+   bool dv_user_enabled(!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISABLE));
+diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
+index 1ee495e..3af6608 100644
+--- a/xbmc/utils/AMLUtils.h
++++ b/xbmc/utils/AMLUtils.h
+@@ -67,6 +67,8 @@ bool aml_support_av1();
+ bool aml_support_avs2();
+ bool aml_support_avs3();
+ bool aml_support_dolby_vision();
++// the board's eARC input is switched on: its receiver driver has bound a device
++bool aml_earc_input_present();
+ bool aml_dolby_vision_enabled();
+ bool aml_convert_to_sdr(StreamHdrType hdrType);
+ bool aml_convert_to_hdr(StreamHdrType hdrType);
+-- 
+2.53.0
+

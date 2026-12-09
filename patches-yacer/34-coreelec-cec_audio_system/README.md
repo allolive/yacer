@@ -4,7 +4,7 @@ A TV talks audio over CEC (System Audio Mode, ARC and eARC requests) only to a
 device that says it is an audio system. The CEC client device mode in Kodi offers
 Recording, Playback and Tuner; this adds Audio System, so a box that takes the TV's
 eARC audio itself can present itself as the TV's sound system, as an AVR does.
-The default does not change.
+The device type default is Automatic: an audio system where the board's eARC input is on (it only works on the TV's ARC port, and nothing at boot says which port the cable is in), a recording device elsewhere. A type already chosen is kept.
 
 A TV that sends its sound to an audio system asks it over CEC whether it is on, which
 sound formats it takes, and to start the audio return channel. libCEC refused the last
