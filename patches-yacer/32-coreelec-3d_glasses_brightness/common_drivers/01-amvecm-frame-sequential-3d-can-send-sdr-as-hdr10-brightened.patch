@@ -2,14 +2,15 @@ From: allolive <160342668+allolive@users.noreply.github.com>
 Subject: [PATCH] amvecm: frame-sequential 3D can send SDR as HDR10, brightened
  and white balanced
 
-A parameter, fs3d_sdr_hdr ("white r g b", nits and thousandths; "0" off), in
+A parameter, fs3d_sdr_hdr ("white r g b [graphics]", nits and thousandths; "0" off), in
 force only for the emulation of the 3D mode it was written in, while the video
 is SDR and Dolby Vision is off: the output is forced to HDR10, which also
 converts MVC frames the follow-sink and follow-source policies leave as SDR,
 the video layer's SDR to HDR conversion gets one flat OOTF gain for the asked
 white and its 709 to 2020 matrix the three shares, its SDR is decoded with
-BT.1886's 2.4 instead of 2.2, the graphics layers are converted at the
-conversion's usual white instead of passing as they are, and the HDR infoframe
+BT.1886's 2.4 instead of 2.2, the graphics layers are converted instead of passing as they are, at the
+conversion's usual white or, with the optional fifth value, at that many nits of
+SDR white (one flat gain, as the video's), and the HDR infoframe
 states the white sent. Where SBTM supplies the matrix nothing is done.
 
 While it is in force the policy reads as forced; the HDMI driver is told to
@@ -187,7 +188,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
 +	if (fs3d_sdr_session != amvideo_fs3d_session())
 +		memset(&v, 0, sizeof(v));
 +	spin_unlock_irqrestore(&fs3d_sdr_lock, flags);
-+	return sprintf(buffer, "%u %u %u %u\n", v.white, v.gain[0], v.gain[1], v.gain[2]);
++	return sprintf(buffer, "%u %u %u %u %u\n", v.white, v.gain[0], v.gain[1], v.gain[2], v.gfx);
 +}
 +
 +static const struct kernel_param_ops fs3d_sdr_hdr_ops = {
@@ -195,7 +196,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
 +	.get = fs3d_sdr_hdr_get,
 +};
 +module_param_cb(fs3d_sdr_hdr, &fs3d_sdr_hdr_ops, NULL, 0644);
-+MODULE_PARM_DESC(fs3d_sdr_hdr, "SDR in frame-sequential 3D as HDR10: white nits, r g b thousandths; 0 off");
++MODULE_PARM_DESC(fs3d_sdr_hdr, "SDR in frame-sequential 3D as HDR10: white nits, r g b thousandths, graphics white nits (optional); 0 off");
 +
  int get_hdr_policy(void)
  {
@@ -310,7 +311,7 @@ diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enha
  #include "hdr/am_hdr_sbtm.h"
  #include "arch/vpp_s7d_sr_regs.h"
  
-@@ -4141,6 +4142,27 @@
+@@ -4141,6 +4142,44 @@
  				}
  			}
  		}
@@ -335,6 +336,23 @@ diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enha
 +						fs3d_sdr_hdr_eotf[i];
 +			}
 +		}
++		/*
++		 * frame-sequential 3D: the graphics' white brightened as the video's
++		 * is, one flat gain for the white asked for them; without one they keep
++		 * the standard conversion
++		 */
++		if ((module_sel == OSD1_HDR || module_sel == OSD2_HDR ||
++		     module_sel == OSD3_HDR) && (hdr_process_select & SDR_HDR) &&
++		    chip_cls_id != TV_CHIP && !gmt_mtx) {
++			struct fs3d_sdr_hdr fs3d;
++
++			if (fs3d_sdr_hdr_active(&fs3d) && fs3d.gfx) {
++				u32 ootf = fs3d_sdr_hdr_ootf(fs3d.gfx);
++
++				for (i = 0; i < HDR2_OOTF_LUT_SIZE; i++)
++					hdr_lut_param.ogain_lut[i] = ootf;
++			}
++		}
  		hdr_mtx_param.mtx_on = MTX_ON;
  		hdr_mtx_param.p_sel = hdr_process_select;
  	} else if (hdr_process_select & HLG_HDR ||
@@ -342,7 +360,7 @@ diff --git a/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h b/include/lin
 new file mode 100644
 --- /dev/null
 +++ b/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,133 @@
 +/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
 +/*
 + * Frame-sequential 3D: SDR sent as HDR10, brightened and white balanced by the
@@ -371,6 +389,7 @@ new file mode 100644
 +struct fs3d_sdr_hdr {
 +	u32 white;	/* nits of the strongest channel of SDR white; 0: off */
 +	u32 gain[3];	/* red, green, blue of BT.2020, in thousandths of white */
++	u32 gfx;	/* nits of the graphics' SDR white; 0: the conversion's standard */
 +};
 +
 +/*
@@ -390,22 +409,26 @@ new file mode 100644
 +}
 +
 +/*
-+ * "white red green blue", or "0" for off. False for anything else; the strongest
-+ * channel is the white itself, so no share is above 1000.
++ * "white red green blue [graphics]", or "0" for off. False for anything else; the
++ * strongest channel is the white itself, so no share is above 1000. The graphics'
++ * white is the nits their SDR white is sent at, brightened for the glasses as the
++ * video is; left out, it is the conversion's standard.
 + */
 +static inline bool fs3d_sdr_hdr_parse(const char *text, struct fs3d_sdr_hdr *out)
 +{
-+	struct fs3d_sdr_hdr v = { 0, { 0, 0, 0 } };
++	struct fs3d_sdr_hdr v = { 0, { 0, 0, 0 }, 0 };
 +	char rest = 0;
-+	int n = sscanf(text, "%u %u %u %u %c", &v.white, &v.gain[0], &v.gain[1],
-+		       &v.gain[2], &rest);
++	int n = sscanf(text, "%u %u %u %u %u %c", &v.white, &v.gain[0], &v.gain[1],
++		       &v.gain[2], &v.gfx, &rest);
 +	int i;
 +
 +	if (n == 1 && v.white == 0) {
 +		*out = v;
 +		return true;
 +	}
-+	if (n != 4 || v.white < 100 || v.white > 10000)
++	if ((n != 4 && n != 5) || v.white < 100 || v.white > 10000)
++		return false;
++	if (n == 5 && (v.gfx < 100 || v.gfx > 10000))
 +		return false;
 +	for (i = 0; i < 3; i++)
 +		if (v.gain[i] < 250 || v.gain[i] > FS3D_SDR_HDR_UNITY)

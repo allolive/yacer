@@ -35,6 +35,32 @@ TEST(Fs3dSdrHdr, TakesAWhiteWithItsSharesOrOff)
     EXPECT_FALSE(fs3d_sdr_hdr_parse(text, &v)) << text;
 }
 
+TEST(Fs3dSdrHdr, TakesAWhiteForTheGraphicsToo)
+{
+  fs3d_sdr_hdr v{};
+  ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000 1560\n", &v));
+  EXPECT_EQ(v.white, 1018U);
+  EXPECT_EQ(v.gfx, 1560U);
+  // left out, they keep the conversion's standard white
+  ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000\n", &v));
+  EXPECT_EQ(v.gfx, 0U);
+  for (const char* text : {"1018 965 878 1000 99", "1018 965 878 1000 10001", "1018 965 878 1000 0",
+                           "1018 965 878 1000 1560 7"})
+    EXPECT_FALSE(fs3d_sdr_hdr_parse(text, &v)) << text;
+}
+
+TEST(Fs3dSdrHdr, TheGraphicsGainIsTheFlatStepForTheirWhite)
+{
+  // the standard conversion's flat gain is 16: 312.5 nits of 10000 on 512
+  EXPECT_EQ(fs3d_sdr_hdr_ootf(313), 17U);
+  for (const u32 gfx : {313U, 625U, 1000U, 1560U, 3125U})
+  {
+    const u32 step = fs3d_sdr_hdr_ootf(gfx);
+    EXPECT_GE(step * 10000U, gfx * FS3D_SDR_HDR_OOTF_ONE);
+    EXPECT_LE(step, 4095U);
+  }
+}
+
 TEST(Fs3dSdrHdr, GivesTheAskedWhiteExactly)
 {
   for (const u32 white : {100U, 312U, 1018U, 1739U, 10000U})

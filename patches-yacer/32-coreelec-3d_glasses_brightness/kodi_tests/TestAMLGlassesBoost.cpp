@@ -127,7 +127,9 @@ TEST(AMLGlassesBoost, SdrWhiteIsItsHundredNitsTimesTheGain)
   EXPECT_EQ(sdr->white, 1018U);
   EXPECT_EQ(sdr->shares[0], 1000U);
   EXPECT_EQ(sdr->shares[2], 1000U);
-  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000");
+  // the graphics' white: the standard 312.5 nits times the same multiplier, under the same cap
+  EXPECT_EQ(sdr->gfxWhite, 1740U);
+  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000 1740");
   EXPECT_EQ(SdrHdrLine(std::nullopt), "0");
 }
 
@@ -164,6 +166,24 @@ TEST(AMLGlassesBoost, SdrIsLeftAloneWithoutTheSwitchAGainOrAPeak)
   EXPECT_FALSE(SdrHdr(1.0, 2485.0, {1.0, 1.0, 1.0}).has_value());
   EXPECT_FALSE(SdrHdr(10.0, 0.0, {1.0, 1.0, 1.0}).has_value());
   EXPECT_FALSE(SdrHdr(10.0, 120.0, {1.0, 1.0, 1.0}).has_value());
+}
+
+TEST(AMLGlassesBoost, TheGraphicsAreBrightenedByTheSameFactorUnderTheSameCap)
+{
+  // a modest gain: the factor itself
+  const auto low = SdrHdr(1.5, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(low.has_value());
+  EXPECT_EQ(low->gfxWhite, 469U);
+  EXPECT_EQ(SdrHdrLine(low), "150 1000 1000 1000 469");
+  // a large one: the sink's 70 % cap, as for the film
+  const auto high = SdrHdr(30.0, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(high.has_value());
+  EXPECT_EQ(high->gfxWhite, 1740U);
+  // never dimmer than the standard: nothing is asked where the factor is about 1
+  const auto flat = SdrHdr(1.002, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(flat.has_value());
+  EXPECT_EQ(flat->gfxWhite, 0U);
+  EXPECT_EQ(SdrHdrLine(flat).find(' ', 15), std::string::npos);
 }
 
 TEST(AMLGlassesBoost, TheHdrStaticMetadataStatesAPeak)

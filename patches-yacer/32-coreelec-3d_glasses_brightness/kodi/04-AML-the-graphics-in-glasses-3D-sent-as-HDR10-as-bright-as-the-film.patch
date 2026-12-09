@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 9 Dec 2026 02:00:00 -0500
+Subject: [PATCH] AML: the graphics in glasses 3D sent as HDR10 as bright as the
+ film
+
+SDR in glasses 3D goes out as HDR10 with its white at 100 nits times the
+boost, but the menus and the subtitles were converted at the video driver's
+standard white, 312.5 nits, and looked dimmer than the film once it was
+brightened more than about three times, though the glasses darken them just
+as much.
+
+The graphics' white is now the standard one times the same multiplier, under
+the same share of the sink's peak, and goes to the driver as a fifth value
+of fs3d_sdr_hdr ("white r g b graphics"). Left out where it would be the
+standard (a multiplier too near 1 to matter). The driver side is in this
+group's common_drivers patch 01.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+@@ -143,12 +143,17 @@
+   unsigned int white;
+   std::array<unsigned int, 3> shares;
+   double multiplier;
++  //! the nits the graphics' SDR white is sent at: the conversion's standard white times the same
++  //! multiplier, under the same cap; 0 where that is the standard (menus and subtitles unchanged)
++  unsigned int gfxWhite;
+ };
+ 
+ //! SDR's own white, and the share of the sink's peak no channel of SDR sent as
+ //! HDR goes past
+ constexpr double SDR_WHITE_NITS = 100.0;
+ constexpr double SDR_PEAK_SHARE = 0.7;
++//! the graphics' SDR white in the video driver's standard conversion: a flat gain of 16 on 512 of 10000 nits
++constexpr double SDR_GFX_WHITE_NITS = 312.5;
+ 
+ inline double SdrCapNits(double peakNits)
+ {
+@@ -176,6 +181,10 @@
+   for (int i = 0; i < 3; ++i)
+     out.shares[i] = static_cast<unsigned int>(std::lround(1000.0 * balance[i] / strongest));
+   out.multiplier = multiplier;
++  // the menus and subtitles are seen through the glasses as the film is: brightened by the same
++  // factor, under the same share of the sink's peak
++  const double gfx = std::min(SDR_GFX_WHITE_NITS * multiplier, SdrCapNits(peakNits));
++  out.gfxWhite = gfx > SDR_GFX_WHITE_NITS + 1.0 ? static_cast<unsigned int>(std::lround(gfx)) : 0U;
+   return out;
+ }
+ 
+@@ -184,8 +193,11 @@
+ {
+   if (!sdr)
+     return "0";
+-  return std::to_string(sdr->white) + " " + std::to_string(sdr->shares[0]) + " " +
+-         std::to_string(sdr->shares[1]) + " " + std::to_string(sdr->shares[2]);
++  std::string line = std::to_string(sdr->white) + " " + std::to_string(sdr->shares[0]) + " " +
++                     std::to_string(sdr->shares[1]) + " " + std::to_string(sdr->shares[2]);
++  if (sdr->gfxWhite)
++    line += " " + std::to_string(sdr->gfxWhite);
++  return line;
+ }
+ 
+ //! What the lenses' colour is made up with, as the glasses add-on writes it:
