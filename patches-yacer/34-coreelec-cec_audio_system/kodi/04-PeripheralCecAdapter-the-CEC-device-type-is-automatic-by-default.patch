@@ -16,8 +16,10 @@ the eARC input is on, a recording device elsewhere. A type the user already
 chose is kept, and Recording, Playback, Tuner and Audio System stay in the
 list for a manual choice.
 
-The Amlogic side is one helper in AMLUtils: the eARC receiver driver lists a
-device only when the input is on. Shared Kodi code is touched because the
+The Amlogic side is one helper in AMLUtils: the sound card lists the eARC
+receiver's capture device ("EARC/ARC", capture) only where the input is on; a
+device bound to the eARC driver is not the test, as it also binds on chips with
+only an eARC output. Shared Kodi code is touched because the
 device type setting and its list live in the CEC plugin; the plugin gets one
 case and one guarded call, no other behaviour changes.
 
@@ -30,39 +32,51 @@ Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
  xbmc/utils/AMLUtils.h                            |  2 ++
  5 files changed, 37 insertions(+), 2 deletions(-)
 
-diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
-index 55fce31..4c95739 100644
---- a/addons/resource.language.en_gb/resources/strings.po
-+++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -20705,7 +20705,12 @@ msgctxt "#36063"
- msgid "Audio System"
- msgstr ""
+diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
+--- a/xbmc/utils/AMLUtils.cpp
++++ b/xbmc/utils/AMLUtils.cpp
+@@ -7,6 +7,8 @@
+  */
  
--#empty strings from id 36064 to 36095
-+#: system/peripherals.xml
-+msgctxt "#36064"
-+msgid "Automatic"
-+msgstr ""
+ #include <fcntl.h>
++#include <filesystem>
++#include <fstream>
+ #include <regex>
+ #include <string.h>
+ #include <sys/ioctl.h>
+@@ -291,6 +293,19 @@
+   return (support_dv == 1);
+ }
+ 
++bool aml_earc_input_present()
++{
++  // The eARC receiver's capture device exists only where the board's eARC input is switched
++  // on: the sound card lists it as "EARC/ARC" with a capture stream. The driver's own device
++  // is not the test: it also binds on chips with only an eARC output.
++  std::ifstream pcms("/proc/asound/pcm");
++  for (std::string line; std::getline(pcms, line);)
++    if (line.find("EARC") != std::string::npos && line.find("capture") != std::string::npos)
++      return true;
 +
-+#empty strings from id 36065 to 36095
- 
- #. Label of setting "System / Display / Use system HDR/SDR brightness balance"
- #: system/settings/settings.xml
-diff --git a/system/peripherals.xml b/system/peripherals.xml
-index c5033de..e121de9 100644
---- a/system/peripherals.xml
-+++ b/system/peripherals.xml
-@@ -32,7 +32,7 @@
-     <setting key="double_tap_timeout_ms" type="int" min="0" max="1000" step="50" value="0" label="36054" order="17" />
-     <setting key="button_repeat_rate_ms" type="int" min="0" max="250" step="10" value="0" label="36048" order="18" />
-     <setting key="button_release_delay_ms" type="int" min="0" max="500" step="50" value="0" label="36049" order="19" />
--    <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053|36063" order="20" />
-+    <setting key="device_type" type="enum" value="36064" label="36013" lvalues="36064|36051|36052|36053|36063" order="20" />
-     <setting key="appearance" type="addon" addontype="kodi.game.controller" value="game.controller.cec.adapter" configurable="0"/>
- 
-     <setting key="device_name" type="string" value="CoreELEC" order="20" label="36059" />
++  return false;
++}
++
+ bool aml_dolby_vision_enabled()
+ {
+   bool dv_user_enabled(!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISABLE));
+diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
+--- a/xbmc/utils/AMLUtils.h
++++ b/xbmc/utils/AMLUtils.h
+@@ -75,6 +75,8 @@
+ bool aml_support_avs2();
+ bool aml_support_avs3();
+ bool aml_support_dolby_vision();
++// the board's eARC input is switched on: the sound card has the eARC receiver's capture device
++bool aml_earc_input_present();
+ bool aml_dolby_vision_enabled();
+ bool aml_convert_to_sdr(StreamHdrType hdrType);
+ bool aml_convert_to_hdr(StreamHdrType hdrType);
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index 8558080..3c548c8 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 @@ -32,6 +32,9 @@
@@ -75,7 +89,7 @@ index 8558080..3c548c8 100644
  
  #include <algorithm>
  #include <cmath>
-@@ -117,6 +120,7 @@ using namespace XBMCAddon;
+@@ -117,6 +120,7 @@
  #define LOCALISED_ID_PLAYBACK_DEVICE 36052
  #define LOCALISED_ID_TUNER_DEVICE 36053
  #define LOCALISED_ID_AUDIO_SYSTEM 36063
@@ -83,7 +97,7 @@ index 8558080..3c548c8 100644
  #define LOCALISED_ID_ALWAYS 36055
  #define LOCALISED_ID_UNLESS_PLAYING 36056
  #define LOCALISED_ID_VOLUME_ALWAYS 20422
-@@ -1925,6 +1929,18 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+@@ -1925,6 +1929,18 @@
      case LOCALISED_ID_AUDIO_SYSTEM:
        m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
        break;
@@ -102,49 +116,32 @@ index 8558080..3c548c8 100644
      case LOCALISED_ID_RECORDING_DEVICE:
      default:
        m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_RECORDING_DEVICE);
-diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
-index dcfb9a7..46dbbb3 100644
---- a/xbmc/utils/AMLUtils.cpp
-+++ b/xbmc/utils/AMLUtils.cpp
-@@ -7,6 +7,7 @@
-  */
+diff --git a/system/peripherals.xml b/system/peripherals.xml
+--- a/system/peripherals.xml
++++ b/system/peripherals.xml
+@@ -32,7 +32,7 @@
+     <setting key="double_tap_timeout_ms" type="int" min="0" max="1000" step="50" value="0" label="36054" order="17" />
+     <setting key="button_repeat_rate_ms" type="int" min="0" max="250" step="10" value="0" label="36048" order="18" />
+     <setting key="button_release_delay_ms" type="int" min="0" max="500" step="50" value="0" label="36049" order="19" />
+-    <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053|36063" order="20" />
++    <setting key="device_type" type="enum" value="36064" label="36013" lvalues="36064|36051|36052|36053|36063" order="20" />
+     <setting key="appearance" type="addon" addontype="kodi.game.controller" value="game.controller.cec.adapter" configurable="0"/>
  
- #include <fcntl.h>
-+#include <filesystem>
- #include <regex>
- #include <string.h>
- #include <sys/ioctl.h>
-@@ -238,6 +239,17 @@ bool aml_support_dolby_vision()
-   return (support_dv == 1);
- }
+     <setting key="device_name" type="string" value="CoreELEC" order="20" label="36059" />
+diff --git a/addons/resource.language.en_gb/resources/strings.po b/addons/resource.language.en_gb/resources/strings.po
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -20705,7 +20705,12 @@
+ msgid "Audio System"
+ msgstr ""
  
-+bool aml_earc_input_present()
-+{
-+  // the receiver driver ("EARC") lists a device only when the board's eARC input is switched on
-+  std::error_code ec;
-+  for (const auto& entry : std::filesystem::directory_iterator("/sys/bus/platform/drivers/EARC", ec))
-+    if (entry.is_symlink(ec))
-+      return true;
+-#empty strings from id 36064 to 36095
++#: system/peripherals.xml
++msgctxt "#36064"
++msgid "Automatic"
++msgstr ""
 +
-+  return false;
-+}
-+
- bool aml_dolby_vision_enabled()
- {
-   bool dv_user_enabled(!CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(CSettings::SETTING_COREELEC_AMLOGIC_DV_DISABLE));
-diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
-index 1ee495e..3af6608 100644
---- a/xbmc/utils/AMLUtils.h
-+++ b/xbmc/utils/AMLUtils.h
-@@ -67,6 +67,8 @@ bool aml_support_av1();
- bool aml_support_avs2();
- bool aml_support_avs3();
- bool aml_support_dolby_vision();
-+// the board's eARC input is switched on: its receiver driver has bound a device
-+bool aml_earc_input_present();
- bool aml_dolby_vision_enabled();
- bool aml_convert_to_sdr(StreamHdrType hdrType);
- bool aml_convert_to_hdr(StreamHdrType hdrType);
--- 
-2.53.0
-
++#empty strings from id 36065 to 36095
+ 
+ #. Label of setting "System / Display / Use system HDR/SDR brightness balance"
+ #: system/settings/settings.xml
