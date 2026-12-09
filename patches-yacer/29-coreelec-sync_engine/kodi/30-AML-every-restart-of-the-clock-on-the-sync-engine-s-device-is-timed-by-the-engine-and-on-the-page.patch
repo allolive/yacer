@@ -1,0 +1,371 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] AML: every restart of the clock on the sync engine's device is timed by
+ the engine and on the page
+
+The engine learns of a restart of the player's clock it was not asked to
+time from the page only, after the fact. On the box (overnight test
+12-09) it released its held sound on such a restart 198 times, 0.0 to
+1.1 ms after the clock had moved; an un-pause it was asked to time it
+answers on the display's grid, 10 ms ahead (44 of 44).
+
+And the page carried the clock's stop and restart only through the AML
+codec's SetSpeed, on the video thread, and through the pictures. With
+the decoder giving no picture (TV off: "CAMLCodec::GetPicture: no
+progress for 5001ms", 07:12:34 and 07:26:22), the restart never reached
+the page; the engine's hold kept 20.7 s of sound Kodi had already
+played, the audio 1 s behind every second for 18 to 22 s.
+
+The clock now says both itself:
+- before it restarts from a stop, it asks the platform how long until it
+  reads where it stopped (CDVDClock::SetPlatformHooks, a restart timer),
+  with the clock still stopped and outside its lock, and starts on that
+  instant. The AML codec asks the engine as an un-pause does (29_15's
+  request, on the display's grid), unless the player already asked for
+  this restart (an un-pause, a stream's start, a buffering hold's end:
+  AMLSyncEngine::TakeRestartAsked, forgotten when the clock stops again);
+- after every stop, restart or new setting of it, it tells a listener,
+  outside its lock: the AML codec writes the clock as it stands, its
+  CLOCK_MONOTONIC_RAW stamp and its speed (0 while stopped) to the page
+  at once (CPageWriter::ClockMoved, the clock fields only, no new
+  generation), whatever the decoder does.
+
+The codec's SetSpeed now publishes the clock's own state too: a stream
+player set going while the clock is still stopped (the caching of a film
+opened while another played) said speed 1 and the engine released its
+hold on a restart that had not happened.
+
+CDVDClock::Pause sets the speed outside the clock's lock now, so a timed
+restart never waits with it held; the hooks' lock is taken before the
+clock's, never after.
+
+Shared code: CDVDClock, the one place every stop and restart of the
+player's clock goes through (the player restarts it in a dozen places);
+two generic hooks, no AML logic. The AML codec sets them and clears them
+with its other hooks (29_27).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDClock.cpp b/xbmc/cores/VideoPlayer/DVDClock.cpp
+index 6495fef..c7e0ebf 100644
+--- a/xbmc/cores/VideoPlayer/DVDClock.cpp
++++ b/xbmc/cores/VideoPlayer/DVDClock.cpp
+@@ -93,22 +93,33 @@ double CDVDClock::GetVsyncAdjust()
+ 
+ void CDVDClock::Pause(bool pause)
+ {
+-  std::unique_lock lock(m_critSection);
+-
+-  if (pause && !m_paused)
++  // the speed is set outside the clock's lock: a restart may be timed by the platform
++  std::optional<int> speed;
+   {
+-    if (!m_pauseClock)
+-      m_speedAfterPause = m_systemFrequency * DVD_PLAYSPEED_NORMAL / m_systemUsed;
+-    else
+-      m_speedAfterPause = DVD_PLAYSPEED_PAUSE;
+-
+-    SetSpeed(DVD_PLAYSPEED_PAUSE);
+-    m_paused = true;
++    std::unique_lock lock(m_critSection);
++
++    if (pause && !m_paused)
++    {
++      if (!m_pauseClock)
++        m_speedAfterPause = m_systemFrequency * DVD_PLAYSPEED_NORMAL / m_systemUsed;
++      else
++        m_speedAfterPause = DVD_PLAYSPEED_PAUSE;
++
++      speed = DVD_PLAYSPEED_PAUSE;
++    }
++    else if (!pause && m_paused)
++    {
++      m_paused = false;
++      speed = m_speedAfterPause;
++    }
+   }
+-  else if (!pause && m_paused)
++  if (!speed)
++    return;
++  SetSpeed(*speed);
++  if (pause)
+   {
+-    m_paused = false;
+-    SetSpeed(m_speedAfterPause);
++    std::unique_lock lock(m_critSection);
++    m_paused = true;
+   }
+ }
+ 
+@@ -129,6 +140,28 @@ void CDVDClock::Advance(double time)
+ }
+ 
+ void CDVDClock::SetSpeed(int iSpeed)
++{
++  {
++    std::unique_lock hooks(m_hookSection);
++    // A restart of the stopped clock the platform times (its output says when the
++    // sound goes on): asked with the clock still stopped, held while it is asked
++    std::optional<double> restartIn;
++    if (iSpeed != DVD_PLAYSPEED_PAUSE && m_restartTimer)
++    {
++      bool stopped = false;
++      {
++        std::unique_lock lock(m_critSection);
++        stopped = !m_paused && m_pauseClock;
++      }
++      if (stopped)
++        restartIn = m_restartTimer();
++    }
++    SetSpeedAt(iSpeed, restartIn);
++  }
++  Changed();
++}
++
++void CDVDClock::SetSpeedAt(int iSpeed, std::optional<double> restartIn)
+ {
+   // this will sometimes be a little bit of due to rounding errors, ie clock might jump a bit when changing speed
+   std::unique_lock lock(m_critSection);
+@@ -152,7 +185,12 @@ void CDVDClock::SetSpeed(int iSpeed)
+   current = m_videoRefClock->GetTime();
+   if (m_pauseClock)
+   {
+-    m_startClock += current - m_pauseClock;
++    // timed: the clock reads where it stopped that long from now
++    const int64_t in =
++        restartIn && *restartIn > 0
++            ? static_cast<int64_t>(*restartIn * m_systemFrequency / DVD_TIME_BASE)
++            : 0;
++    m_startClock += current + in - m_pauseClock;
+     m_pauseClock = 0;
+   }
+ 
+@@ -224,6 +262,22 @@ void CDVDClock::Discontinuity(double clock, double absolute)
+   m_bReset = false;
+   m_systemAdjust = 0;
+   m_speedAdjust = 0;
++  lock.unlock();
++  Changed();
++}
++
++void CDVDClock::SetPlatformHooks(RestartTimer timer, ChangeListener listener)
++{
++  std::unique_lock hooks(m_hookSection);
++  m_restartTimer = std::move(timer);
++  m_changeListener = std::move(listener);
++}
++
++void CDVDClock::Changed()
++{
++  std::unique_lock hooks(m_hookSection);
++  if (m_changeListener)
++    m_changeListener();
+ }
+ 
+ void CDVDClock::SetMaxSpeedAdjust(double speed)
+diff --git a/xbmc/cores/VideoPlayer/DVDClock.h b/xbmc/cores/VideoPlayer/DVDClock.h
+index 773e2c3..c0dcf5a 100644
+--- a/xbmc/cores/VideoPlayer/DVDClock.h
++++ b/xbmc/cores/VideoPlayer/DVDClock.h
+@@ -10,7 +10,9 @@
+ 
+ #include "threads/CriticalSection.h"
+ 
++#include <functional>
+ #include <memory>
++#include <optional>
+ #include <stdint.h>
+ 
+ class CVideoReferenceClock;
+@@ -57,7 +59,18 @@ public:
+   bool IsPaused() const;
+   void Advance(double time);
+ 
++  //! A platform that times the restart of a stopped clock: how long from now, in
++  //! microseconds, until the clock reads where it stopped (none: at once). Asked by
++  //! the thread restarting the clock, with it still stopped, outside its lock.
++  using RestartTimer = std::function<std::optional<double>()>;
++  //! Told after the clock stops, restarts or is set again, outside its lock.
++  using ChangeListener = std::function<void()>;
++  void SetPlatformHooks(RestartTimer timer, ChangeListener listener);
++
+ protected:
++  void SetSpeedAt(int iSpeed, std::optional<double> restartIn);
++  void Changed();
++
+   double SystemToAbsolute(int64_t system) const;
+   int64_t AbsoluteToSystem(double absolute) const;
+   double SystemToPlaying(int64_t system);
+@@ -84,4 +97,9 @@ protected:
+ 
+   double m_maxspeedadjust;
+   CCriticalSection m_speedsection;
++
++  // taken before m_critSection, never after it
++  CCriticalSection m_hookSection;
++  RestartTimer m_restartTimer;
++  ChangeListener m_changeListener;
+ };
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 2dc2cd4..292dffe 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2443,6 +2443,40 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);
+         return true;
+       });
++  // Every restart of the stopped clock on the engine's device is timed by the
++  // engine: one the player asked for itself (an un-pause, a stream's start, a
++  // buffering hold's end) asks nothing more; any other (a hold for the display, a
++  // caching end at a start not timed, a lost display) asks as an un-pause does.
++  // And the clock's own stops, restarts and settings go on the page as they
++  // happen, a picture or not (the decoder may give none: TV off).
++  if (m_clock)
++    m_clock->SetPlatformHooks(
++        [this]() -> std::optional<double>
++        {
++          if (AMLSyncEngine::TakeRestartAsked())
++            return std::nullopt;
++          const auto in = m_processInfo.GetTimedResume();
++          AMLSyncEngine::TakeRestartAsked();
++          if (in)
++            CLog::Log(LOGDEBUG, "CAMLCodec: the clock's restart timed by the engine: in {:.3f} ms",
++                      *in / 1000.0);
++          return in;
++        },
++        [clock = m_clock]
++        {
++          const double nsPerTick = 1e9 / static_cast<double>(CurrentHostFrequency());
++          const bool stopped = clock->IsPaused();
++          const int64_t before = CurrentHostCounter();
++          const double clockUs = clock->GetClock();
++          const int64_t after = CurrentHostCounter();
++          AMLSyncEngine::ClockState(stopped);
++          AMLSyncEngine::CPageWriter::GetInstance().ClockMoved(
++              std::llround(clockUs),
++              std::llround(
++                  (static_cast<double>(before) + static_cast<double>(after - before) / 2.0) *
++                  nsPerTick),
++              stopped ? 0.0 : clock->GetClockSpeed());
++        });
+   // and a start from a saved spot there begins its sound a lead-in ahead of it
+   m_processInfo.SetResumeLeadIn(
+       []
+@@ -2501,6 +2535,8 @@ CAMLCodec::~CAMLCodec()
+                                m_processInfo.SetResumeLeadIn(nullptr);
+                                m_processInfo.SetGridResume(nullptr);
+                                AMLSyncEngine::SetClockPlacer(nullptr);
++                               if (m_clock)
++                                 m_clock->SetPlatformHooks(nullptr, nullptr);
+                              }))
+     CLog::Log(LOGDEBUG, "CAMLCodec: closed after its successor took the player's hooks over: "
+                         "they stay the successor's");
+@@ -4011,7 +4047,9 @@ void CAMLCodec::SetSpeed(int speed)
+         std::llround(clockUs),
+         std::llround((static_cast<double>(before) + static_cast<double>(after - before) / 2.0) *
+                      nsPerTick),
+-        speed == DVD_PLAYSPEED_PAUSE ? 0.0 : clock->GetClockSpeed());
++        // the clock's own state: a stream player set going while the clock is still
++        // stopped (the caching of a film opened while another played) is no restart
++        speed == DVD_PLAYSPEED_PAUSE || clock->IsPaused() ? 0.0 : clock->GetClockSpeed());
+   }
+   else
+     AMLSyncEngine::CPageWriter::GetInstance().NewGeneration();
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index eb60e47..69df243 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -627,6 +627,15 @@ void CPageWriter::ClockChanged(int64_t clockUs, int64_t clockRawNs, double clock
+   });
+ }
+ 
++void CPageWriter::ClockMoved(int64_t clockUs, int64_t clockRawNs, double clockSpeed)
++{
++  Write([clockUs, clockRawNs, clockSpeed](Page& p) {
++    p.clock_us = clockUs;
++    p.clock_raw_ns = clockRawNs;
++    p.clock_speed = clockSpeed;
++  });
++}
++
+ void CPageWriter::SetSession(bool active)
+ {
+   Write([active](Page& p) { p.session_active = active ? 1 : 0; });
+@@ -768,6 +777,8 @@ namespace
+ std::atomic<bool> engineStreamOpen{false};
+ std::atomic<bool> timedStartArmed{false};
+ std::atomic<bool> selfTimedArmed{false};
++std::atomic<bool> restartAsked{false};
++std::atomic<bool> clockStopped{false};
+ std::mutex placerLock;
+ ClockPlacer clockPlacer;
+ } // namespace
+@@ -819,6 +830,8 @@ std::optional<double> TimedUnpause(int64_t gridNs, int64_t periodNs, const std::
+   // the stop frame is the engine's own: it soft-held there
+   const uint32_t seq =
+       CPageWriter::GetInstance().RequestStart(START_UNPAUSE, 0, gridNs, periodNs);
++  if (seq)
++    restartAsked.store(true);
+   const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
+   if (!a)
+   {
+@@ -860,6 +873,7 @@ std::optional<double> TimedStart(int64_t gridNs,
+     CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: the player page is not open");
+     return std::nullopt;
+   }
++  restartAsked.store(true);
+   const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
+   if (!a)
+   {
+@@ -914,6 +928,19 @@ void StartsFlushed()
+   selfTimedArmed.store(false);
+ }
+ 
++bool TakeRestartAsked()
++{
++  return restartAsked.exchange(false);
++}
++
++void ClockState(bool stopped)
++{
++  if (stopped && !clockStopped.exchange(true))
++    restartAsked.store(false);
++  else if (!stopped)
++    clockStopped.store(false);
++}
++
+ std::optional<int> ResumeLeadInMs(const std::string& audioDevice, const std::string& startPath)
+ {
+   if (!IsEngineDevice(audioDevice))
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index e0613a6..e0b3127 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -391,6 +391,11 @@ public:
+   //! engine stops the sound where the clock stopped. The frame fields and the
+   //! publish count are left as the last frame set them.
+   void ClockChanged(int64_t clockUs, int64_t clockRawNs, double clockSpeed);
++  //! \brief The clock as it stands after any stop, restart or new setting of it,
++  //! told by the clock itself (CDVDClock's change listener): the clock fields
++  //! only, published at once, no new generation. A restart is on the page even
++  //! when no picture comes to publish it with.
++  void ClockMoved(int64_t clockUs, int64_t clockRawNs, double clockSpeed);
+   void SetSession(bool active);
+   //! \brief A new display mode is a new generation too.
+   void SetDisplayMode(uint32_t mode);
+@@ -507,6 +512,14 @@ bool PlaceClock(double errorMs);
+ //! comes after it (no arming outlives it).
+ void StartsFlushed();
+ 
++//! \brief Once per restart of the stopped clock: whether the player already asked
++//! the engine for it (an un-pause, a stream's start, a buffering hold's end), so
++//! the clock's own restart asks nothing more. The clock stopping forgets it:
++//! ClockState, told each change of the clock, \p stopped as it stands now (a
++//! new setting of a clock already stopped is no stop).
++bool TakeRestartAsked();
++void ClockState(bool stopped);
++
+ //! \brief A start from a saved spot with the audio on the engine's device: the
+ //! lead-in configured (ms, the answer file's leadin_cfg_ms), the sound starting
+ //! that much ahead of the spot. None where the device is not the engine's or

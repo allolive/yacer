@@ -113,7 +113,8 @@ TEST(HookOwnerSeam, TheAmlCodecClaimsAndReleases)
   ASSERT_NE(release, std::string::npos);
   for (const char* hook : {"SetPresentationPhase(nullptr)", "SetTimedResume(nullptr)",
                            "SetTimedStart(nullptr)", "SetResumeLeadIn(nullptr)",
-                           "SetGridResume(nullptr)", "SetClockPlacer(nullptr)"})
+                           "SetGridResume(nullptr)", "SetClockPlacer(nullptr)",
+                           "SetPlatformHooks(nullptr, nullptr)"})
   {
     const size_t at = src.find(hook, dtor);
     ASSERT_NE(at, std::string::npos) << hook;

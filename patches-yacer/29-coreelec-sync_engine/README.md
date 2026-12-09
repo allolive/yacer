@@ -177,6 +177,12 @@ only what the engine cannot learn from the stream itself:
   skipped. A flush ends any arming.
 - **29** a start that is not timed says why (the player's reasons while the
   platform times starts, CProcessInfo::HasTimedStart; the AML side's).
+- **30** every restart of the clock on the engine's device is timed by the
+  engine and on the page: the clock asks the platform before it restarts from a
+  stop (an un-pause request, unless the player asked for that restart already)
+  and tells every stop, restart and setting to a listener that writes the
+  clock to the page at once, a picture or not. Shared code: two generic hooks
+  in CDVDClock, the one place every restart goes through.
 
 What the engine side provides: the "Audio Codec" control on the YSE card, and
 `/run/yse/renderer` (`magic 0x31525359 "YSR1"`, `proto 1`, `generation`,

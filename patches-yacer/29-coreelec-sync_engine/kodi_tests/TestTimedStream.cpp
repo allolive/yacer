@@ -250,6 +250,52 @@ TEST_F(TimedStream, ThePlacementGoesToThePlacer)
   EXPECT_FALSE(PlaceClock(5.0));
 }
 
+// 29_30: a restart the player asked the engine for (an un-pause, a stream's start) is not asked
+// again by the clock's own restart; one it did not ask for is; the clock stopping forgets an
+// asking, a new setting of a clock already stopped does not
+TEST_F(TimedStream, TheClocksRestartAsksOnlyWhenThePlayerDidNot)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0, 20);
+  SetEngineStreamOpen(true);
+  ClockState(false);
+  TakeRestartAsked();
+  ClockState(true); // a stop
+  EXPECT_FALSE(TakeRestartAsked());
+  EXPECT_FALSE(TimedUnpause(0, 0, m_start)); // asked, no answer
+  ClockState(true); // set again while stopped: no new stop
+  EXPECT_TRUE(TakeRestartAsked());
+  EXPECT_FALSE(TakeRestartAsked()); // once
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  ClockState(false); // runs: still asked for the next restart
+  ClockState(true);  // stops again: forgotten
+  EXPECT_FALSE(TakeRestartAsked());
+  // nothing asked where no stream is open on the engine's device
+  SetEngineStreamOpen(false);
+  EXPECT_FALSE(TimedUnpause(0, 0, m_start));
+  EXPECT_FALSE(TakeRestartAsked());
+  ClockState(false);
+}
+
+// 29_30: the clock as the clock itself tells it, on the page at once, with no new generation
+TEST_F(TimedStream, TheClocksOwnChangeIsOnThePage)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  const auto before = CPageWriter::GetInstance().Read();
+  ASSERT_TRUE(before);
+  CPageWriter::GetInstance().ClockMoved(12'345'678, 987'654'321, 0.0);
+  auto p = CPageWriter::GetInstance().Read();
+  EXPECT_EQ(p->clock_us, 12'345'678);
+  EXPECT_EQ(p->clock_raw_ns, 987'654'321);
+  EXPECT_EQ(p->clock_speed, 0.0);
+  EXPECT_EQ(p->gen, before->gen);
+  CPageWriter::GetInstance().ClockMoved(12'345'678, 997'654'321, 1.0);
+  p = CPageWriter::GetInstance().Read();
+  EXPECT_EQ(p->clock_raw_ns, 997'654'321);
+  EXPECT_EQ(p->clock_speed, 1.0);
+  EXPECT_EQ(p->gen, before->gen);
+}
+
 // The saved spot's lead-in: the engine's configured one, on its device only
 TEST_F(TimedStream, ALeadInOnTheEnginesDeviceOnly)
 {
@@ -446,4 +492,45 @@ TEST(TimedStreamSeam, TheAmlCodecPlacesTheClock)
   const std::string ws = Read("xbmc/windowing/amlogic/WinSystemAmlogic.cpp");
   const std::string listener = Between(ws, "CProcessInfo::SetAudioFlushListener(", "});");
   EXPECT_NE(listener.find("AMLSyncEngine::StartsFlushed();"), std::string::npos);
+}
+
+// 29_30: the clock asks the platform before a restart of its stopped self, outside its lock,
+// and tells every stop, restart and setting after it, outside its lock too; the AML codec
+// times the restart as an un-pause unless the player asked already, publishes the clock's own
+// state, and clears both with its other hooks
+TEST(TimedStreamSeam, EveryRestartOfTheClockIsTimedAndPublished)
+{
+  const std::string clock = Read("xbmc/cores/VideoPlayer/DVDClock.cpp");
+  const std::string setSpeed = Between(clock, "void CDVDClock::SetSpeed(int iSpeed)", "\n}\n");
+  ASSERT_FALSE(setSpeed.empty());
+  const size_t hooks = setSpeed.find("std::unique_lock hooks(m_hookSection);");
+  const size_t asked = setSpeed.find("restartIn = m_restartTimer();");
+  const size_t set = setSpeed.find("SetSpeedAt(iSpeed, restartIn);");
+  const size_t told = setSpeed.find("Changed();");
+  for (size_t at : {hooks, asked, set, told})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(hooks, asked);
+  EXPECT_LT(asked, set);
+  EXPECT_LT(set, told);
+  EXPECT_NE(clock.find("m_startClock += current + in - m_pauseClock;"), std::string::npos);
+  const std::string disc = Between(clock, "void CDVDClock::Discontinuity(double clock, double absolute)", "\n}\n");
+  EXPECT_LT(disc.find("lock.unlock();"), disc.find("Changed();"));
+  // Pause sets the speed outside the clock's lock
+  const std::string pause = Between(clock, "void CDVDClock::Pause(bool pause)", "\nbool CDVDClock::IsPaused");
+  EXPECT_GT(pause.find("SetSpeed(*speed);"), pause.find("\n  }\n  if (!speed)"));
+
+  const std::string codec = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
+  const std::string reg = Between(codec, "m_clock->SetPlatformHooks(\n", "});\n  // and a start");
+  ASSERT_FALSE(reg.empty());
+  const size_t skip = reg.find("if (AMLSyncEngine::TakeRestartAsked())");
+  const size_t ask = reg.find("const auto in = m_processInfo.GetTimedResume();");
+  ASSERT_NE(skip, std::string::npos);
+  ASSERT_NE(ask, std::string::npos);
+  EXPECT_LT(skip, ask);
+  EXPECT_NE(reg.find("AMLSyncEngine::ClockState(stopped);"), std::string::npos);
+  EXPECT_NE(reg.find("ClockMoved("), std::string::npos);
+  EXPECT_NE(reg.find("stopped ? 0.0 : clock->GetClockSpeed()"), std::string::npos);
+  EXPECT_NE(codec.find("m_clock->SetPlatformHooks(nullptr, nullptr);"), std::string::npos);
+  EXPECT_NE(codec.find("speed == DVD_PLAYSPEED_PAUSE || clock->IsPaused() ? 0.0 : clock->GetClockSpeed());"),
+            std::string::npos);
 }
