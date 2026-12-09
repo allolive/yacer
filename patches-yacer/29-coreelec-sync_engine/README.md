@@ -183,6 +183,11 @@ only what the engine cannot learn from the stream itself:
   and tells every stop, restart and setting to a listener that writes the
   clock to the page at once, a picture or not. Shared code: two generic hooks
   in CDVDClock, the one place every restart goes through.
+- **31** a Virtual Sound toggle while paused gives the un-pause its timed
+  start: a sink opening on the engine's device under a paused film (the stream
+  made again for the other mode) puts the film back on its own time with an
+  accurate seek, so the audio is decoded again from the stop and the un-pause
+  is 24's SPOT; nothing filled, nothing skipped.
 
 What the engine side provides: the "Audio Codec" control on the YSE card, and
 `/run/yse/renderer` (`magic 0x31525359 "YSR1"`, `proto 1`, `generation`,

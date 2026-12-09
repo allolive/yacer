@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] AML: a Virtual Sound toggle while paused gives the un-pause its timed
+ start
+
+Virtual Sound on or off while a film is paused makes the audio player's
+stream again for the other output mode (or ActiveAE reopens the sink for
+the new capabilities, 29_20/29_21), and what the old stream held is
+gone: the new one starts from audio decoded after it, past where the
+clock stopped. The un-pause then asked the engine to resume a held
+stream it no longer had ("the clock reaches the stop in -0.3 ms") and
+ActiveAE started the new stream from its first sample, filling its
+error with silence or skipping it. On the box (overnight test 12-09) 31
+un-pauses after such a toggle were corrected by 15 to 650 ms.
+
+A sink opening on the engine's device under a paused film now puts the
+film back on its own time while it is still paused: an accurate seek to
+the time on screen (TMSG_MEDIA_SEEK_TIME, as Kodi does for an audio
+stream switch). The audio is decoded again from the stop, and the
+un-pause is the stream's timed start (29_24's seek while paused: a SPOT
+asked at the un-pause, the clock on its answer): the sound from the
+stop, nothing filled, nothing skipped, the picture at the frame it
+shows.
+
+The ALSA sink already tells AMLSyncEngine when a stream opens on the
+engine's device (SetEngineStreamOpen); the windowing system listens
+there (AMLSyncEngine::SetSinkOpenListener) and decides on Kodi's player
+state. No shared code.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 69df243..0fd5e5f 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -779,6 +779,8 @@ std::atomic<bool> timedStartArmed{false};
+ std::atomic<bool> selfTimedArmed{false};
+ std::atomic<bool> restartAsked{false};
+ std::atomic<bool> clockStopped{false};
++std::mutex sinkOpenLock;
++SinkOpenListener sinkOpenListener;
+ std::mutex placerLock;
+ ClockPlacer clockPlacer;
+ } // namespace
+@@ -805,6 +807,17 @@ std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
+ void SetEngineStreamOpen(bool open)
+ {
+   engineStreamOpen.store(open);
++  if (!open)
++    return;
++  std::unique_lock lock(sinkOpenLock);
++  if (sinkOpenListener)
++    sinkOpenListener();
++}
++
++void SetSinkOpenListener(SinkOpenListener listener)
++{
++  std::unique_lock lock(sinkOpenLock);
++  sinkOpenListener = std::move(listener);
+ }
+ 
+ bool EngineStreamOpen()
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index e0b3127..094916f 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -469,6 +469,12 @@ std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
+ void SetEngineStreamOpen(bool open);
+ bool EngineStreamOpen();
+ 
++//! \brief Told each time a sink opens on the engine's device (SetEngineStreamOpen
++//! true), on the thread opening it: the windowing system's check for a film it
++//! opened under while paused (nullptr clears).
++using SinkOpenListener = std::function<void()>;
++void SetSinkOpenListener(SinkOpenListener listener);
++
+ //! \brief An un-pause on the engine's device, asked with the clock still
+ //! stopped: the delay, in microseconds from now, until the clock should read
+ //! what it stopped at (the engine's first held frame, the sample the pause
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 5cfac76..bb377e2 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -18,6 +18,7 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "interfaces/AnnouncementManager.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "cores/RetroPlayer/process/amlogic/RPProcessInfoAmlogic.h"
+ #include "cores/RetroPlayer/rendering/VideoRenderers/RPRendererOpenGLES.h"
+ #include "cores/DataCacheCore.h"
+@@ -604,6 +605,28 @@ bool CWinSystemAmlogic::InitWindowSystem()
+           AMLSyncEngine::CPageWriter::GetInstance().Flushed();
+           AMLSyncEngine::StartsFlushed();
+         });
++  // A sink opening on the engine's device under a paused film (Virtual Sound on or
++  // off: the audio player's stream made again for the other output mode, or the
++  // sink reopened for the capabilities) starts the stream from audio decoded after
++  // what the old one held, past where the clock stopped: the un-pause then began
++  // its sound late, filled with silence (or skipped, before it). The film is put
++  // back on its own time while still paused, as Kodi does for an audio stream
++  // switch: an accurate seek, so the un-pause is the stream's timed start
++  // (29_24), its sound from the stop.
++  AMLSyncEngine::SetSinkOpenListener(
++      []
++      {
++        const auto& components = CServiceBroker::GetAppComponents();
++        const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++        if (!appPlayer || !appPlayer->IsPlaying() || !appPlayer->IsPaused())
++          return;
++        const int64_t at = appPlayer->GetTime();
++        CLog::Log(LOGDEBUG,
++                  "CWinSystemAmlogic: a sink opened on the sync engine's device under a paused "
++                  "film: its sound goes back on the film's time, {} ms",
++                  at);
++        CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_SEEK_TIME, at);
++      });
+ 
+   RefreshDisplayCapabilities();
+ 
+@@ -694,6 +717,7 @@ bool CWinSystemAmlogic::DestroyWindowSystem()
+   if (auto announcements = CServiceBroker::GetAnnouncementManager())
+     announcements->RemoveAnnouncer(this);
+   CProcessInfo::SetAudioFlushListener(nullptr);
++  AMLSyncEngine::SetSinkOpenListener(nullptr);
+   AMLSyncEngine::CPageWriter::GetInstance().SetSession(false);
+   return true;
+ }

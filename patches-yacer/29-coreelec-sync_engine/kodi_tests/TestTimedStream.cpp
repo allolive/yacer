@@ -534,3 +534,47 @@ TEST(TimedStreamSeam, EveryRestartOfTheClockIsTimedAndPublished)
   EXPECT_NE(codec.find("speed == DVD_PLAYSPEED_PAUSE || clock->IsPaused() ? 0.0 : clock->GetClockSpeed());"),
             std::string::npos);
 }
+
+// 29_31: a sink opening on the engine's device is told to the listener, once per open, on the
+// opening thread; a close tells nothing; cleared, nothing is told
+TEST(SinkOpen, EveryOpenOnTheEnginesDeviceIsTold)
+{
+  int told = 0;
+  SetSinkOpenListener([&told] { ++told; });
+  SetEngineStreamOpen(true);
+  EXPECT_EQ(told, 1);
+  EXPECT_TRUE(EngineStreamOpen());
+  SetEngineStreamOpen(false);
+  EXPECT_EQ(told, 1);
+  SetEngineStreamOpen(true);
+  EXPECT_EQ(told, 2);
+  SetSinkOpenListener(nullptr);
+  SetEngineStreamOpen(true);
+  EXPECT_EQ(told, 2);
+  SetEngineStreamOpen(false);
+}
+
+// 29_31: the windowing system puts a paused film back on its own time when a sink opens on the
+// engine's device under it (an accurate seek, posted), and only then; it clears the listener
+// when it goes
+TEST(TimedStreamSeam, ASinkOpenedUnderAPausedFilmGoesBackOnItsTime)
+{
+  const std::string ws = Read("xbmc/windowing/amlogic/WinSystemAmlogic.cpp");
+  const std::string listener = Between(ws, "AMLSyncEngine::SetSinkOpenListener(\n", "});");
+  ASSERT_FALSE(listener.empty());
+  const size_t paused =
+      listener.find("if (!appPlayer || !appPlayer->IsPlaying() || !appPlayer->IsPaused())");
+  const size_t time = listener.find("const int64_t at = appPlayer->GetTime();");
+  const size_t seek = listener.find("PostMsg(TMSG_MEDIA_SEEK_TIME, at);");
+  for (size_t at : {paused, time, seek})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(paused, time);
+  EXPECT_LT(time, seek);
+  EXPECT_NE(ws.find("AMLSyncEngine::SetSinkOpenListener(nullptr);"), std::string::npos);
+  // the sink tells the engine's device's opens where it marks the stream open
+  const std::string sink = Read("xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp");
+  EXPECT_NE(sink.find("AMLSyncEngine::SetEngineStreamOpen(true);"), std::string::npos);
+  // and the un-pause after a seek while paused is the stream's timed start
+  const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  EXPECT_NE(player.find("m_timedStartOnUnpause = true;"), std::string::npos);
+}
