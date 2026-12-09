@@ -13,11 +13,12 @@ there). The answer, if the TV gives one, is seen in the log as the frame it
 is; nothing acts on it. It is a probe: whether this TV reports its latency
 when asked is not known.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
-@@ -162,7 +162,16 @@
+@@ -174,7 +174,16 @@
  bool CCECAudioSystem::InitiateArc(void)
  {
    SetArcActive(false);

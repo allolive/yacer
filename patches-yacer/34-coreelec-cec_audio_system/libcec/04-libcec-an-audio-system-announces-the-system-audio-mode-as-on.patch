@@ -13,11 +13,12 @@ carried audio at once.
 The announcement now states "on", which is what it means, and the device still counts the mode as
 on only once the frame went out.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
-@@ -139,7 +139,8 @@
+@@ -140,7 +140,8 @@
    }
    /* the mode is on only once it has been announced: a transmit that failed is tried again at the next
       question, and the state never claims a mode nobody heard */

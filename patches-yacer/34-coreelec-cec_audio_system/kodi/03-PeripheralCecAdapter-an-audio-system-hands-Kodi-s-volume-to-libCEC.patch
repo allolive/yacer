@@ -10,6 +10,7 @@ once at start and after each change. Nothing for any other device type.
 Shared Kodi code is touched because the volume announcements and the CEC thread are in
 the CEC plugin; the Amlogic CEC code has no hook for them.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
@@ -21,7 +22,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
  #include <cstdlib>
  #include <mutex>
  
-@@ -302,6 +303,13 @@
+@@ -305,6 +306,13 @@
          m_cecAdapter->SetActiveSource();
      }
    }
@@ -35,7 +36,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
    else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
             message == "OnStop")
    {
-@@ -491,10 +499,14 @@
+@@ -494,10 +502,14 @@
  
    // an audio system is never the active source: for it this opens its audio return channel with the TV
    if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
@@ -51,7 +52,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
  
    m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
    m_queryThread->Create(false);
-@@ -508,6 +520,9 @@
+@@ -511,6 +523,9 @@
        ProcessAudioStatus();
  
      if (!m_bStop)
@@ -61,7 +62,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
        ProcessActivateSource();
  
      if (!m_bStop)
-@@ -695,6 +710,19 @@
+@@ -698,6 +713,19 @@
    m_audioStatusWanted = std::max(m_audioStatusWanted, std::chrono::steady_clock::now());
  }
  

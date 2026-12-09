@@ -7,15 +7,20 @@ a reboot the TV kept an audio return channel open to a device that no longer too
 For a client that is an audio system, libCEC now maps SetActiveSource (once Kodi's CEC
 client is up, and on wake) to opening that channel, and SetInactiveView (on sleep) to
 ending it. Reboot and shutdown end it from libCEC's own client close.
+On wake it is asked for once: the queued activation Kodi makes for a device
+that was the active source is not queued for an audio system, where it would
+restart the channel a second time.
 
 Shared Kodi code is touched because the sleep and wake announcements and the client
 start are handled in the CEC plugin; the Amlogic CEC code has no hook for them. Three
 guarded calls through libCEC's public API, nothing for any other device type.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-@@ -212,6 +212,9 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -279,6 +279,9 @@
        std::unique_lock lock(m_critSection);
        m_bGoingToStandby = true;
      }
@@ -25,16 +30,22 @@ diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripheral
      UnregisterDevice();
    }
    else if (flag == ANNOUNCEMENT::System && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
-@@ -228,6 +231,8 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -293,8 +296,13 @@
+         bActivate = m_bActiveSourceBeforeStandby;
+         m_bActiveSourceBeforeStandby = false;
        }
-       if (bActivate)
+-      if (bActivate)
++      // an audio system opens its channel once, below: the queued ActivateSource() would restart it
++      // a second time (libCEC maps both to opening the channel), so it is not queued for one
++      const bool bAudioSystem = m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
++      if (bActivate && !bAudioSystem)
          ActivateSource();
-+      if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++      if (bAudioSystem)
 +        m_cecAdapter->SetActiveSource();
      }
    }
    else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
-@@ -484,6 +489,10 @@ void CPeripheralCecAdapter::Process(void)
+@@ -484,6 +492,10 @@
        RequestAmpAudioStatus();
    }
  

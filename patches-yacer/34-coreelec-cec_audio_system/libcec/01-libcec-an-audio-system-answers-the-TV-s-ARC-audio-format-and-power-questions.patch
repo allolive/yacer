@@ -8,21 +8,24 @@ a few things over CEC: whether it is on, which sound formats it takes (Request
 Short Audio Descriptors), the system audio mode, and to start the audio return
 channel (Request ARC Initiation). libCEC answered "standby" to the first
 (the LG handler reports every device the TV is not showing as standby, which is
-right for a playback device and wrong for the sound system), sent its own
-"unknown" value as the audio mode, and refused the other two as unknown
-opcodes. The TV gave up after a few seconds, went back to its own speakers and
+right for a playback device and wrong for the sound system), had no audio mode
+to give (it kept its own "unknown" value, which is not a mode that may go on the
+bus), and refused the other two as unknown opcodes. The TV gave up after a few seconds, went back to its own speakers and
 asked again every fourteen seconds, each time restarting the audio path of the
 playing source.
 
 For a device libCEC runs as an audio system (CEC_DEVICE_TYPE_AUDIO_SYSTEM):
 
- - Give Device Power Status is answered "on", also by the LG handler, and so are its
-   vendor power commands (SimpLink init, power on, power status), which otherwise answer
-   standby or "in transition" as for a source the TV is switching to;
- - the system audio mode is never "unknown" on the bus: an audio system that is on and
-   answering is amplifying, so a mode nobody has set is turned on and announced once to
-   everyone when the TV first asks (the mode counts as on once the announcement was sent), as an amplifier does when it comes on, and the TV then
-   hands it the sound without being told to. A mode the TV has turned off stays off;
+ - Give Device Power Status is answered "on", also by the LG handler, and so
+   are its vendor power commands (SimpLink init, power on, power status), which
+   otherwise answer standby or "in transition" as for a source the TV is
+   switching to;
+ - the system audio mode is never "unknown" on the bus: an audio system that is
+   on and answering is amplifying, so a mode nobody has set is turned on and
+   announced once to everyone when the TV first asks (the mode counts as on once
+   the announcement was sent), as an amplifier does when it comes on, and the
+   TV then hands it the sound without being told to. A mode the TV has turned
+   off stays off;
  - Request ARC Initiation is answered with Initiate ARC and Request ARC Termination
    with Terminate ARC. Initiate ARC and Terminate ARC go from the audio system to the TV,
    so an audio system that receives them refuses them; Report ARC Initiated / Terminated
@@ -33,7 +36,9 @@ For a device libCEC runs as an audio system (CEC_DEVICE_TYPE_AUDIO_SYSTEM):
    second at most for the TV's report; going down (SetInactiveView) and on client close
    (reboot, shutdown, Kodi stopping, before the link is torn down) it ends the channel
    if it is open. No retry, never from the processor thread, which is what receives the
-   answer. A TV that does not answer leaves things as they were;
+   answer. A TV that does not answer leaves an open that was not reported
+   not open, and after an end the state is inactive whether or not the TV
+   reported;
  - Request Short Audio Descriptors is answered from the formats the platform
    reports. libCEC holds no list of its own: an adapter may now say which short
    audio descriptors its device takes (IAdapterCommunication::GetShortAudioDescriptors,
@@ -51,6 +56,7 @@ For a device libCEC runs as an audio system (CEC_DEVICE_TYPE_AUDIO_SYSTEM):
 This is the exchange the Linux CEC follower implements for an audio system. Any
 other device type still refuses these opcodes as before.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
  src/libcec/CECClient.cpp                           |  36 +++++++
  src/libcec/CECClient.h                             |   2 +-
@@ -59,12 +65,12 @@ other device type still refuses these opcodes as before.
  .../adapter/AOCEC/AOCECAdapterCommunication.cpp    |  74 +++++++++++++++
  .../adapter/AOCEC/AOCECAdapterCommunication.h      |   1 +
  src/libcec/adapter/AdapterCommunication.h          |  10 ++
- src/libcec/devices/CECAudioSystem.cpp              |  84 ++++++++++++++++-
- src/libcec/devices/CECAudioSystem.h                |  13 +++
+ src/libcec/devices/CECAudioSystem.cpp              |  99 +++++++++++++++++++-
+ src/libcec/devices/CECAudioSystem.h                |  14 +++
  src/libcec/implementations/CECCommandHandler.cpp   | 105 +++++++++++++++++++++
  src/libcec/implementations/CECCommandHandler.h     |   6 ++
  src/libcec/implementations/SLCommandHandler.cpp    |  38 +++++++-
- 12 files changed, 369 insertions(+), 6 deletions(-)
+ 12 files changed, 384 insertions(+), 6 deletions(-)
 
 diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
 index a31b0dd..f765b20 100644
@@ -301,7 +307,7 @@ index 4aedf38..00e7058 100644
       * @brief Checks whether a logical address is supported by the adapter.
       * @param address The address to check.
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
-index 267d15c..ff9f30b 100644
+index 267d15c..b7ceeb9 100644
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
 @@ -33,6 +33,7 @@
@@ -312,17 +318,18 @@ index 267d15c..ff9f30b 100644
  #include "CECAudioSystem.h"
  
  #include "CECProcessor.h"
-@@ -49,7 +50,8 @@ CCECAudioSystem::CCECAudioSystem(CCECProcessor *processor, cec_logical_address a
+@@ -49,7 +50,9 @@ CCECAudioSystem::CCECAudioSystem(CCECProcessor *processor, cec_logical_address a
      CCECBusDevice(processor, address, iPhysicalAddress),
      m_iLastAudioStatusUpdate(0),
      m_systemAudioModeStatus(CEC_SYSTEM_AUDIO_STATUS_UNKNOWN),
 -    m_audioStatus(CEC_AUDIO_VOLUME_STATUS_UNKNOWN)
 +    m_audioStatus(CEC_AUDIO_VOLUME_STATUS_UNKNOWN),
-+    m_arcActive(false)
++    m_arcActive(false),
++    m_arcReports(0)
  {
    m_type = CEC_DEVICE_TYPE_AUDIO_SYSTEM;
  }
-@@ -105,12 +107,92 @@ bool CCECAudioSystem::TransmitSetSystemAudioMode(cec_logical_address dest, bool
+@@ -105,12 +108,106 @@ bool CCECAudioSystem::TransmitSetSystemAudioMode(cec_logical_address dest, bool
    return m_handler->TransmitSetSystemAudioMode(m_iLogicalAddress, dest, state, bIsReply);
  }
  
@@ -351,6 +358,7 @@ index 267d15c..ff9f30b 100644
 +{
 +  CLockObject lock(m_mutex);
 +  m_arcActive = bActive;
++  ++m_arcReports;
 +}
 +
 +bool CCECAudioSystem::IsArcActive(void)
@@ -361,21 +369,31 @@ index 267d15c..ff9f30b 100644
 +
 +/* The audio system tells the TV (Initiate ARC / Terminate ARC) and the TV reports (Report ARC Initiated /
 +   Terminated), as in the CEC audio return channel exchange of an audio system. A TV that never answers
-+   leaves the state as it was: no retry, one second at most. */
++   leaves the state as it was: no retry, one second at most. The wait is for a report that arrives after
++   the command went out, so it needs no state set beforehand that the TV has not confirmed. */
 +#define CEC_ARC_REPLY_WAIT_MS 1000
 +bool CCECAudioSystem::TransmitArc(cec_opcode opcode, bool bExpectActive)
 +{
++  uint32_t iReports;
++  {
++    CLockObject lock(m_mutex);
++    iReports = m_arcReports;
++  }
++
 +  if (!m_handler->TransmitArcCommand(m_iLogicalAddress, CECDEVICE_TV, opcode))
 +    return false;
 +
 +  const int64_t iUntil = GetTimeMs() + CEC_ARC_REPLY_WAIT_MS;
-+  while (GetTimeMs() < iUntil)
++  do
 +  {
-+    if (IsArcActive() == bExpectActive)
-+      return true;
++    {
++      CLockObject lock(m_mutex);
++      if (m_arcReports != iReports)
++        return m_arcActive == bExpectActive;
++    }
 +    usleep(20000);
-+  }
-+  return IsArcActive() == bExpectActive;
++  } while (GetTimeMs() < iUntil);
++  return false;
 +}
 +
 +bool CCECAudioSystem::InitiateArc(void)
@@ -390,8 +408,11 @@ index 267d15c..ff9f30b 100644
 +     a previous run (bForce), and no second is wasted on a TV that does not answer */
 +  if (!bForce && !IsArcActive())
 +    return true;
-+  SetArcActive(true);
-+  return TransmitArc(CEC_OPCODE_END_ARC, false);
++  const bool bEnded = TransmitArc(CEC_OPCODE_END_ARC, false);
++  /* the channel is ended from this side whether or not the TV answered: the state never stays "active"
++     after a terminate, and a TV that did not answer is not waited for again */
++  SetArcActive(false);
++  return bEnded;
 +}
 +
 +/* Coming up (start, wake): whatever the TV believes from before is ended, then the channel is opened
@@ -416,7 +437,7 @@ index 267d15c..ff9f30b 100644
    }
  
 diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSystem.h
-index 7e77f24..b2cf1c3 100644
+index 7e77f24..bc81d93 100644
 --- a/src/libcec/devices/CECAudioSystem.h
 +++ b/src/libcec/devices/CECAudioSystem.h
 @@ -47,6 +47,16 @@ namespace CEC
@@ -436,11 +457,12 @@ index 7e77f24..b2cf1c3 100644
      bool TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply);
  
      uint8_t VolumeUp(const cec_logical_address source, bool bSendRelease = true);
-@@ -65,5 +75,8 @@ namespace CEC
+@@ -65,5 +75,9 @@ namespace CEC
      int64_t                 m_iLastAudioStatusUpdate;
      uint8_t                 m_systemAudioModeStatus;
      uint8_t                 m_audioStatus;
 +    bool                    m_arcActive;
++    uint32_t                m_arcReports; /* counts every SetArcActive, to tell a report from none */
 +
 +    bool TransmitArc(cec_opcode opcode, bool bExpectActive);
    };

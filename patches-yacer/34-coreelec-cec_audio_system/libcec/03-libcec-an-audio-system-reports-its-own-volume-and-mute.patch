@@ -14,26 +14,33 @@ Status> answers, and a change is reported to the TV (<Report Audio Status>) whil
 audio mode is on. A volume above 100 is cut to 100 so it can never read as the unknown
 value. It returns false, and does nothing, when libCEC runs no audio system.
 
+The method is declared last in ICECAdapter, after every existing virtual function,
+so the order of the interface's virtual table is unchanged and clients built
+against earlier headers keep working.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/include/cec.h b/include/cec.h
 --- a/include/cec.h
 +++ b/include/cec.h
-@@ -461,6 +461,15 @@
-     virtual uint8_t AudioStatus(void) = 0;
- 
-     /*!
+@@ -501,6 +501,17 @@
+      * @return True when the command was acked, false otherwise.
+      */
+     virtual bool SendPlay(cec_logical_address iDestination, cec_play_mode mode) = 0;
++
++    /*!
 +     * @brief Tell the audio system that libCEC runs what its own volume and mute are. It is what the audio
 +     *        system answers to <Give Audio Status> and, when the status changes while the system audio mode
 +     *        is on, reports to the TV. Not for a device that is not an audio system.
++     *        Declared last so that the order of the virtual functions of the interface, and with it the
++     *        binary interface of existing clients, is the one of earlier releases.
 +     * @param status The volume (0 to 100) in bits 0 to 6 and the mute state in bit 7.
 +     * @return True when libCEC runs an audio system and took the status.
 +     */
 +    virtual bool SetAudioSystemStatus(uint8_t status) = 0;
-+
-+    /*!
-      * @brief Try to find all connected CEC adapters.
-      * @param deviceList The vector to store device descriptors in.
-      * @param iBufSize The size of the deviceList buffer.
+   };
+ };
+ 
 diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
 --- a/src/libcec/CECClient.cpp
 +++ b/src/libcec/CECClient.cpp
@@ -66,7 +73,7 @@ diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
-@@ -70,6 +70,25 @@
+@@ -71,6 +71,25 @@
    return false;
  }
  
