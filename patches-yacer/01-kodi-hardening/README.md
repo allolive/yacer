@@ -13,5 +13,6 @@ its PTS, and that leaves the DTS out of some PES, keeps its timestamps: a
 DTS that is only the PTS copied is replaced by the stream's own run rather
 than read as a jump. An audio sink that failed to open is opened again at
 the next configuration rather than taken as open in the format it had
-before, and a resampler that could not be set up is never called. No
+before, a resampler that could not be set up is never called, and the
+engine's delay counts encoded frames only for a sink that has them. No
 Amlogic in any of it, so it is all upstreamable.
