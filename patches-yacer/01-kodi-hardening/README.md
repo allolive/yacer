@@ -11,5 +11,7 @@ silence. An add-on can set a class attribute of its own subclass of a
 Kodi class, as any Python class allows. A broadcast whose video DTS lag
 its PTS, and that leaves the DTS out of some PES, keeps its timestamps: a
 DTS that is only the PTS copied is replaced by the stream's own run rather
-than read as a jump. No
+than read as a jump. An audio sink that failed to open is opened again at
+the next configuration rather than taken as open in the format it had
+before. No
 Amlogic in any of it, so it is all upstreamable.

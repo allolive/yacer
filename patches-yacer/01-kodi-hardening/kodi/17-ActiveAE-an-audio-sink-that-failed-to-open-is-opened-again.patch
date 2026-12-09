@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:00:00 -0500
+Subject: [PATCH] ActiveAE: a sink that failed to open is opened again at the
+ next configuration
+
+Configure only opens the sink when the request differs from both the
+format the sink is in and the request made before. A request is recorded
+before the sink is asked to open, and a failed opening changes neither, so
+the next configuration asking for the same format again finds it equal to
+the previous request, skips the sink and builds the streams on the format
+of the sink opened before the failure.
+
+Seen with a sink thread that stopped answering: an AC3 passthrough opening
+had left the sink format at two raw channels (S16, IEC packed); a PCM
+stream then failed to open the sink twice (no answer within 5 s), the
+error-state retry asked for the same PCM format, skipped the sink and
+reported the engine configured. The next stream was converted to the
+passthrough sink's raw layout, which has no ffmpeg channels: swresample
+refused it ("ochl channel layout \"\" is invalid") and Kodi crashed on the
+resampler it had not made.
+
+A failed opening now forgets the device, as UnconfigureSink already does
+so that the next configure opens the sink: the next configuration opens it
+again, and fails again before touching any stream while the sink does not
+answer.
+
+Shared ActiveAE code: the failure and the fix are not Amlogic-specific.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 6b4d419..4e33a8d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1970,6 +1970,12 @@ bool CActiveAE::InitSink()
+       reply->Release();
+       CLog::Log(LOGERROR, "ActiveAE::{} - returned error", __FUNCTION__);
+       m_extError = true;
++      // Nothing is open for the request, and nothing has changed the format the sink was opened
++      // in before. Left as they are, the next configuration asking for the same request takes the
++      // sink as opened for it and builds the streams on that older format - one a passthrough
++      // opening leaves with raw channels no PCM stream can be converted to. Open it again then,
++      // as after an unconfigure.
++      m_currDevice = "";
+       return false;
+     }
+     SinkReply *data;
+@@ -2000,6 +2006,8 @@ bool CActiveAE::InitSink()
+     invalidFormat.m_dataFormat = AE_FMT_INVALID;
+     m_stats.SetCurrentSinkFormat(invalidFormat);
+     m_extError = true;
++    // nothing is open for the request either: as above
++    m_currDevice = "";
+     return false;
+   }
+ 
