@@ -65,7 +65,7 @@ TEST(Fs3dSdrHdr, GivesTheAskedWhiteExactly)
 {
   for (const u32 white : {100U, 312U, 1018U, 1739U, 10000U})
   {
-    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}};
+    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}, 0};
     for (int row = 0; row < 3; ++row)
       EXPECT_NEAR(Nits(v, row), white, white * 0.003 + 1.0) << white << " " << row;
   }
@@ -77,7 +77,7 @@ TEST(Fs3dSdrHdr, TheOotfStepIsNeverBelowTheWhiteAndItsMatrixNeverGrows)
   {
     EXPECT_GE(fs3d_sdr_hdr_ootf(white) * 10000U, white * FS3D_SDR_HDR_OOTF_ONE);
     EXPECT_LE(fs3d_sdr_hdr_ootf(white), 4095U);
-    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}};
+    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}, 0};
     int m[9];
     fs3d_sdr_hdr_matrix(&v, TO2020, m);
     for (int i = 0; i < 9; ++i)
@@ -87,7 +87,7 @@ TEST(Fs3dSdrHdr, TheOotfStepIsNeverBelowTheWhiteAndItsMatrixNeverGrows)
 
 TEST(Fs3dSdrHdr, SharesScaleTheBt2020Rows)
 {
-  const fs3d_sdr_hdr v{1018, {950, 870, 1000}};
+  const fs3d_sdr_hdr v{1018, {950, 870, 1000}, 0};
   EXPECT_NEAR(Nits(v, 0), 1018 * 0.95, 4.0);
   EXPECT_NEAR(Nits(v, 1), 1018 * 0.87, 4.0);
   EXPECT_NEAR(Nits(v, 2), 1018, 4.0);
