@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 14:00:00 -0500
+Subject: [PATCH] AMLUtils: aml_earc_input_present takes the PCM file path, for
+ tests
+
+aml_earc_input_present() reads /proc/asound/pcm, which a host test cannot
+provide. The path is now an argument that defaults to the real file, so the
+one caller does not change and a test can point the function at a file it
+wrote. The function does what it did.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+ xbmc/utils/AMLUtils.cpp | 4 ++--
+ xbmc/utils/AMLUtils.h   | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
+--- a/xbmc/utils/AMLUtils.cpp
++++ b/xbmc/utils/AMLUtils.cpp
+@@ -293,12 +293,12 @@
+   return (support_dv == 1);
+ }
+ 
+-bool aml_earc_input_present()
++bool aml_earc_input_present(const char* pcmFile)
+ {
+   // The eARC receiver's capture device exists only where the board's eARC input is switched
+   // on: the sound card lists it as "EARC/ARC" with a capture stream. The driver's own device
+   // is not the test: it also binds on chips with only an eARC output.
+-  std::ifstream pcms("/proc/asound/pcm");
++  std::ifstream pcms(pcmFile);
+   for (std::string line; std::getline(pcms, line);)
+     if (line.find("EARC") != std::string::npos && line.find("capture") != std::string::npos)
+       return true;
+diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
+--- a/xbmc/utils/AMLUtils.h
++++ b/xbmc/utils/AMLUtils.h
+@@ -76,7 +76,7 @@
+ bool aml_support_avs3();
+ bool aml_support_dolby_vision();
+ // the board's eARC input is switched on: the sound card has the eARC receiver's capture device
+-bool aml_earc_input_present();
++bool aml_earc_input_present(const char* pcmFile = "/proc/asound/pcm");
+ bool aml_dolby_vision_enabled();
+ bool aml_convert_to_sdr(StreamHdrType hdrType);
+ bool aml_convert_to_hdr(StreamHdrType hdrType);
