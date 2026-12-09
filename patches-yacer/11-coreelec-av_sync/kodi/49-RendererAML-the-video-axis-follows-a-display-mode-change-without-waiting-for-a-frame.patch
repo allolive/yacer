@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] RendererAML: the video axis follows a display mode change
+ without waiting for a frame
+
+The video axis is set only when a frame is handed to the decoder. A film
+started from a GUI in another mode has its first frame presented, and
+the axis set for the GUI's mode, before the refresh rate change runs in a
+later GUI frame; the player then holds that frame paused through the
+change and the wait after it (patch 25), so on a 1080p GUI a 4K film
+showed its first picture in the top-left quarter of the 2160p screen
+until the next frame: 1.9 s after the mode was set (median), up to 2.8 s.
+Which comes first is a race: 32 of 101 starts with a mode change in one
+soak log.
+
+The render loop now sets the axis again as soon as the video area or the
+display mode differs from what it was last set for, through the decoder
+it was last set with, without waiting for a frame. A flush forgets that
+decoder, and a picture hidden on purpose (a decoder opening, a blanked
+still) is left for its next frame to show.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp
+index 3399667..06c671f 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.cpp
+@@ -220,6 +220,8 @@ void CRendererAML::Reset()
+   {
+     std::lock_guard<std::mutex> lock(m_pendingGeometryLock);
+     m_pendingGeometry.reset();
++    // the next frame sets the axis; until then it is left as it is
++    m_geometryCodec.reset();
+   }
+ 
+   for (int i = 0 ; i < m_numRenderBuffers ; ++i)
+@@ -276,7 +278,7 @@ std::shared_ptr<CAMLCodec> CRendererAML::QueueFrame(int index, bool setVideoRect
+         m_releasedMeta = amli->m_metadata;
+       }
+       if (setVideoRect)
+-        amli->m_amlCodec->SetVideoRect(m_sourceRect, m_destRect);
++        ApplyGeometry(amli->m_amlCodec);
+       m_prevCodec = amli->m_amlCodec;
+       // Refreshes what the decode thread and the debug overlay read.
+       static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->SampleFrameLatency();
+@@ -302,16 +304,72 @@ void CRendererAML::RenderUpdate(int index, int index2, bool clear, unsigned int
+       codec.swap(m_pendingGeometry);
+     }
+     if (codec && codec->IsOpen())
+-      codec->SetVideoRect(m_sourceRect, m_destRect);
++      ApplyGeometry(codec);
++    else
++      ReapplyGeometry();
+     return;
+   }
+ 
+   ObserveRefresh();
+-  QueueFrame(index, true);
++  if (!QueueFrame(index, true))
++    ReapplyGeometry();
+   PublishReleasedFrame();
+   CAMLCodec::PollFrame();
+ }
+ 
++void CRendererAML::ApplyGeometry(const std::shared_ptr<CAMLCodec>& codec)
++{
++  codec->SetVideoRect(m_sourceRect, m_destRect);
++  m_geometrySource = m_sourceRect;
++  m_geometryDest = m_destRect;
++  m_geometryRes = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
++  std::lock_guard<std::mutex> lock(m_pendingGeometryLock);
++  m_geometryCodec = codec;
++}
++
++void CRendererAML::ReapplyGeometry()
++{
++  // The axis is set with each frame. A film starting from a GUI in another mode
++  // shows its first frame before the switch, set for the old mode, and the
++  // player then holds it paused through the change and the sink's wait after
++  // it: on the new mode the picture sat in the old mode's corner (the top-left
++  // quarter going from 1080p to 2160p) until the next frame, 1.6 to 2.6 s
++  // later. The area and the mode are known as soon as the display is back.
++  const RESOLUTION res = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
++  if (m_sourceRect == m_geometrySource && m_destRect == m_geometryDest && res == m_geometryRes)
++    return;
++
++  std::shared_ptr<CAMLCodec> codec;
++  {
++    std::lock_guard<std::mutex> lock(m_pendingGeometryLock);
++    codec = m_geometryCodec.lock();
++  }
++  if (!codec || !codec->IsOpen())
++    return;
++
++  // a picture hidden on purpose (a decoder opening, a blanked still) stays
++  // hidden: its next frame sets the axis and shows it
++  if (!aml_video_shown())
++  {
++    CLog::Log(LOGDEBUG,
++              "CRendererAML: video area {:.0f}x{:.0f} -> {:.0f}x{:.0f}, mode {} -> {}, the "
++              "picture is hidden: its next frame sets the axis",
++              m_geometryDest.Width(), m_geometryDest.Height(), m_destRect.Width(),
++              m_destRect.Height(), static_cast<int>(m_geometryRes), static_cast<int>(res));
++    m_geometrySource = m_sourceRect;
++    m_geometryDest = m_destRect;
++    m_geometryRes = res;
++    return;
++  }
++
++  CLog::Log(LOGDEBUG,
++            "CRendererAML: video area {:.0f}x{:.0f} -> {:.0f}x{:.0f}, mode {} -> {}, axis set "
++            "again without a frame",
++            m_geometryDest.Width(), m_geometryDest.Height(), m_destRect.Width(),
++            m_destRect.Height(), static_cast<int>(m_geometryRes), static_cast<int>(res));
++  ApplyGeometry(codec);
++}
++
+ void CRendererAML::PublishReleasedFrame()
+ {
+   if (!m_releasedMeta)
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h
+index 54b7aec..1941fea 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererAML.h
+@@ -9,6 +9,7 @@
+ #pragma once
+ 
+ #include "cores/VideoPlayer/VideoRenderers/BaseRenderer.h"
++#include "windowing/Resolution.h"
+ 
+ #include <atomic>
+ #include <memory>
+@@ -57,6 +58,10 @@ private:
+   std::shared_ptr<CAMLCodec> QueueFrame(int index, bool setVideoRect, bool* drop = nullptr);
+   void PublishReleasedFrame();
+   void ObserveRefresh();
++  //! Render thread: sets the video axis through `codec` and notes what it was set for
++  void ApplyGeometry(const std::shared_ptr<CAMLCodec>& codec);
++  //! Render thread: sets the axis again when the area or the display mode moved without a frame
++  void ReapplyGeometry();
+ 
+   static const int m_numRenderBuffers = NUM_BUFFERS;
+ 
+@@ -80,6 +85,12 @@ private:
+   //! Codec of the frame last queued from the vsync thread, for the render loop to apply geometry
+   std::mutex m_pendingGeometryLock;
+   std::shared_ptr<CAMLCodec> m_pendingGeometry;
++  //! Decoder the axis was last set through (under m_pendingGeometryLock), and, render thread
++  //! only, the area and mode it was set for
++  std::weak_ptr<CAMLCodec> m_geometryCodec;
++  CRect m_geometrySource;
++  CRect m_geometryDest;
++  RESOLUTION m_geometryRes{RES_INVALID};
+   //! Frame last released to amvideo, whose metadata goes out when the frame is shown
+   uint32_t m_releasedToken{0};
+   std::shared_ptr<const AMLFrameMetadata> m_releasedMeta;
+diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
+index 513e089..1b26950 100644
+--- a/xbmc/utils/AMLUtils.cpp
++++ b/xbmc/utils/AMLUtils.cpp
+@@ -448,6 +448,11 @@ bool aml_video_started()
+   return (StringUtils::EqualsNoCase(videostarted.Get<std::string>().value_or("0x0"), "0x1"));
+ }
+ 
++bool aml_video_shown()
++{
++  return CSysfsPath("/sys/class/video/disable_video").Get<int>().value_or(1) == 0;
++}
++
+ int aml_amdv_wait(StreamHdrType hdrType)
+ {
+   if (hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+diff --git a/xbmc/utils/AMLUtils.h b/xbmc/utils/AMLUtils.h
+index 3b580d9..77f8738 100644
+--- a/xbmc/utils/AMLUtils.h
++++ b/xbmc/utils/AMLUtils.h
+@@ -134,6 +134,9 @@ int aml_resolution_screen_height();
+ //! \brief Read them again. Main thread only.
+ void aml_resolution_refresh();
+ 
++//! \brief Whether the video layer is shown (amvideo's disable_video is 0).
++bool aml_video_shown();
++
+ //! \brief The whole number of refreshes the display shows each frame for, from
+ //! the refreshes per frame CRenderManager found matching (0 if none). Zero too
+ //! when the video runs faster than the display, which drops frames rather than

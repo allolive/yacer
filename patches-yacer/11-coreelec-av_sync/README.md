@@ -26,7 +26,9 @@ Starts after a mode change: playback starts only once a queued refresh rate
 change has been made, and stays paused for "Wait after a display change"
 (1.5 s by default) while the TV and a receiver behind it find the sound
 again (25); audio and video are put on the clock after the change, against
-the output the film plays on (26). Patch 32 lets the platform say where in the
+the output the film plays on (26). The picture held through that wait is
+placed for the new mode as soon as the display is back, not with the next
+frame (49). Patch 32 lets the platform say where in the
 refresh a frame would land; 41 takes that phase out of the clock at a start
 or seek, so the first frame lands centred.
 
