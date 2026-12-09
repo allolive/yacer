@@ -26,7 +26,7 @@ suspend, never from a timer loop or a CEC message.
  		/* keep 5v low for 300ms */
  		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
  		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
-+		/* no pin to pulse: let hdmitx report the cable again, see above */
++		/* no pin to pulse: let hdmitx report the cable again, see rx_rearm_work_func() */
 +		if (!p_earc->hdmitx_5v_desc)
 +			schedule_delayed_work(&p_earc->rx_rearm_work, msecs_to_jiffies(500));
  	}

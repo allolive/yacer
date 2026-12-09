@@ -1,0 +1,30 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: earc: the removal cancels the pending re-arm work
+
+earc_resume() queues rx_rearm_work 500 ms ahead on a board without the hdmitx_5v
+pin. earc_platform_remove() did not cancel it, so a driver removed within those
+500 ms left the work queued: it then ran on the struct earc that devm had already
+freed, and called register_earcrx_callback() from it.
+
+The removal now cancels the work, waiting for one that is running, after it has
+unregistered the receiver's callback and under the same condition that probe
+initialises the work under (the receiver has a top map). The other delayed works
+of the file are not touched here: they are not ours.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+--- a/sound/soc/amlogic/auge/earc.c
++++ b/sound/soc/amlogic/auge/earc.c
+@@ -3615,8 +3615,11 @@
+ 
+ int earc_platform_remove(struct platform_device *pdev)
+ {
+-	if (!IS_ERR_OR_NULL(s_earc->rx_top_map))
++	if (!IS_ERR_OR_NULL(s_earc->rx_top_map)) {
+ 		unregister_earcrx_callback();
++		/* a resume may have queued the re-arm: it must not run on freed memory */
++		cancel_delayed_work_sync(&s_earc->rx_rearm_work);
++	}
+ #ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
+ 	if (!IS_ERR_OR_NULL(s_earc->tx_top_map))
+ 		unregister_earctx_callback();
