@@ -159,6 +159,25 @@ only what the engine cannot learn from the stream itself:
   nothing. Shared code: one CProcessInfo accessor, asked in SetCaching
   right before the player restarts the clock.
 
+- **26** a flush forgets the last sample's time: ActiveAE's resample and
+  tempo stages stamp a buffer stamped 0 (read as no timestamp) with the time
+  after the last sample they took, and kept it across a flush; after a seek
+  back to a film's start the first sample was stamped with the time before
+  the seek (1 to 4.8 s of silence filled, or the 5 s clamp and the muted
+  window). Shared code: upstream's bug, in ActiveAEBuffer.cpp.
+- **27** a codec that goes leaves its successor's hooks in place: a film
+  opened while another plays makes the new AML codec before the one playing
+  closes, whose destructor cleared the new one's hooks (11_32's phase, 15,
+  23, 24, 25): no timed start, un-pause or lead-in for the rest of that film.
+  The hooks are claimed first and cleared only by their owner
+  (utils/AMLHookOwner.h).
+- **28** a start the engine does not answer puts the clock on its first
+  sample: ActiveAE measures the first sample's error as the output tells its
+  delay and the AML codec moves the running clock by it; nothing is filled or
+  skipped. A flush ends any arming.
+- **29** a start that is not timed says why (the player's reasons while the
+  platform times starts, CProcessInfo::HasTimedStart; the AML side's).
+
 What the engine side provides: the "Audio Codec" control on the YSE card, and
 `/run/yse/renderer` (`magic 0x31525359 "YSR1"`, `proto 1`, `generation`,
 `codecs`: `1 << IEC958_mode_codec` per bitstream, generation written after the

@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] ActiveAE: a flush forgets the time of the last sample it had
+
+ActiveAE's resample and tempo stages stamp a buffer that has no timestamp
+with the time after the last sample they took, and a timestamp of 0 counts
+as none. Their flush kept that time. After a seek back to a film's start,
+whose first buffer is stamped 0, the first sample was stamped with the
+time the audio had reached before the seek.
+
+On the box (overnight test 12-09, image 20261209003344), at every seek
+that ended at time 0 the first sample measured +1.0 to +4.8 s against
+the clock: in most of them the clock before the seek plus the 0.6 to
+0.9 s of audio already given. The first-sample start (29_13) filled that much silence
+(40 starts, up to 4.8 s), a timed start (29_24) measured it and took no
+correction (38), and larger ones, from further into the film, measured
+at the 5 s clamp: 68 timed starts said "at the clamp" and 72 starts fell
+back to ActiveAE's muted window. 140 of the 222 starts at the clamp or in
+the muted window followed a seek that ended at 0.
+
+A flush now sets the last sample's time back to 0, as a new stream has
+it: a first buffer stamped 0 is the film's start.
+
+Shared code: the stamping is ActiveAE's (ActiveAEBuffer.cpp). The bug
+is upstream's and could go to xbmc/xbmc as it stands; it is filed here
+because the starts it breaks are this group's (29_13, 29_24).
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index 2d7f4f5..691f930 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -526,6 +526,11 @@ void CActiveAEBufferPoolResample::Flush()
+     m_outputSamples.front()->Return();
+     m_outputSamples.pop_front();
+   }
++  // A buffer without a timestamp takes the time after the last sample's: across a
++  // flush that is the time before it. After a seek back to a film's start, whose
++  // first buffer is stamped 0 and read as missing, the first sample was told the
++  // time the audio had reached before the seek (1 to 4.8 s on the box).
++  m_lastSamplePts = 0;
+   if (m_resampler)
+     ChangeResampler();
+ }
+@@ -777,6 +782,8 @@ void CActiveAEBufferPoolAtempo::Flush()
+     m_outputSamples.front()->Return();
+     m_outputSamples.pop_front();
+   }
++  // as the resampler's: nothing after a flush follows the samples before it
++  m_lastSamplePts = 0;
+   if (m_pTempoFilter)
+     ChangeFilter();
+ }

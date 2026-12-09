@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] AML: a start on the sync engine's device that is not timed says why
+
+On the box (overnight test 12-09, Virtual Sound on) 925 of the starts
+went the first-sample way and the log did not say why a timed start was
+not asked. 29_27 found the main cause (760 of them); the rest are now
+said where they are decided, so the next test counts them by reason:
+
+- the player, at the streams' sync, while the platform times starts
+  (CProcessInfo::HasTimedStart): the start waits for the subtitle
+  translation, no audio stream starts, a live stream, the audio player
+  gave no first sample's time, or the speed is neither play nor pause;
+  and an audio stream started alone on the running clock (a stream
+  switch, a sink reopened mid-film) with the picture playing on;
+- the AML side: no stream open on the engine's device, no answer file
+  from the engine, the player page not open. No answer was said already.
+
+Shared code: one generic accessor (CProcessInfo::HasTimedStart) and the
+player's log lines beside 29_24's request, where the reasons are known.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+index 5c45de7..b226173 100644
+--- a/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
++++ b/xbmc/cores/VideoPlayer/Process/ProcessInfo.h
+@@ -173,6 +173,12 @@ public:
+       return std::nullopt;
+     return m_timedStart(clock, audioPts, videoPts);
+   }
++  //! whether the platform times starts at all (a start it does not time says why)
++  bool HasTimedStart() const
++  {
++    std::unique_lock lock(m_timedStartLock);
++    return static_cast<bool>(m_timedStart);
++  }
+ 
+   // A start from a saved spot, on a platform whose output starts a resume with a
+   // lead-in: how far ahead of the spot the sound starts, in milliseconds (the
+diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+index 08dd9d3..919665c 100644
+--- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
+@@ -2902,6 +2902,9 @@ void CVideoPlayer::HandlePlaySpeed()
+     if (syncAudio)
+     {
+       CLog::Log(LOGDEBUG, LOGAUDIO, "VideoPlayer::Sync - Audio - Waiting, clock: {:.3f}", m_clock.GetClock());
++      if (m_processInfo->HasTimedStart())
++        CLog::Log(LOGDEBUG, "VideoPlayer::Sync - no timed start: the audio alone starts, on the "
++                            "running clock (the picture plays on)");
+       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
+       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
+       m_VideoPlayerAudio->SendMessage(
+@@ -3023,7 +3026,18 @@ void CVideoPlayer::HandlePlaySpeed()
+         }
+         else if (m_playSpeed == DVD_PLAYSPEED_PAUSE)
+           m_timedStartOnUnpause = true;
++        else
++          CLog::Log(LOGDEBUG, "VideoPlayer::Sync - no timed start: the speed is {}", m_playSpeed);
+       }
++      // why a start the platform could time is not asked for (the platform says its
++      // own reasons): read beside the output's first-sample start
++      else if (m_processInfo->HasTimedStart())
++        CLog::Log(LOGDEBUG, "VideoPlayer::Sync - no timed start: {}",
++                  translationHold ? "the start waits for the subtitle translation"
++                  : m_CurrentAudio.syncState != IDVDStreamPlayer::SYNC_WAITSYNC
++                      ? "no audio stream starts"
++                  : m_pInputStream->IsRealtime() ? "a live stream"
++                                                 : "the audio player gave no first sample's time");
+       m_clock.Discontinuity(clock);
+       m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
+       m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 438807d..eb60e47 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -842,12 +842,24 @@ std::optional<double> TimedStart(int64_t gridNs,
+   timedStartArmed.store(false);
+   selfTimedArmed.store(false);
+   if (!EngineStreamOpen())
++  {
++    CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: no stream open on the engine's device");
+     return std::nullopt;
++  }
+   const auto wait = StartAnswerWaitNs(startPath);
+   if (!wait)
++  {
++    CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: the engine has written no answer file ({})",
++              startPath);
+     return std::nullopt;
++  }
+   const uint32_t seq = CPageWriter::GetInstance().RequestStart(START_SPOT, 0, gridNs, periodNs,
+                                                                std::max<int64_t>(offsetNs, 0));
++  if (!seq)
++  {
++    CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: the player page is not open");
++    return std::nullopt;
++  }
+   const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
+   if (!a)
+   {

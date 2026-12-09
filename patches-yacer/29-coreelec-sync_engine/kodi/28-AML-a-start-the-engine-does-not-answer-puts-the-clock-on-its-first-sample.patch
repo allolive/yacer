@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] AML: a start the engine does not answer puts the clock on its first sample
+
+A timed start (29_24) the engine did not answer within the wait it
+configures went the first-sample way (29_13): the clock started where the
+player put it and ActiveAE filled the first sample's error with silence
+ahead of it, or skipped it. On the box (overnight test 12-09, Virtual
+Sound on) 134 starts had no answer (the engine: "the renderer's latency
+not measured again within 461 ms of the request"); 58 of them were
+followed within 3 s by a correction above 100 ms.
+
+The engine then plays the stream as it would, and its device tells its
+delay exactly from the first sample (29_13). The start is now exact the
+other way round: the first sample's error, measured as every pass
+measures it, moves the player's clock onto that sample when ActiveAE
+starts the stream, and the stream takes no correction. The clock has
+just started then and the first picture is not yet due: the audio player
+resumes its stream only after the player restarts the clock (a resync
+while running, or the speed sent after the clock's in SetCaching). The
+picture starts on the moved clock; the display's phase is the genlock's
+to keep, as after any clock step.
+
+The AML codec moves the clock (AMLSyncEngine::SetClockPlacer: read and
+moved at one instant, refused while the clock is stopped, the start then
+correcting the sound as before). An arming, timed or not, ends at the
+audio player's next flush (AMLSyncEngine::StartsFlushed, on the flush
+listener): a start asked before a flush is not the one after it.
+
+Shared code: one branch in ActiveAE's start, beside 29_13's and 29_24's
+(the start of a stream's sync is ActiveAE's); the clock is moved by AML
+code.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index c004526..8a67d38 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -2832,6 +2832,25 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+         CLog::Log(LOGDEBUG, "ActiveAE - start sync of audio stream on the output's timed start, its "
+                             "first sample measured at the clamp");
+     }
++    // A timed start asked and not answered: the first sample's error, measured as
++    // the output tells its delay, moves the player's clock onto that sample (the
++    // clock just started, the first picture not yet due) instead of being filled
++    // with silence or skipped. The clock is running by now: the audio player
++    // resumes its stream after the player restarts the clock.
++    else if (exactDelay && AMLSyncEngine::TakeSelfTimedStart() && StartError(stream, first) &&
++             AMLSyncEngine::PlaceClock(first / stream->m_errorScale))
++    {
++      stream->m_syncError.Correction(0);
++      stream->m_syncErrorRaw.Correction(0);
++      stream->m_lastSyncSample = 0;
++      stream->m_lastSyncError = 0;
++      stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;
++      stream->m_startAdjust = m_mode != MODE_TRANSCODE;
++      CLog::Log(LOGDEBUG,
++                "ActiveAE - start sync of audio stream: no timed start answered, the clock put on "
++                "its first sample, moved by {:f} ms",
++                first / stream->m_errorScale);
++    }
+     else if (exactDelay && StartError(stream, first))
+     {
+       stream->m_syncError.Correction(first);
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 5b7a14c..2dc2cd4 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -2430,6 +2430,19 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         const int64_t offset = std::llround((audioPts - startClock) * 1000.0);
+         return AMLSyncEngine::TimedStart(grid, period, offset);
+       });
++  // a start the engine did not answer: the clock moves onto the first sample where
++  // the output tells it plays (ActiveAE's start, on its own thread, the clock running)
++  AMLSyncEngine::SetClockPlacer(
++      [clock = m_clock](double errorMs)
++      {
++        if (!clock || clock->IsPaused())
++          return false;
++        // read and moved at one instant: the clock and the sound run on together
++        double absolute = 0;
++        const double now = clock->GetClock(absolute);
++        clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);
++        return true;
++      });
+   // and a start from a saved spot there begins its sound a lead-in ahead of it
+   m_processInfo.SetResumeLeadIn(
+       []
+@@ -2487,6 +2500,7 @@ CAMLCodec::~CAMLCodec()
+                                m_processInfo.SetTimedStart(nullptr);
+                                m_processInfo.SetResumeLeadIn(nullptr);
+                                m_processInfo.SetGridResume(nullptr);
++                               AMLSyncEngine::SetClockPlacer(nullptr);
+                              }))
+     CLog::Log(LOGDEBUG, "CAMLCodec: closed after its successor took the player's hooks over: "
+                         "they stay the successor's");
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 400c8ff..438807d 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -767,6 +767,9 @@ namespace
+ {
+ std::atomic<bool> engineStreamOpen{false};
+ std::atomic<bool> timedStartArmed{false};
++std::atomic<bool> selfTimedArmed{false};
++std::mutex placerLock;
++ClockPlacer clockPlacer;
+ } // namespace
+ 
+ std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
+@@ -837,6 +840,7 @@ std::optional<double> TimedStart(int64_t gridNs,
+                                  const std::string& startPath)
+ {
+   timedStartArmed.store(false);
++  selfTimedArmed.store(false);
+   if (!EngineStreamOpen())
+     return std::nullopt;
+   const auto wait = StartAnswerWaitNs(startPath);
+@@ -847,9 +851,17 @@ std::optional<double> TimedStart(int64_t gridNs,
+   const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
+   if (!a)
+   {
++    // The engine plays the stream as it would (its first frame where a frame
++    // written then goes) and tells its delay exactly from that frame (29_13): the
++    // clock is put on it when it starts, rather than the sound on the clock
+     if (seq)
+-      CLog::Log(LOGWARNING, "AMLSyncEngine: no answer to the timed start {}: the player starts as it would",
++    {
++      selfTimedArmed.store(true);
++      CLog::Log(LOGWARNING,
++                "AMLSyncEngine: no answer to the timed start {}: the clock goes on the first "
++                "sample where the output tells it plays",
+                 seq);
++    }
+     return std::nullopt;
+   }
+   const int64_t in = a->at_ns - RawNowNs();
+@@ -867,6 +879,29 @@ bool TakeTimedStart()
+   return timedStartArmed.exchange(false);
+ }
+ 
++bool TakeSelfTimedStart()
++{
++  return selfTimedArmed.exchange(false);
++}
++
++void SetClockPlacer(ClockPlacer placer)
++{
++  std::unique_lock lock(placerLock);
++  clockPlacer = std::move(placer);
++}
++
++bool PlaceClock(double errorMs)
++{
++  std::unique_lock lock(placerLock);
++  return clockPlacer && clockPlacer(errorMs);
++}
++
++void StartsFlushed()
++{
++  timedStartArmed.store(false);
++  selfTimedArmed.store(false);
++}
++
+ std::optional<int> ResumeLeadInMs(const std::string& audioDevice, const std::string& startPath)
+ {
+   if (!IsEngineDevice(audioDevice))
+diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
+index 054e082..e0613a6 100644
+--- a/xbmc/utils/AMLSyncEngine.h
++++ b/xbmc/utils/AMLSyncEngine.h
+@@ -12,6 +12,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
+ #include <mutex>
+ #include <optional>
+ #include <string>
+@@ -489,6 +490,23 @@ std::optional<double> TimedStart(int64_t gridNs,
+ //! clock by the engine's answer (ActiveAE's start takes no correction from it).
+ bool TakeTimedStart();
+ 
++//! \brief Once per timed start asked and not answered: the clock is put on the
++//! stream's first sample instead (PlaceClock), as the output tells its delay, and
++//! ActiveAE's start fills nothing ahead of it and skips none of it.
++bool TakeSelfTimedStart();
++
++//! \brief Moves the player's clock by \p errorMs (the first sample's error, positive:
++//! the sample plays before the clock reaches its time), the clock running; set by
++//! the AML codec while it plays (nullptr clears). False where there is no clock to
++//! move or it is stopped: the start then corrects the sound as before.
++using ClockPlacer = std::function<bool(double errorMs)>;
++void SetClockPlacer(ClockPlacer placer);
++bool PlaceClock(double errorMs);
++
++//! \brief The audio player flushed: a start asked before it is not the one that
++//! comes after it (no arming outlives it).
++void StartsFlushed();
++
+ //! \brief A start from a saved spot with the audio on the engine's device: the
+ //! lead-in configured (ms, the answer file's leadin_cfg_ms), the sound starting
+ //! that much ahead of the spot. None where the device is not the engine's or
+diff --git a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+index 2f33a43..5cfac76 100644
+--- a/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
++++ b/xbmc/windowing/amlogic/WinSystemAmlogic.cpp
+@@ -598,7 +598,12 @@ bool CWinSystemAmlogic::InitWindowSystem()
+ 
+   // the sync engine's player page, and the audio flushes it marks
+   if (AMLSyncEngine::CPageWriter::GetInstance().Open())
+-    CProcessInfo::SetAudioFlushListener([] { AMLSyncEngine::CPageWriter::GetInstance().Flushed(); });
++    CProcessInfo::SetAudioFlushListener(
++        []
++        {
++          AMLSyncEngine::CPageWriter::GetInstance().Flushed();
++          AMLSyncEngine::StartsFlushed();
++        });
+ 
+   RefreshDisplayCapabilities();
+ 

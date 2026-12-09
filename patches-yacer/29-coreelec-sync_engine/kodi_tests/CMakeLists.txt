@@ -164,3 +164,14 @@ yacer_add_test(
   INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}/caching
   LIBRARIES pthread
 )
+
+# A codec's hooks stay its successor's (29_27): the registry, header-only, with
+# a close racing a claim; where the AML codec claims and releases, read from the
+# patched tree.
+yacer_add_test(
+  NAME HookOwner
+  STANDARD 20
+  SOURCES TestHookOwner.cpp
+  DEFINES KODI_SOURCE_DIR="${KODI_SOURCE}"
+  LIBRARIES pthread
+)

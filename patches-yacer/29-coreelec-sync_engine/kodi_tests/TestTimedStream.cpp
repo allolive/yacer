@@ -64,12 +64,15 @@ protected:
     m_page = m_dir + "/page";
     m_start = m_dir + "/start";
     TakeTimedStart();
+    TakeSelfTimedStart();
   }
   void TearDown() override
   {
     CPageWriter::GetInstance().Close();
     SetEngineStreamOpen(false);
     TakeTimedStart();
+    TakeSelfTimedStart();
+    SetClockPlacer(nullptr);
     unlink(m_page.c_str());
     unlink(m_start.c_str());
     unlink((m_start + ".tmp").c_str());
@@ -155,8 +158,7 @@ TEST_F(TimedStream, NoEngineStreamNoTimedStart)
   EXPECT_FALSE(TakeTimedStart());
 }
 
-// No answer within the configured wait: the player starts as it would, nothing armed; an earlier
-// start's arming does not outlive the next request
+// No answer within the configured wait: no timed start armed (the clock's placement is, 29_28)
 TEST_F(TimedStream, NoAnswerNothingArmed)
 {
   ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
@@ -165,6 +167,87 @@ TEST_F(TimedStream, NoAnswerNothingArmed)
   EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
   EXPECT_EQ(CPageWriter::GetInstance().Read()->start_seq, 1u); // it did ask
   EXPECT_FALSE(TakeTimedStart());
+}
+
+// No answer: the clock is put on the first sample instead, once; a start with no request (no
+// engine stream) arms nothing, and the next request clears what an earlier one armed
+TEST_F(TimedStream, NoAnswerPutsTheClockOnTheFirstSample)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0, 20);
+  SetEngineStreamOpen(true);
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  EXPECT_FALSE(TakeTimedStart());
+  EXPECT_TRUE(TakeSelfTimedStart());
+  EXPECT_FALSE(TakeSelfTimedStart()); // once
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  SetEngineStreamOpen(false);
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  EXPECT_FALSE(TakeSelfTimedStart());
+}
+
+// An answered start arms the timed start only, never the clock's placement
+TEST_F(TimedStream, AnAnswerArmsNoPlacement)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0, 500);
+  SetEngineStreamOpen(true);
+  std::atomic<bool> stop{false};
+  std::thread core(
+      [this, &stop]
+      {
+        uint32_t seen = 0;
+        while (!stop)
+        {
+          const auto p = CPageWriter::GetInstance().Read();
+          if (p && p->start_seq != seen)
+          {
+            seen = p->start_seq;
+            Answer(seen, RawNow() + 50'000'000);
+          }
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+      });
+  ASSERT_TRUE(TimedStart(0, 0, 0, m_start));
+  stop = true;
+  core.join();
+  EXPECT_TRUE(TakeTimedStart());
+  EXPECT_FALSE(TakeSelfTimedStart());
+}
+
+// A flush between the request and the stream's start: neither arming outlives it
+TEST_F(TimedStream, AFlushDisarmsBoth)
+{
+  ASSERT_TRUE(CPageWriter::GetInstance().Open(m_page));
+  Answer(0, 0, 20);
+  SetEngineStreamOpen(true);
+  EXPECT_FALSE(TimedStart(0, 0, 0, m_start));
+  StartsFlushed();
+  EXPECT_FALSE(TakeSelfTimedStart());
+  EXPECT_FALSE(TakeTimedStart());
+}
+
+// The placement goes to the AML codec's placer, which may refuse (a stopped clock); none set:
+// refused, and the start corrects the sound as before
+TEST_F(TimedStream, ThePlacementGoesToThePlacer)
+{
+  EXPECT_FALSE(PlaceClock(12.5));
+  double moved = 0;
+  bool running = true;
+  SetClockPlacer(
+      [&](double errorMs)
+      {
+        if (!running)
+          return false;
+        moved = errorMs;
+        return true;
+      });
+  EXPECT_TRUE(PlaceClock(-37.25));
+  EXPECT_EQ(moved, -37.25);
+  running = false;
+  EXPECT_FALSE(PlaceClock(5.0));
+  SetClockPlacer(nullptr);
+  EXPECT_FALSE(PlaceClock(5.0));
 }
 
 // The saved spot's lead-in: the engine's configured one, on its device only
@@ -323,4 +406,44 @@ TEST(TimedStreamSeam, TheBufferingHoldsEndIsTimedByTheEngine)
   EXPECT_LT(at, own);
   EXPECT_LT(own, wait);
   EXPECT_LT(wait, said);
+}
+
+// 29_28: with no answer, ActiveAE's start on the engine's device moves the clock by the first
+// sample's error (TrueHD's unscaled) and takes no correction; refused, it corrects as before
+TEST(TimedStreamSeam, NoAnswerMovesTheClockNotTheSound)
+{
+  const std::string src = Read("xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp");
+  const size_t timed = src.find("if (exactDelay && AMLSyncEngine::TakeTimedStart())");
+  const size_t self = src.find("else if (exactDelay && AMLSyncEngine::TakeSelfTimedStart() && "
+                               "StartError(stream, first) &&",
+                               timed);
+  const size_t first = src.find("else if (exactDelay && StartError(stream, first))", timed);
+  ASSERT_NE(timed, std::string::npos);
+  ASSERT_NE(self, std::string::npos);
+  ASSERT_NE(first, std::string::npos);
+  EXPECT_LT(timed, self);
+  EXPECT_LT(self, first);
+  const std::string branch = src.substr(self, first - self);
+  EXPECT_NE(branch.find("AMLSyncEngine::PlaceClock(first / stream->m_errorScale)"),
+            std::string::npos);
+  EXPECT_NE(branch.find("stream->m_syncError.Correction(0);"), std::string::npos);
+  EXPECT_NE(branch.find("stream->m_syncState = CAESyncInfo::AESyncState::SYNC_ADJUST;"),
+            std::string::npos);
+}
+
+// The AML codec moves its clock, read and moved at one instant, only while it runs; the
+// player's flush disarms the starts
+TEST(TimedStreamSeam, TheAmlCodecPlacesTheClock)
+{
+  const std::string codec = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
+  const std::string placer = Between(codec, "AMLSyncEngine::SetClockPlacer(", "});");
+  ASSERT_FALSE(placer.empty());
+  EXPECT_NE(placer.find("if (!clock || clock->IsPaused())"), std::string::npos);
+  EXPECT_NE(placer.find("const double now = clock->GetClock(absolute);"), std::string::npos);
+  EXPECT_NE(placer.find("clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);"),
+            std::string::npos);
+  EXPECT_NE(codec.find("AMLSyncEngine::SetClockPlacer(nullptr);"), std::string::npos);
+  const std::string ws = Read("xbmc/windowing/amlogic/WinSystemAmlogic.cpp");
+  const std::string listener = Between(ws, "CProcessInfo::SetAudioFlushListener(", "});");
+  EXPECT_NE(listener.find("AMLSyncEngine::StartsFlushed();"), std::string::npos);
 }
