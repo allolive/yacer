@@ -14,13 +14,18 @@ so the descriptor is only ever NULL or valid. It returns before anything is regi
 so it has nothing to undo. The descriptor itself is now devm-managed: a probe that fails
 later, or a removal, used to keep the GPIO requested.
 
+The cmdc and dmac clocks earctx_cmdc_setup() and earcrx_cmdc_setup() start
+stayed on after a failed probe and after a removal; both now switch them off as
+the suspend does (earc_clocks_off), once nothing can start them again. A
+transmitter setup whose dmac clock fails no longer leaves its cmdc clock on.
+
 A receiver-only chip returned from earc_resume() before setting resumed, so the clock
 enable in the hot-plug callback ran on every plug.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index f0c34ac..9ecdb33 100644
+index f0c34ac..fb88580 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -2383,8 +2383,10 @@ static void earc_resume(void)
@@ -35,7 +40,51 @@ index f0c34ac..9ecdb33 100644
  
  	dev_info(p_earc->dev, "%s arc_version %d, earc mode is %d\n",
  		__func__, p_earc->chipinfo->arc_version, p_earc->tx_earc_mode);
-@@ -3416,8 +3418,11 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3240,6 +3242,8 @@ static int earctx_cmdc_setup(struct earc *p_earc)
+ 		ret = clk_prepare_enable(p_earc->clk_tx_dmac);
+ 		if (ret) {
+ 			dev_err(p_earc->dev, "Can't enable earc clk_tx_dmac\n");
++			/* half set up is not left running */
++			clk_disable_unprepare(p_earc->clk_tx_cmdc);
+ 			return ret;
+ 		}
+ 		p_earc->tx_dmac_clk_on = true;
+@@ -3324,6 +3328,34 @@ exit:
+ 	mod_timer(&p_earc->rx_detect_point_timer, jiffies + delay);
+ }
+ 
++/*
++ * The cmdc and dmac clocks off, as the suspend switches them off (whatever
++ * enables them took): a probe that fails, or a removal, leaves none running.
++ */
++static void earc_clocks_off(struct earc *p_earc)
++{
++	unsigned long flags;
++
++	mutex_lock(&earc_mutex);
++	if (!IS_ERR_OR_NULL(p_earc->clk_rx_cmdc))
++		while (__clk_is_enabled(p_earc->clk_rx_cmdc))
++			clk_disable_unprepare(p_earc->clk_rx_cmdc);
++	if (!IS_ERR_OR_NULL(p_earc->clk_rx_dmac))
++		while (__clk_is_enabled(p_earc->clk_rx_dmac))
++			clk_disable_unprepare(p_earc->clk_rx_dmac);
++	if (!IS_ERR_OR_NULL(p_earc->clk_tx_cmdc))
++		while (__clk_is_enabled(p_earc->clk_tx_cmdc))
++			clk_disable_unprepare(p_earc->clk_tx_cmdc);
++	if (!IS_ERR_OR_NULL(p_earc->clk_tx_dmac)) {
++		spin_lock_irqsave(&p_earc->tx_lock, flags);
++		p_earc->tx_dmac_clk_on = false;
++		spin_unlock_irqrestore(&p_earc->tx_lock, flags);
++		while (__clk_is_enabled(p_earc->clk_tx_dmac))
++			clk_disable_unprepare(p_earc->clk_tx_dmac);
++	}
++	mutex_unlock(&earc_mutex);
++}
++
+ static int earc_platform_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+@@ -3416,8 +3448,11 @@ static int earc_platform_probe(struct platform_device *pdev)
  			}
  		}
  
@@ -49,7 +98,7 @@ index f0c34ac..9ecdb33 100644
  		gpiod_direction_output(p_earc->hdmitx_5v_desc, GPIOF_OUT_INIT_HIGH);
  
  		p_earc->irq_earc_rx =
-@@ -3533,7 +3538,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3533,7 +3568,7 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_tx %u\n", p_earc->irq_earc_tx);
@@ -58,7 +107,7 @@ index f0c34ac..9ecdb33 100644
  		}
  	}
  
-@@ -3563,12 +3568,33 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3563,16 +3598,41 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_rx %u\n", p_earc->irq_earc_rx);
@@ -89,7 +138,24 @@ index f0c34ac..9ecdb33 100644
 +	cancel_work_sync(&p_earc->work);
 +	s_earc = NULL;
 +	snd_soc_unregister_component(&pdev->dev);
++	/* the clocks earctx_cmdc_setup and earcrx_cmdc_setup started */
++	earc_clocks_off(p_earc);
 +	return ret;
  }
  
  int earc_platform_remove(struct platform_device *pdev)
+ {
++	struct earc *p_earc = s_earc;
++
+ 	if (!IS_ERR_OR_NULL(s_earc->rx_top_map))
+ 		unregister_earcrx_callback();
+ #ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
+@@ -3581,6 +3641,8 @@ int earc_platform_remove(struct platform_device *pdev)
+ #endif
+ 	s_earc = NULL;
+ 	snd_soc_unregister_component(&pdev->dev);
++	/* streams closed with the component: nothing turns them on again */
++	earc_clocks_off(p_earc);
+ 	return 0;
+ }
+ 
