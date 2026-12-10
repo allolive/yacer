@@ -14,5 +14,8 @@ DTS that is only the PTS copied is replaced by the stream's own run rather
 than read as a jump. An audio sink that failed to open is opened again at
 the next configuration rather than taken as open in the format it had
 before, a resampler that could not be set up is never called, and the
-engine's delay counts encoded frames only for a sink that has them. No
-Amlogic in any of it, so it is all upstreamable.
+engine's delay counts encoded frames only for a sink that has them. A
+flush of the engine's resample and tempo stages forgets the time of the last
+sample they had, so a first buffer stamped 0 after a seek back to the start
+is not stamped with the time before the seek. No Amlogic in any of it, so it
+is all upstreamable.

@@ -22,17 +22,16 @@ the muted window followed a seek that ended at 0.
 A flush now sets the last sample's time back to 0, as a new stream has
 it: a first buffer stamped 0 is the film's start.
 
-Shared code: the stamping is ActiveAE's (ActiveAEBuffer.cpp). The bug
-is upstream's and could go to xbmc/xbmc as it stands; it is filed here
-because the starts it breaks are this group's (29_13, 29_24).
+The bug is upstream's (ActiveAEBuffer.cpp) and could go to xbmc/xbmc as
+it stands; no Amlogic code in it.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
-index 2d7f4f5..691f930 100644
+index 3600d35..9c9c69e 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
-@@ -526,6 +526,11 @@ void CActiveAEBufferPoolResample::Flush()
+@@ -428,6 +428,11 @@ void CActiveAEBufferPoolResample::Flush()
      m_outputSamples.front()->Return();
      m_outputSamples.pop_front();
    }
@@ -44,7 +43,7 @@ index 2d7f4f5..691f930 100644
    if (m_resampler)
      ChangeResampler();
  }
-@@ -777,6 +782,8 @@ void CActiveAEBufferPoolAtempo::Flush()
+@@ -679,6 +684,8 @@ void CActiveAEBufferPoolAtempo::Flush()
      m_outputSamples.front()->Return();
      m_outputSamples.pop_front();
    }
