@@ -212,6 +212,46 @@ TEST(EngineCapsReopen, TheWatcherAsksForACapsChange)
   EXPECT_NE(run.find("AMLSyncEngine::WriteCapsLine(line);"), std::string::npos);
 }
 
+// 29_31: a reopen under a paused film has the player put its stream back on the film's time
+// before "reopened" is written; the player alone makes the seek, as an audio stream switch does,
+// and says it made at the streams' sync. No sink open of any other cause asks anything.
+TEST(EngineCapsReopen, AReopenUnderAPausedFilmRestoresItsStreamFirst)
+{
+  const std::string alsa = Read(ALSA);
+  const std::string run = Body(alsa, "  void Run()");
+  ASSERT_FALSE(run.empty());
+  const size_t reopened = run.find("follower.TakeReopened() && paused && appPlayer->CanSeek()");
+  const size_t ask = run.find("restoring = AMLSyncEngine::AskRestoreSeek();");
+  const size_t hold = run.find("follower.HoldReopened(true);");
+  const size_t made = run.find("AMLSyncEngine::RestoreSeekMade(*restoring)");
+  const size_t release = run.find("follower.HoldReopened(false);");
+  const size_t write = run.find("AMLSyncEngine::WriteCapsLine(line);");
+  for (size_t at : {reopened, ask, hold, made, release, write})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(reopened, ask);
+  EXPECT_LT(ask, hold);
+  EXPECT_LT(hold, made);
+  EXPECT_LT(made, release);
+  EXPECT_LT(release, write);
+  EXPECT_EQ(Read("xbmc/utils/AMLSyncEngine.h").find("SinkOpenListener"), std::string::npos);
+
+  const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  const size_t take = player.find("m_processInfo->RestoreSeekAsked(); ask != m_restoreSeekTaken");
+  const size_t messages = player.find("HandleMessages();", take);
+  ASSERT_NE(take, std::string::npos);
+  ASSERT_NE(messages, std::string::npos);
+  const std::string taken = player.substr(take, messages - take);
+  for (const char* part : {"m_State.canseek && !m_pInputStream->IsRealtime()",
+                           "m_playSpeed == DVD_PLAYSPEED_PAUSE", "mode.accurate = true;",
+                           "mode.trickplay = true;", "mode.sync = true;",
+                           "m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));",
+                           "m_processInfo->RestoreSeekMade(ask);"})
+    EXPECT_NE(taken.find(part), std::string::npos) << part;
+  EXPECT_EQ(taken.find("OnPlayBackSeek"), std::string::npos);
+  EXPECT_NE(player.find("m_processInfo->RestoreSeekMade(std::exchange(m_restoreSeekFlushed, 0u));"),
+            std::string::npos);
+}
+
 // ActiveAE lists the devices again and decides before anything is unconfigured;
 // a reopen that is needed waits while a player plays; a sink with no stream
 // reopens as before. Every way out answers the ask.

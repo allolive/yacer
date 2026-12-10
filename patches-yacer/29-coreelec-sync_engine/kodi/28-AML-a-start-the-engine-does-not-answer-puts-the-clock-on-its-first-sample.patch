@@ -65,10 +65,10 @@ index c004526..8a67d38 100644
      {
        stream->m_syncError.Correction(first);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 5b7a14c..2dc2cd4 100644
+index 80d1218..6a8d4b9 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2430,6 +2430,19 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2432,6 +2432,19 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
          const int64_t offset = std::llround((audioPts - startClock) * 1000.0);
          return AMLSyncEngine::TimedStart(grid, period, offset);
        });
@@ -88,14 +88,14 @@ index 5b7a14c..2dc2cd4 100644
    // and a start from a saved spot there begins its sound a lead-in ahead of it
    m_processInfo.SetResumeLeadIn(
        []
-@@ -2487,6 +2500,7 @@ CAMLCodec::~CAMLCodec()
-                                m_processInfo.SetTimedStart(nullptr);
-                                m_processInfo.SetResumeLeadIn(nullptr);
-                                m_processInfo.SetGridResume(nullptr);
-+                               AMLSyncEngine::SetClockPlacer(nullptr);
-                              }))
-     CLog::Log(LOGDEBUG, "CAMLCodec: closed after its successor took the player's hooks over: "
-                         "they stay the successor's");
+@@ -2485,6 +2498,7 @@ void CAMLCodec::ClearPlayerHooks()
+   m_processInfo.SetTimedStart(nullptr);
+   m_processInfo.SetResumeLeadIn(nullptr);
+   m_processInfo.SetGridResume(nullptr);
++  AMLSyncEngine::SetClockPlacer(nullptr);
+ }
+ 
+ CAMLCodec::~CAMLCodec()
 diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
 index 400c8ff..438807d 100644
 --- a/xbmc/utils/AMLSyncEngine.cpp

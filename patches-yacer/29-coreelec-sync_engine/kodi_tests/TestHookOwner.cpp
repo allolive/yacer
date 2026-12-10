@@ -12,6 +12,7 @@
 #include <atomic>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -99,26 +100,70 @@ TEST(HookOwner, ACloseRacingAClaimNeverLeavesTheSuccessorWithout)
   }
 }
 
-// The AML codec claims before its first hook and clears all of them only through Release
+// A constructor that throws after its claim leaves neither the claim nor its hooks; one that
+// finishes keeps both
+TEST(HookOwner, AClaimGuardReleasesUnlessKept)
+{
+  Player p;
+  int codec = 0;
+  AMLHookOwner::Claim(&p, &codec);
+  p.hooks = &codec;
+  try
+  {
+    AMLHookOwner::CClaimGuard claimed(&p, &codec, [&p] { p.hooks = nullptr; });
+    throw std::runtime_error("the constructor fails");
+  }
+  catch (const std::runtime_error&)
+  {
+  }
+  EXPECT_EQ(p.hooks, nullptr);
+  EXPECT_FALSE(AMLHookOwner::Holds(&p, &codec));
+
+  int kept = 0;
+  AMLHookOwner::Claim(&p, &kept);
+  p.hooks = &kept;
+  {
+    AMLHookOwner::CClaimGuard claimed(&p, &kept, [&p] { p.hooks = nullptr; });
+    claimed.Keep();
+  }
+  EXPECT_EQ(p.hooks, &kept);
+  EXPECT_TRUE(AMLHookOwner::Holds(&p, &kept));
+  AMLHookOwner::Release(&p, &kept, [] {});
+}
+
+// The AML codec claims before its first hook, guards the claim until its constructor ends, and
+// clears all of them only through Release (ClearPlayerHooks, run by Release alone)
 TEST(HookOwnerSeam, TheAmlCodecClaimsAndReleases)
 {
   const std::string src = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
   const size_t claim = src.find("AMLHookOwner::Claim(&m_processInfo, this);");
+  const size_t guard = src.find(
+      "AMLHookOwner::CClaimGuard claimed(&m_processInfo, this, [this] { ClearPlayerHooks(); });");
   const size_t first = src.find("m_processInfo.SetPresentationPhase(\n");
+  const size_t keep = src.find("claimed.Keep();");
   ASSERT_NE(claim, std::string::npos);
+  ASSERT_NE(guard, std::string::npos);
   ASSERT_NE(first, std::string::npos);
-  EXPECT_LT(claim, first);
+  ASSERT_NE(keep, std::string::npos);
+  EXPECT_LT(claim, guard);
+  EXPECT_LT(guard, first);
+  EXPECT_LT(first, keep);
+  const size_t clear = src.find("void CAMLCodec::ClearPlayerHooks()");
   const size_t dtor = src.find("CAMLCodec::~CAMLCodec()");
-  const size_t release = src.find("AMLHookOwner::Release(&m_processInfo, this,", dtor);
-  ASSERT_NE(release, std::string::npos);
+  ASSERT_NE(clear, std::string::npos);
+  ASSERT_NE(dtor, std::string::npos);
+  EXPECT_LT(keep, clear);
+  EXPECT_NE(src.find("AMLHookOwner::Release(&m_processInfo, this, [this] { ClearPlayerHooks(); })",
+                     dtor),
+            std::string::npos);
   for (const char* hook : {"SetPresentationPhase(nullptr)", "SetTimedResume(nullptr)",
                            "SetTimedStart(nullptr)", "SetResumeLeadIn(nullptr)",
                            "SetGridResume(nullptr)", "SetClockPlacer(nullptr)",
-                           "SetPlatformHooks(nullptr, nullptr)"})
+                           "SetRestoreSeeker({})", "SetPlatformHooks(nullptr, nullptr)"})
   {
-    const size_t at = src.find(hook, dtor);
+    const size_t at = src.find(hook, clear);
     ASSERT_NE(at, std::string::npos) << hook;
-    EXPECT_GT(at, release) << hook;
+    EXPECT_LT(at, dtor) << hook;
     // the only clear of it in the file
     EXPECT_EQ(src.find(hook), at) << hook;
   }

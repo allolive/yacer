@@ -24,7 +24,9 @@ than a second of silence were in those films.
 The codec now claims the hooks before it puts them, and its destructor
 clears them only while they are still its own (utils/AMLHookOwner.h, keyed by
 the player's process info, held across the clearing so a successor's
-claim comes before or after it whole).
+claim comes before or after it whole). A constructor that throws after its
+claim releases it and clears what it had put (AMLHookOwner::CClaimGuard), so
+no stale owner and no hook of an object that never was is left behind.
 
 11_32's hook is cleared here too: the destructor clears all five in one
 place, and 29 applies after 11.
@@ -32,7 +34,7 @@ place, and 29 applies after 11.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 6204b1d..5b7a14c 100644
+index a5c551b..80d1218 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -26,6 +26,7 @@
@@ -43,7 +45,7 @@ index 6204b1d..5b7a14c 100644
  #include "utils/AMLSyncEngine.h"
  #include "utils/AMLUtils.h"
  #include "utils/log.h"
-@@ -2358,6 +2359,10 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2358,6 +2359,12 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
    am_private->vcodec.sub_handle         = -1;
    am_private->vcodec.audio_utils_handle = -1;
  
@@ -51,39 +53,57 @@ index 6204b1d..5b7a14c 100644
 +  // leaves them in place. They are asked on the player's thread, which is making
 +  // this codec, so none is asked before they are put.
 +  AMLHookOwner::Claim(&m_processInfo, this);
++  // a constructor that throws from here on leaves neither its claim nor its hooks
++  AMLHookOwner::CClaimGuard claimed(&m_processInfo, this, [this] { ClearPlayerHooks(); });
    // The player sets the clock for a start before any frame reaches here, so it
    // asks for the phase through the process info rather than waiting for one.
    m_processInfo.SetPresentationPhase(
-@@ -2473,11 +2478,18 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2468,16 +2475,24 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         AMLSyncEngine::CPageWriter::GetInstance().ClockChanged(std::llround(stoppedAt), restart,
+                                                                clock->GetClockSpeed());
+       });
++  claimed.Keep();
+ }
  
- CAMLCodec::~CAMLCodec()
+-
+-CAMLCodec::~CAMLCodec()
++void CAMLCodec::ClearPlayerHooks()
  {
--  m_processInfo.SetPresentationPhase(nullptr);
--  m_processInfo.SetTimedResume(nullptr);
--  m_processInfo.SetTimedStart(nullptr);
--  m_processInfo.SetResumeLeadIn(nullptr);
--  m_processInfo.SetGridResume(nullptr);
+   m_processInfo.SetPresentationPhase(nullptr);
+   m_processInfo.SetTimedResume(nullptr);
+   m_processInfo.SetTimedStart(nullptr);
+   m_processInfo.SetResumeLeadIn(nullptr);
+   m_processInfo.SetGridResume(nullptr);
++}
++
++CAMLCodec::~CAMLCodec()
++{
 +  // only while they are still this codec's: a successor's stay
-+  if (!AMLHookOwner::Release(&m_processInfo, this,
-+                             [this]
-+                             {
-+                               m_processInfo.SetPresentationPhase(nullptr);
-+                               m_processInfo.SetTimedResume(nullptr);
-+                               m_processInfo.SetTimedStart(nullptr);
-+                               m_processInfo.SetResumeLeadIn(nullptr);
-+                               m_processInfo.SetGridResume(nullptr);
-+                             }))
++  if (!AMLHookOwner::Release(&m_processInfo, this, [this] { ClearPlayerHooks(); }))
 +    CLog::Log(LOGDEBUG, "CAMLCodec: closed after its successor took the player's hooks over: "
 +                        "they stay the successor's");
    delete am_private;
    am_private = NULL;
    delete m_dll, m_dll = NULL;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index 8b73922..349a2b4 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -174,6 +174,8 @@ public:
+   static bool   WaitPresentStep(uint64_t& seen, int fenceFd);
+ 
+ private:
++  //! clears the player's hooks this codec puts (AMLHookOwner::Release runs it while they are its own)
++  void          ClearPlayerHooks();
+   static void   ShowMainVideo(const bool show);
+   static CTimer& KeptFrameTimer();
+   static void   BlankKeptFrame();
 diff --git a/xbmc/utils/AMLHookOwner.h b/xbmc/utils/AMLHookOwner.h
 new file mode 100644
-index 0000000..518c1d0
+index 0000000..3edad5e
 --- /dev/null
 +++ b/xbmc/utils/AMLHookOwner.h
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,95 @@
 +/*
 + *  Copyright (C) 2026 Team CoreELEC
 + *
@@ -104,6 +124,7 @@ index 0000000..518c1d0
 +#include <functional>
 +#include <map>
 +#include <mutex>
++#include <utility>
 +
 +namespace AMLHookOwner
 +{
@@ -142,6 +163,32 @@ index 0000000..518c1d0
 +  clear();
 +  return true;
 +}
++
++//! \brief A claim made in a constructor that may still throw: unless Keep() is
++//! called (the constructor finished), its destruction releases the claim with
++//! \p clear, so an object that never was holds no hooks and leaves no owner.
++class CClaimGuard
++{
++public:
++  CClaimGuard(const void* player, const void* codec, std::function<void()> clear)
++    : m_player(player), m_codec(codec), m_clear(std::move(clear))
++  {
++  }
++  ~CClaimGuard()
++  {
++    if (!m_kept)
++      Release(m_player, m_codec, m_clear);
++  }
++  CClaimGuard(const CClaimGuard&) = delete;
++  CClaimGuard& operator=(const CClaimGuard&) = delete;
++  void Keep() { m_kept = true; }
++
++private:
++  const void* m_player;
++  const void* m_codec;
++  std::function<void()> m_clear;
++  bool m_kept = false;
++};
 +
 +//! \brief Whether \p codec holds the hooks of \p player.
 +inline bool Holds(const void* player, const void* codec)

@@ -96,7 +96,8 @@ TEST(StartSyncSeam, AFirstSampleAtTheClampIsNotCorrectedBy)
   EXPECT_LT(refused, taken);
 }
 
-// 29_26: a flush of ActiveAE's resample and tempo stages forgets the last sample's time, so a
+// 01_20 (filed with the hardening; the starts it broke are this group's): a flush of
+// ActiveAE's resample and tempo stages forgets the last sample's time, so a
 // first buffer stamped 0 after a seek back to a film's start is not stamped with the time
 // before the seek
 TEST(StartSyncSeam, AFlushForgetsTheLastSamplesTime)
@@ -112,17 +113,14 @@ TEST(StartSyncSeam, AFlushForgetsTheLastSamplesTime)
   }
 }
 
-// 29_29: a start the platform could time and does not says why, in the player and in the AML
-// side
+// 29_29: a start the platform could time and does not says why, on the AML side; the shared
+// player has no diagnostic of it
 TEST(StartSyncSeam, AnUntimedStartSaysWhy)
 {
   const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
-  for (const char* why : {"the start waits for the subtitle translation", "no audio stream starts",
-                          "a live stream", "the audio player gave no first sample's time",
-                          "VideoPlayer::Sync - no timed start: the speed is {}",
-                          "no timed start: the audio alone starts, on the "})
-    EXPECT_NE(player.find(why), std::string::npos) << why;
-  EXPECT_NE(player.find("else if (m_processInfo->HasTimedStart())"), std::string::npos);
+  EXPECT_EQ(player.find("HasTimedStart"), std::string::npos);
+  EXPECT_EQ(Read("xbmc/cores/VideoPlayer/Process/ProcessInfo.h").find("HasTimedStart"),
+            std::string::npos);
   const std::string engine = Read("xbmc/utils/AMLSyncEngine.cpp");
   for (const char* why : {"no timed start: no stream open on the engine's device",
                           "no timed start: the engine has written no answer file",

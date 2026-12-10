@@ -36,9 +36,19 @@ player set going while the clock is still stopped (the caching of a film
 opened while another played) said speed 1 and the engine released its
 hold on a restart that had not happened.
 
-CDVDClock::Pause sets the speed outside the clock's lock now, so a timed
-restart never waits with it held; the hooks' lock is taken before the
-clock's, never after.
+No lock is held while the platform is asked or told: the clock copies its
+hooks out (one shared pointer to both, under a lock of their own) and calls
+them with nothing held, so a restart the engine takes hundreds of
+milliseconds to time blocks no Discontinuity, no other change, no
+PlaceClock and no SetPlatformHooks. The change listener's calls are kept
+in order by a lock of their own, which only the listener's callers take.
+CDVDClock::Pause asks the restart timer outside the clock's lock and then
+sets the un-pause and the speed it restarts at in one step, and a pause
+stops the clock and marks it paused in one step: no other thread sees a
+clock stopped but not paused, or the reverse. The hooks hold no codec (a
+call begun before a codec goes may end after it): the timer reaches the
+player's process info, the listener the player's clock, both of which
+outlive every codec.
 
 Shared code: CDVDClock, the one place every stop and restart of the
 player's clock goes through (the player restarts it in a dozen places);
@@ -48,78 +58,81 @@ with its other hooks (29_27).
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDClock.cpp b/xbmc/cores/VideoPlayer/DVDClock.cpp
-index 6495fef..c7e0ebf 100644
+index 6495fef..2146f75 100644
 --- a/xbmc/cores/VideoPlayer/DVDClock.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDClock.cpp
-@@ -93,22 +93,33 @@ double CDVDClock::GetVsyncAdjust()
+@@ -93,23 +93,41 @@ double CDVDClock::GetVsyncAdjust()
  
  void CDVDClock::Pause(bool pause)
  {
 -  std::unique_lock lock(m_critSection);
 -
 -  if (pause && !m_paused)
-+  // the speed is set outside the clock's lock: a restart may be timed by the platform
-+  std::optional<int> speed;
++  if (pause)
    {
 -    if (!m_pauseClock)
 -      m_speedAfterPause = m_systemFrequency * DVD_PLAYSPEED_NORMAL / m_systemUsed;
 -    else
 -      m_speedAfterPause = DVD_PLAYSPEED_PAUSE;
--
--    SetSpeed(DVD_PLAYSPEED_PAUSE);
--    m_paused = true;
-+    std::unique_lock lock(m_critSection);
-+
-+    if (pause && !m_paused)
 +    {
++      std::unique_lock lock(m_critSection);
++      if (m_paused)
++        return;
 +      if (!m_pauseClock)
 +        m_speedAfterPause = m_systemFrequency * DVD_PLAYSPEED_NORMAL / m_systemUsed;
 +      else
 +        m_speedAfterPause = DVD_PLAYSPEED_PAUSE;
-+
-+      speed = DVD_PLAYSPEED_PAUSE;
++      SetSpeedAt(DVD_PLAYSPEED_PAUSE, std::nullopt);
++      m_paused = true;
 +    }
-+    else if (!pause && m_paused)
-+    {
-+      m_paused = false;
-+      speed = m_speedAfterPause;
-+    }
++    Changed();
++    return;
++  }
+ 
+-    SetSpeed(DVD_PLAYSPEED_PAUSE);
+-    m_paused = true;
++  // A restart of the stopped clock may be timed by the platform: asked outside the
++  // clock's lock, then the un-pause and the speed it restarts at set in one step
++  bool stopped = false;
++  {
++    std::unique_lock lock(m_critSection);
++    if (!m_paused)
++      return;
++    stopped = m_pauseClock != 0 && m_speedAfterPause != DVD_PLAYSPEED_PAUSE;
    }
 -  else if (!pause && m_paused)
-+  if (!speed)
-+    return;
-+  SetSpeed(*speed);
-+  if (pause)
++  const std::optional<double> restartIn = stopped ? AskRestart() : std::nullopt;
    {
--    m_paused = false;
--    SetSpeed(m_speedAfterPause);
 +    std::unique_lock lock(m_critSection);
-+    m_paused = true;
++    if (!m_paused)
++      return;
+     m_paused = false;
+-    SetSpeed(m_speedAfterPause);
++    SetSpeedAt(m_speedAfterPause, restartIn);
    }
++  Changed();
  }
  
-@@ -129,6 +140,28 @@ void CDVDClock::Advance(double time)
+ bool CDVDClock::IsPaused() const
+@@ -129,6 +147,25 @@ void CDVDClock::Advance(double time)
  }
  
  void CDVDClock::SetSpeed(int iSpeed)
 +{
++  // A restart of the stopped clock the platform times (its output says when the
++  // sound goes on): asked with the clock still stopped, outside its lock
++  std::optional<double> restartIn;
++  if (iSpeed != DVD_PLAYSPEED_PAUSE)
 +  {
-+    std::unique_lock hooks(m_hookSection);
-+    // A restart of the stopped clock the platform times (its output says when the
-+    // sound goes on): asked with the clock still stopped, held while it is asked
-+    std::optional<double> restartIn;
-+    if (iSpeed != DVD_PLAYSPEED_PAUSE && m_restartTimer)
++    bool stopped = false;
 +    {
-+      bool stopped = false;
-+      {
-+        std::unique_lock lock(m_critSection);
-+        stopped = !m_paused && m_pauseClock;
-+      }
-+      if (stopped)
-+        restartIn = m_restartTimer();
++      std::unique_lock lock(m_critSection);
++      stopped = !m_paused && m_pauseClock;
 +    }
-+    SetSpeedAt(iSpeed, restartIn);
++    if (stopped)
++      restartIn = AskRestart();
 +  }
++  SetSpeedAt(iSpeed, restartIn);
 +  Changed();
 +}
 +
@@ -127,7 +140,7 @@ index 6495fef..c7e0ebf 100644
  {
    // this will sometimes be a little bit of due to rounding errors, ie clock might jump a bit when changing speed
    std::unique_lock lock(m_critSection);
-@@ -152,7 +185,12 @@ void CDVDClock::SetSpeed(int iSpeed)
+@@ -152,7 +189,12 @@ void CDVDClock::SetSpeed(int iSpeed)
    current = m_videoRefClock->GetTime();
    if (m_pauseClock)
    {
@@ -141,7 +154,7 @@ index 6495fef..c7e0ebf 100644
      m_pauseClock = 0;
    }
  
-@@ -224,6 +262,22 @@ void CDVDClock::Discontinuity(double clock, double absolute)
+@@ -224,6 +266,44 @@ void CDVDClock::Discontinuity(double clock, double absolute)
    m_bReset = false;
    m_systemAdjust = 0;
    m_speedAdjust = 0;
@@ -151,21 +164,43 @@ index 6495fef..c7e0ebf 100644
 +
 +void CDVDClock::SetPlatformHooks(RestartTimer timer, ChangeListener listener)
 +{
-+  std::unique_lock hooks(m_hookSection);
-+  m_restartTimer = std::move(timer);
-+  m_changeListener = std::move(listener);
++  std::shared_ptr<const PlatformHooks> hooks;
++  if (timer || listener)
++    hooks = std::make_shared<const PlatformHooks>(
++        PlatformHooks{std::move(timer), std::move(listener)});
++  std::unique_lock lock(m_hookSection);
++  m_hooks = std::move(hooks);
++}
++
++std::shared_ptr<const CDVDClock::PlatformHooks> CDVDClock::Hooks() const
++{
++  std::unique_lock lock(m_hookSection);
++  return m_hooks;
++}
++
++std::optional<double> CDVDClock::AskRestart()
++{
++  // the hooks as they are now, asked with no lock held: the platform's answer may
++  // take a while, and nothing of the clock waits for it
++  const auto hooks = Hooks();
++  if (!hooks || !hooks->restartTimer)
++    return std::nullopt;
++  return hooks->restartTimer();
 +}
 +
 +void CDVDClock::Changed()
 +{
-+  std::unique_lock hooks(m_hookSection);
-+  if (m_changeListener)
-+    m_changeListener();
++  const auto hooks = Hooks();
++  if (!hooks || !hooks->changeListener)
++    return;
++  // one at a time, so the platform is told the clock's changes in the order it reads them
++  std::unique_lock told(m_changeSection);
++  hooks->changeListener();
  }
  
  void CDVDClock::SetMaxSpeedAdjust(double speed)
 diff --git a/xbmc/cores/VideoPlayer/DVDClock.h b/xbmc/cores/VideoPlayer/DVDClock.h
-index 773e2c3..c0dcf5a 100644
+index 773e2c3..92356d5 100644
 --- a/xbmc/cores/VideoPlayer/DVDClock.h
 +++ b/xbmc/cores/VideoPlayer/DVDClock.h
 @@ -10,7 +10,9 @@
@@ -178,40 +213,50 @@ index 773e2c3..c0dcf5a 100644
  #include <stdint.h>
  
  class CVideoReferenceClock;
-@@ -57,7 +59,18 @@ public:
+@@ -57,7 +59,27 @@ public:
    bool IsPaused() const;
    void Advance(double time);
  
 +  //! A platform that times the restart of a stopped clock: how long from now, in
 +  //! microseconds, until the clock reads where it stopped (none: at once). Asked by
-+  //! the thread restarting the clock, with it still stopped, outside its lock.
++  //! the thread restarting the clock, with it still stopped, with no lock held. A
++  //! call already made may still run after the hooks are replaced or cleared: they
++  //! hold nothing that goes before the player does.
 +  using RestartTimer = std::function<std::optional<double>()>;
 +  //! Told after the clock stops, restarts or is set again, outside its lock.
 +  using ChangeListener = std::function<void()>;
 +  void SetPlatformHooks(RestartTimer timer, ChangeListener listener);
 +
  protected:
++  struct PlatformHooks
++  {
++    RestartTimer restartTimer;
++    ChangeListener changeListener;
++  };
 +  void SetSpeedAt(int iSpeed, std::optional<double> restartIn);
++  std::shared_ptr<const PlatformHooks> Hooks() const;
++  std::optional<double> AskRestart();
 +  void Changed();
 +
    double SystemToAbsolute(int64_t system) const;
    int64_t AbsoluteToSystem(double absolute) const;
    double SystemToPlaying(int64_t system);
-@@ -84,4 +97,9 @@ protected:
+@@ -84,4 +106,10 @@ protected:
  
    double m_maxspeedadjust;
    CCriticalSection m_speedsection;
 +
-+  // taken before m_critSection, never after it
-+  CCriticalSection m_hookSection;
-+  RestartTimer m_restartTimer;
-+  ChangeListener m_changeListener;
++  // the platform's hooks, copied out under m_hookSection and called with no lock
++  // of the clock's held; m_changeSection keeps the listener's calls in order
++  mutable CCriticalSection m_hookSection;
++  std::shared_ptr<const PlatformHooks> m_hooks;
++  CCriticalSection m_changeSection;
  };
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 2dc2cd4..292dffe 100644
+index 6a8d4b9..f898c60 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2443,6 +2443,40 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2445,6 +2445,43 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
          clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);
          return true;
        });
@@ -222,12 +267,15 @@ index 2dc2cd4..292dffe 100644
 +  // And the clock's own stops, restarts and settings go on the page as they
 +  // happen, a picture or not (the decoder may give none: TV off).
 +  if (m_clock)
++    // Neither hook holds this codec: the clock may finish a call it began after the
++    // codec has gone (it calls them with no lock held); the player's process info and
++    // clock outlive every codec of the player.
 +    m_clock->SetPlatformHooks(
-+        [this]() -> std::optional<double>
++        [&processInfo = m_processInfo]() -> std::optional<double>
 +        {
 +          if (AMLSyncEngine::TakeRestartAsked())
 +            return std::nullopt;
-+          const auto in = m_processInfo.GetTimedResume();
++          const auto in = processInfo.GetTimedResume();
 +          AMLSyncEngine::TakeRestartAsked();
 +          if (in)
 +            CLog::Log(LOGDEBUG, "CAMLCodec: the clock's restart timed by the engine: in {:.3f} ms",
@@ -252,16 +300,16 @@ index 2dc2cd4..292dffe 100644
    // and a start from a saved spot there begins its sound a lead-in ahead of it
    m_processInfo.SetResumeLeadIn(
        []
-@@ -2501,6 +2535,8 @@ CAMLCodec::~CAMLCodec()
-                                m_processInfo.SetResumeLeadIn(nullptr);
-                                m_processInfo.SetGridResume(nullptr);
-                                AMLSyncEngine::SetClockPlacer(nullptr);
-+                               if (m_clock)
-+                                 m_clock->SetPlatformHooks(nullptr, nullptr);
-                              }))
-     CLog::Log(LOGDEBUG, "CAMLCodec: closed after its successor took the player's hooks over: "
-                         "they stay the successor's");
-@@ -4011,7 +4047,9 @@ void CAMLCodec::SetSpeed(int speed)
+@@ -2499,6 +2536,8 @@ void CAMLCodec::ClearPlayerHooks()
+   m_processInfo.SetResumeLeadIn(nullptr);
+   m_processInfo.SetGridResume(nullptr);
+   AMLSyncEngine::SetClockPlacer(nullptr);
++  if (m_clock)
++    m_clock->SetPlatformHooks(nullptr, nullptr);
+ }
+ 
+ CAMLCodec::~CAMLCodec()
+@@ -4010,7 +4049,9 @@ void CAMLCodec::SetSpeed(int speed)
          std::llround(clockUs),
          std::llround((static_cast<double>(before) + static_cast<double>(after - before) / 2.0) *
                       nsPerTick),

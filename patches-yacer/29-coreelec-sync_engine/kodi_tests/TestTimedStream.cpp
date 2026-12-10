@@ -503,30 +503,52 @@ TEST(TimedStreamSeam, EveryRestartOfTheClockIsTimedAndPublished)
   const std::string clock = Read("xbmc/cores/VideoPlayer/DVDClock.cpp");
   const std::string setSpeed = Between(clock, "void CDVDClock::SetSpeed(int iSpeed)", "\n}\n");
   ASSERT_FALSE(setSpeed.empty());
-  const size_t hooks = setSpeed.find("std::unique_lock hooks(m_hookSection);");
-  const size_t asked = setSpeed.find("restartIn = m_restartTimer();");
+  const size_t asked = setSpeed.find("restartIn = AskRestart();");
   const size_t set = setSpeed.find("SetSpeedAt(iSpeed, restartIn);");
   const size_t told = setSpeed.find("Changed();");
-  for (size_t at : {hooks, asked, set, told})
+  for (size_t at : {asked, set, told})
     ASSERT_NE(at, std::string::npos);
-  EXPECT_LT(hooks, asked);
   EXPECT_LT(asked, set);
   EXPECT_LT(set, told);
+  EXPECT_EQ(setSpeed.find("m_hookSection"), std::string::npos) << "no hook lock held across it";
+  // the hooks are copied out under their lock and called with nothing held
+  const std::string ask = Between(clock, "std::optional<double> CDVDClock::AskRestart()", "\n}\n");
+  ASSERT_FALSE(ask.empty());
+  EXPECT_LT(ask.find("const auto hooks = Hooks();"), ask.find("return hooks->restartTimer();"));
+  EXPECT_EQ(ask.find("unique_lock"), std::string::npos);
+  const std::string changed = Between(clock, "void CDVDClock::Changed()", "\n}\n");
+  ASSERT_FALSE(changed.empty());
+  EXPECT_LT(changed.find("const auto hooks = Hooks();"),
+            changed.find("std::unique_lock told(m_changeSection);"));
+  EXPECT_EQ(changed.find("m_hookSection"), std::string::npos);
   EXPECT_NE(clock.find("m_startClock += current + in - m_pauseClock;"), std::string::npos);
   const std::string disc = Between(clock, "void CDVDClock::Discontinuity(double clock, double absolute)", "\n}\n");
   EXPECT_LT(disc.find("lock.unlock();"), disc.find("Changed();"));
-  // Pause sets the speed outside the clock's lock
+  // a pause stops the clock and marks it paused in one step; an un-pause asks the timer
+  // outside the clock's lock, then marks it running and sets its speed in one step
   const std::string pause = Between(clock, "void CDVDClock::Pause(bool pause)", "\nbool CDVDClock::IsPaused");
-  EXPECT_GT(pause.find("SetSpeed(*speed);"), pause.find("\n  }\n  if (!speed)"));
+  ASSERT_FALSE(pause.empty());
+  const std::string stop = Between(pause, "SetSpeedAt(DVD_PLAYSPEED_PAUSE, std::nullopt);", "}");
+  EXPECT_NE(stop.find("m_paused = true;"), std::string::npos);
+  const size_t timer = pause.find("stopped ? AskRestart() : std::nullopt;");
+  const size_t relock = pause.find("std::unique_lock lock(m_critSection);", timer);
+  const size_t running = pause.find("m_paused = false;", relock);
+  const size_t restart = pause.find("SetSpeedAt(m_speedAfterPause, restartIn);", running);
+  for (size_t at : {timer, relock, running, restart})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_EQ(pause.find("SetSpeed("), std::string::npos);
 
   const std::string codec = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
   const std::string reg = Between(codec, "m_clock->SetPlatformHooks(\n", "});\n  // and a start");
   ASSERT_FALSE(reg.empty());
   const size_t skip = reg.find("if (AMLSyncEngine::TakeRestartAsked())");
-  const size_t ask = reg.find("const auto in = m_processInfo.GetTimedResume();");
+  const size_t timed = reg.find("const auto in = processInfo.GetTimedResume();");
   ASSERT_NE(skip, std::string::npos);
-  ASSERT_NE(ask, std::string::npos);
-  EXPECT_LT(skip, ask);
+  ASSERT_NE(timed, std::string::npos);
+  EXPECT_LT(skip, timed);
+  // neither hook holds the codec: a call begun before it goes may end after it
+  EXPECT_NE(reg.find("[&processInfo = m_processInfo]() -> std::optional<double>"), std::string::npos);
+  EXPECT_EQ(reg.find("[this]"), std::string::npos);
   EXPECT_NE(reg.find("AMLSyncEngine::ClockState(stopped);"), std::string::npos);
   EXPECT_NE(reg.find("ClockMoved("), std::string::npos);
   EXPECT_NE(reg.find("stopped ? 0.0 : clock->GetClockSpeed()"), std::string::npos);
@@ -535,46 +557,19 @@ TEST(TimedStreamSeam, EveryRestartOfTheClockIsTimedAndPublished)
             std::string::npos);
 }
 
-// 29_31: a sink opening on the engine's device is told to the listener, once per open, on the
-// opening thread; a close tells nothing; cleared, nothing is told
-TEST(SinkOpen, EveryOpenOnTheEnginesDeviceIsTold)
-{
-  int told = 0;
-  SetSinkOpenListener([&told] { ++told; });
-  SetEngineStreamOpen(true);
-  EXPECT_EQ(told, 1);
-  EXPECT_TRUE(EngineStreamOpen());
-  SetEngineStreamOpen(false);
-  EXPECT_EQ(told, 1);
-  SetEngineStreamOpen(true);
-  EXPECT_EQ(told, 2);
-  SetSinkOpenListener(nullptr);
-  SetEngineStreamOpen(true);
-  EXPECT_EQ(told, 2);
-  SetEngineStreamOpen(false);
-}
-
-// 29_31: the windowing system puts a paused film back on its own time when a sink opens on the
-// engine's device under it (an accurate seek, posted), and only then; it clears the listener
-// when it goes
-TEST(TimedStreamSeam, ASinkOpenedUnderAPausedFilmGoesBackOnItsTime)
+// 29_31: a paused film's stream goes back on its time only for a reopen the caps watcher asked
+// for (EngineCapsReopen), never at a sink open of any other cause (an idle sink reopened, a GUI
+// sound), and with no seek announcement
+TEST(TimedStreamSeam, OnlyACapsReopenPutsAPausedFilmBackOnItsTime)
 {
   const std::string ws = Read("xbmc/windowing/amlogic/WinSystemAmlogic.cpp");
-  const std::string listener = Between(ws, "AMLSyncEngine::SetSinkOpenListener(\n", "});");
-  ASSERT_FALSE(listener.empty());
-  const size_t paused =
-      listener.find("if (!appPlayer || !appPlayer->IsPlaying() || !appPlayer->IsPaused())");
-  const size_t time = listener.find("const int64_t at = appPlayer->GetTime();");
-  const size_t seek = listener.find("PostMsg(TMSG_MEDIA_SEEK_TIME, at);");
-  for (size_t at : {paused, time, seek})
-    ASSERT_NE(at, std::string::npos);
-  EXPECT_LT(paused, time);
-  EXPECT_LT(time, seek);
-  EXPECT_NE(ws.find("AMLSyncEngine::SetSinkOpenListener(nullptr);"), std::string::npos);
-  // the sink tells the engine's device's opens where it marks the stream open
-  const std::string sink = Read("xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp");
-  EXPECT_NE(sink.find("AMLSyncEngine::SetEngineStreamOpen(true);"), std::string::npos);
-  // and the un-pause after a seek while paused is the stream's timed start
+  EXPECT_EQ(ws.find("SetSinkOpenListener"), std::string::npos);
+  EXPECT_EQ(ws.find("TMSG_MEDIA_SEEK_TIME"), std::string::npos);
+  SetEngineStreamOpen(true);
+  EXPECT_TRUE(EngineStreamOpen());
+  SetEngineStreamOpen(false);
+  EXPECT_FALSE(EngineStreamOpen());
+  // the un-pause after a seek while paused is the stream's timed start
   const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
   EXPECT_NE(player.find("m_timedStartOnUnpause = true;"), std::string::npos);
 }

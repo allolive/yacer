@@ -373,6 +373,59 @@ TEST(EngineCapsFollower, AnAnswerIsTheAnswerToItsOwnAsk)
   EXPECT_TRUE(f.Due(3, false).due);
 }
 
+// 29_31: a reopen made under a paused film is said only once the player has put its stream
+// back on the film's time; until then the line says what it said before
+TEST(EngineCapsFollower, AReopenUnderAPausedFilmIsSaidOnceItsStreamIsBack)
+{
+  using AMLSyncEngine::CapsAnswer;
+  CCapsFollower f;
+  f.Due(1, false);
+  auto ask = f.Due(2, true);
+  ASSERT_TRUE(ask.due);
+  f.Answered(ask.number, CapsAnswer::WAITS);
+  ask = f.Due(2, false);
+  ASSERT_TRUE(ask.due) << "the add-on's pause";
+  f.Answered(ask.number, CapsAnswer::REOPENED);
+  EXPECT_TRUE(f.TakeReopened());
+  EXPECT_FALSE(f.TakeReopened()) << "once";
+  f.HoldReopened(true);
+  EXPECT_EQ(f.Line(), "2 waits") << "the add-on stays paused";
+  f.HoldReopened(false);
+  EXPECT_EQ(f.Line(), "2 reopened");
+  // a sink kept is no reopen
+  ask = f.Due(3, false);
+  f.Answered(ask.number, CapsAnswer::KEPT);
+  EXPECT_FALSE(f.TakeReopened());
+  // an answer to an earlier ask is no reopen of the last
+  const auto first = f.Due(4, true);
+  const auto second = f.Due(5, true);
+  f.Answered(first.number, CapsAnswer::REOPENED);
+  EXPECT_FALSE(f.TakeReopened());
+  f.Answered(second.number, CapsAnswer::REOPENED);
+  EXPECT_TRUE(f.TakeReopened());
+}
+
+// The player's restore seek, reached through the codec: none to ask without one, and nothing to
+// wait for once it has gone
+TEST(EngineCapsFollower, TheRestoreSeekIsAskedOfThePlayerWhileACodecHoldsIt)
+{
+  AMLSyncEngine::SetRestoreSeeker({});
+  EXPECT_FALSE(AMLSyncEngine::AskRestoreSeek().has_value());
+  EXPECT_TRUE(AMLSyncEngine::RestoreSeekMade(1));
+  unsigned int asked = 0;
+  unsigned int made = 0;
+  AMLSyncEngine::SetRestoreSeeker({[&asked] { return ++asked; },
+                                   [&made](unsigned int ask) { return made >= ask; }});
+  const auto ask = AMLSyncEngine::AskRestoreSeek();
+  ASSERT_TRUE(ask.has_value());
+  EXPECT_EQ(*ask, 1u);
+  EXPECT_FALSE(AMLSyncEngine::RestoreSeekMade(*ask));
+  made = 1;
+  EXPECT_TRUE(AMLSyncEngine::RestoreSeekMade(*ask));
+  AMLSyncEngine::SetRestoreSeeker({});
+  EXPECT_TRUE(AMLSyncEngine::RestoreSeekMade(2)) << "the codec gone: nothing to wait for";
+}
+
 // The answer travels in one word from ActiveAE's thread to the watcher's, taken once.
 TEST(EngineCapsFollower, TheAnswerIsTakenWithItsAskOnce)
 {
