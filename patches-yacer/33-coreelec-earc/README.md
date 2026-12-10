@@ -9,9 +9,9 @@ audio to the box. Measured with a TV playing: eARC connected, Dolby TrueHD
 (MAT) and Dolby Digital Plus with Atmos captured intact, the TrueHD decoding to
 the same samples as the source.
 
-Probe failures unpublish the receiver (05), and after a suspend the receiver attends
-the cable again once hdmitx has reported it (06): the board has no hdmitx_5v pin whose
-pulse would do it.
+Probe failures unpublish the receiver (05). After a suspend the receiver attends the
+cable again (06): once every device has resumed, it takes the hot-plug state hdmitx read
+in its own resume, since the board has no hdmitx_5v pin whose pulse would report it.
 
 The receiver lists LPCM as 8 channels in the capabilities it hands to the TV (07); with
 2 listed, a source the TV decoded to 5.1 or 7.1 arrived as stereo.

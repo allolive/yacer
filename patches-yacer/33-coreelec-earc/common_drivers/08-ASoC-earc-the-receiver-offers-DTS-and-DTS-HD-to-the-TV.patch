@@ -11,6 +11,8 @@ listed: DTS (44.1 and 48 kHz, 8 channels, up to 1536 kbit/s) and DTS-HD (44.1 to
 Measured with the TV used here (an LG): it sends only Dolby formats over eARC, so a DTS source
 arrives as silence whatever the box lists; this is for TVs that do send DTS.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
 ---
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c

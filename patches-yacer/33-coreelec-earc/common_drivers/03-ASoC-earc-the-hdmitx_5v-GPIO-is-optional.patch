@@ -3,6 +3,8 @@ Subject: [PATCH] ASoC: earc: the hdmitx_5v GPIO is optional
 
 Boards without it logged an invalid GPIO.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -3416,7 +3416,8 @@

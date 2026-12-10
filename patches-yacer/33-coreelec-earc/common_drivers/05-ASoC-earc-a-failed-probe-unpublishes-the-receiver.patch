@@ -2,17 +2,25 @@ From: allolive <160342668+allolive@users.noreply.github.com>
 Subject: [PATCH] ASoC: earc: a failed probe unpublishes the receiver, a GPIO error fails it
 
 The eARC node is now enabled on a board, so its probe error paths can be reached.
-They returned with s_earc and the hdmitx hot-plug callbacks still pointing at memory
-devm frees, so the next hot-plug called into freed memory, and left the sound component
-registered. The error paths now unpublish both and unregister the component.
+They returned with s_earc, the hdmitx and hdmirx hot-plug callbacks and the same-source
+ops still pointing at memory devm frees, so the next hot-plug called into freed memory,
+and left the sound component registered. A hot-plug callback that ran during the probe
+may also have queued work on that memory. The error paths now unpublish all of them,
+cancel that work, waiting for any that is running, and unregister the component.
 
 gpiod_get_optional() returns an ERR_PTR for an error other than "absent" (a deferred
 probe included); the probe ignored it and carried the pointer. It now fails the probe,
-so the descriptor is only ever NULL or valid.
+so the descriptor is only ever NULL or valid. It returns before anything is registered,
+so it has nothing to undo. The descriptor itself is now devm-managed: a probe that fails
+later, or a removal, used to keep the GPIO requested.
 
 A receiver-only chip returned from earc_resume() before setting resumed, so the clock
 enable in the hot-plug callback ran on every plug.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
+index f0c34ac..9ecdb33 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -2383,8 +2383,10 @@ static void earc_resume(void)
@@ -27,10 +35,14 @@ enable in the hot-plug callback ran on every plug.
  
  	dev_info(p_earc->dev, "%s arc_version %d, earc mode is %d\n",
  		__func__, p_earc->chipinfo->arc_version, p_earc->tx_earc_mode);
-@@ -3418,6 +3420,9 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3416,8 +3418,11 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 			}
+ 		}
  
- 		p_earc->hdmitx_5v_desc = gpiod_get_optional(dev, "hdmitx_5v",
- 							  GPIOF_OUT_INIT_HIGH);
+-		p_earc->hdmitx_5v_desc = gpiod_get_optional(dev, "hdmitx_5v",
+-							  GPIOF_OUT_INIT_HIGH);
++		p_earc->hdmitx_5v_desc = devm_gpiod_get_optional(dev, "hdmitx_5v",
++							       GPIOF_OUT_INIT_HIGH);
 +		if (IS_ERR(p_earc->hdmitx_5v_desc))
 +			return dev_err_probe(dev, PTR_ERR(p_earc->hdmitx_5v_desc),
 +					     "hdmitx_5v gpio\n");
@@ -46,7 +58,7 @@ enable in the hot-plug callback ran on every plug.
  		}
  	}
  
-@@ -3563,12 +3568,27 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3563,12 +3568,33 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_rx %u\n", p_earc->irq_earc_rx);
@@ -65,10 +77,16 @@ enable in the hot-plug callback ran on every plug.
 +	 */
 +	if (!IS_ERR_OR_NULL(p_earc->rx_top_map))
 +		unregister_earcrx_callback();
++	if (!IS_ERR_OR_NULL(p_earc->tx_top_map)) {
 +#ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
-+	if (!IS_ERR_OR_NULL(p_earc->tx_top_map))
 +		unregister_earctx_callback();
 +#endif
++		register_samesrc_ops(SHAREBUFFER_EARCTX, NULL);
++		/* queued by a hot-plug callback that ran before the failure */
++		cancel_work_sync(&p_earc->earctx_reg_init_work);
++		cancel_delayed_work_sync(&p_earc->send_uevent_work);
++	}
++	cancel_work_sync(&p_earc->work);
 +	s_earc = NULL;
 +	snd_soc_unregister_component(&pdev->dev);
 +	return ret;

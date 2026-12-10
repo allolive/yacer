@@ -4,6 +4,8 @@ Subject: [PATCH] arm64: dts: ugoos am9 pro: add eARC input, disabled
 The receiver and its sound card link, off until the dtb.xml option turns both
 on. No hdmitx_5v GPIO: the reference soundbar's GPIOH_6 is UART C RX here.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
 --- a/arch/arm64/boot/dts/amlogic/s6_s905x5_ugoos_am9_pro.dts
 +++ b/arch/arm64/boot/dts/amlogic/s6_s905x5_ugoos_am9_pro.dts
 @@ -17,3 +17,27 @@

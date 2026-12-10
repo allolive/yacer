@@ -3,72 +3,120 @@ Subject: [PATCH] ASoC: earc: the receiver attends the cable again after a resume
 
 After a suspend the receiver is shut down, and nothing brings it back on a board
 without the hdmitx_5v pin: the hdmitx callback only fires when the hot-plug line
-changes and it did not. Measured on the AM9 Pro: after a resume the receiver reports
-that nothing is attended while the TV still believes ARC is active.
+changes, and across a suspend it need not have. Measured on the AM9 Pro: after a resume
+the receiver reports that nothing is attended while the TV still believes ARC is active.
 
-earc_resume() now schedules one work, 500 ms later, that registers the hdmitx callback
-again. hdmitx reads the real hot-plug line on registration and calls back if it is high,
-exactly as the probe does at boot, so a cable that went away during the suspend is not
-re-armed. Boards with the pin keep the pulse. Run once per resume, cancelled on
-suspend, never from a timer loop or a CEC message.
+hdmitx reads the hot-plug line again in its own resume and keeps it as its state, which
+get_hpd_state() returns. The driver now hands that state to the receiver from a PM
+.complete callback: the PM core runs .complete only after every device's .resume has
+returned, so hdmitx's reading is the one after this resume, whatever order the two
+devices resume in. A cable that went away during the suspend is reported as gone.
+Boards with the pin keep the pulse. Once per resume, never from a timer or a CEC message.
 
+The driver's suspend and resume move from the legacy platform callbacks into dev_pm_ops,
+for .complete: the platform bus ignores the legacy pair once a driver has dev_pm_ops.
+SET_SYSTEM_SLEEP_PM_OPS keeps them on the same transitions the legacy pair served.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/include/linux/amlogic/media/sound/hdmi_earc.h b/include/linux/amlogic/media/sound/hdmi_earc.h
+index b2dd8a9..b0af584 100644
+--- a/include/linux/amlogic/media/sound/hdmi_earc.h
++++ b/include/linux/amlogic/media/sound/hdmi_earc.h
+@@ -8,6 +8,8 @@
+ 
+ int register_earcrx_callback(void (*callback)(bool st));
+ void unregister_earcrx_callback(void);
++/* hdmitx's hot-plug state, as its last hot-plug event or resume read it */
++int get_hpd_state(void);
+ int register_earctx_callback(void (*callback)(int earc_port, bool st));
+ void unregister_earctx_callback(void);
+ 
+diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
+index 9ecdb33..e516d70 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
-@@ -204,6 +204,7 @@ struct earc {
- 	struct delayed_work rx_stable_work;
- 	struct delayed_work rx_pll_detect_work;
- 	struct delayed_work hdmitx_5v_work;
-+	struct delayed_work rx_rearm_work;
- 
- 	struct samesource_info ss_info;
- 
-@@ -2382,6 +2383,9 @@ static void earc_resume(void)
+@@ -280,6 +280,8 @@ struct earc {
+ 	bool tx_reset_hpd;
+ 	bool tx_mute;
+ 	bool resumed;
++	/* earc_platform_complete() reports the cable to the receiver */
++	bool rx_hpd_after_resume;
+ 	/* stream ready to read the channel status and audio type */
+ 	bool stream_stable;
+ 	bool bch_err;
+@@ -2382,6 +2384,9 @@ static void earc_resume(void)
  		/* keep 5v low for 300ms */
  		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
  		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
-+		/* no pin to pulse: let hdmitx report the cable again, see rx_rearm_work_func() */
-+		if (!p_earc->hdmitx_5v_desc)
-+			schedule_delayed_work(&p_earc->rx_rearm_work, msecs_to_jiffies(500));
++		/* no pin to pulse: see earc_platform_complete() */
++		if (!p_earc->hdmitx_5v_desc && !IS_ERR_OR_NULL(p_earc->rx_top_map))
++			p_earc->rx_hpd_after_resume = true;
  	}
  	if (!p_earc->chipinfo->tx_enable) {
  		p_earc->resumed = true;
-@@ -3164,6 +3168,23 @@ void earc_hdmitx_hpdst(bool st)
- 	earcrx_init(st);
+@@ -3610,9 +3615,9 @@ int earc_platform_remove(struct platform_device *pdev)
+ 	return 0;
  }
  
+-static int earc_platform_resume(struct platform_device *pdev)
++static int __maybe_unused earc_platform_resume(struct device *dev)
+ {
+-	struct earc *p_earc = dev_get_drvdata(&pdev->dev);
++	struct earc *p_earc = dev_get_drvdata(dev);
+ 
+ 	if (!p_earc->resumed)
+ 		earc_resume();
+@@ -3620,10 +3625,27 @@ static int earc_platform_resume(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static int earc_platform_suspend(struct platform_device *pdev,
+-	pm_message_t state)
 +/*
-+ * After a resume nothing tells the receiver the cable is still there: the
-+ * hdmitx callback only fires when the hot-plug line changes, and it did not.
-+ * A board with the hdmitx_5v pin gets that event from the pulse on it; a board
-+ * without the pin gets it here. Registering the callback again makes hdmitx
-+ * read the real hot-plug line and call back if it is high, which is what the
-+ * probe does at boot. Once per resume, never from a timer or a CEC message.
++ * After a resume nothing tells the receiver whether the cable is there: the
++ * hdmitx callback only fires when the hot-plug line changes, and across a
++ * suspend it need not have. A board with the hdmitx_5v pin gets that event
++ * from the pulse on it; a board without the pin gets the state here. This
++ * runs once all devices have resumed, so hdmitx has read the hot-plug line
++ * again in its own resume, and get_hpd_state() is that reading.
 + */
-+static void rx_rearm_work_func(struct work_struct *p_work)
-+{
-+	struct earc *p_earc = container_of(p_work, struct earc, rx_rearm_work.work);
++static void earc_platform_complete(struct device *dev)
+ {
+-	struct earc *p_earc = dev_get_drvdata(&pdev->dev);
++	struct earc *p_earc = dev_get_drvdata(dev);
 +
-+	if (!p_earc->resumed)
++	if (!p_earc->rx_hpd_after_resume)
 +		return;
-+	register_earcrx_callback(earc_hdmitx_hpdst);
++	p_earc->rx_hpd_after_resume = false;
++	earc_hdmitx_hpdst(get_hpd_state());
 +}
 +
- static int earcrx_cmdc_setup(struct earc *p_earc)
- {
- 	int ret = 0;
-@@ -3556,6 +3577,7 @@ static int earc_platform_probe(struct platform_device *pdev)
- 		INIT_DELAYED_WORK(&p_earc->rx_stable_work, rx_stable_work_func);
- 		INIT_DELAYED_WORK(&p_earc->rx_pll_detect_work, rx_pll_detect_work_func);
- 		INIT_DELAYED_WORK(&p_earc->hdmitx_5v_work, hdmitx_5v_work_func);
-+		INIT_DELAYED_WORK(&p_earc->rx_rearm_work, rx_rearm_work_func);
- 		if (!p_earc->chipinfo->ana_auto_cal)
- 			earcrx_efuse_trim_set(p_earc->rx_top_map);
++static int __maybe_unused earc_platform_suspend(struct device *dev)
++{
++	struct earc *p_earc = dev_get_drvdata(dev);
  
-@@ -3627,6 +3649,7 @@ static int earc_platform_suspend(struct platform_device *pdev,
- 		cancel_delayed_work(&p_earc->rx_stable_work);
- 		cancel_delayed_work(&p_earc->rx_pll_detect_work);
- 		cancel_delayed_work(&p_earc->hdmitx_5v_work);
-+		cancel_delayed_work_sync(&p_earc->rx_rearm_work);
- 	}
- 	if (p_earc->chipinfo->tx_enable) {
- 		cancel_delayed_work(&p_earc->tx_resume_work);
+ 	if (p_earc->chipinfo->rx_enable) {
+ 		/* disconnect when suspend */
+@@ -3679,15 +3701,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 	return 0;
+ }
+ 
++static const struct dev_pm_ops earc_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(earc_platform_suspend, earc_platform_resume)
++	.complete = earc_platform_complete,
++};
++
+ struct platform_driver earc_driver = {
+ 	.driver = {
+ 		.name           = DRV_NAME,
+ 		.of_match_table = earc_device_id,
++		.pm             = &earc_pm_ops,
+ 	},
+ 	.probe = earc_platform_probe,
+-	.suspend = earc_platform_suspend,
+ 	.remove = earc_platform_remove,
+-	.resume  = earc_platform_resume,
+ };
+ 
+ int __init earc_init(void)

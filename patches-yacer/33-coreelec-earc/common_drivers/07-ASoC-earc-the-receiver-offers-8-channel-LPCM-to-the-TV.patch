@@ -12,6 +12,8 @@ The LPCM descriptor now lists 8 channels at 32 to 192 kHz, 16, 20 and 24 bit. Th
 keeps its 3 bytes, so the block lengths are unchanged. The speaker allocation block already
 lists the 7.1 layout.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
 ---
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c

@@ -4,6 +4,8 @@ Subject: [PATCH] ASoC: aml-card: keep the error of the DAI name lookup
 Every failure became -EINVAL, -EPROBE_DEFER included: a card whose DAI was not
 registered yet failed for good instead of being probed again.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
 --- a/sound/soc/amlogic/auge/card_utils.c
 +++ b/sound/soc/amlogic/auge/card_utils.c
 @@ -153,10 +153,11 @@

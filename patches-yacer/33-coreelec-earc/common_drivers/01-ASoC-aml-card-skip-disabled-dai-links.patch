@@ -4,6 +4,8 @@ Subject: [PATCH] ASoC: aml-card: skip disabled dai links
 A link node with status "disabled" was still parsed, so a link to a disabled
 DAI took the whole sound card down.
 
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
 --- a/sound/soc/amlogic/auge/card.c
 +++ b/sound/soc/amlogic/auge/card.c
 @@ -1234,7 +1234,7 @@
