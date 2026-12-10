@@ -235,21 +235,28 @@ TEST(EngineCapsReopen, AReopenUnderAPausedFilmRestoresItsStreamFirst)
   EXPECT_LT(release, write);
   EXPECT_EQ(Read("xbmc/utils/AMLSyncEngine.h").find("SinkOpenListener"), std::string::npos);
 
+  // the player takes the ask ahead of its messages, each pass (what it does with it: RestoreSeek)
   const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
-  const size_t take = player.find("m_processInfo->RestoreSeekAsked(); ask != m_restoreSeekTaken");
-  const size_t messages = player.find("HandleMessages();", take);
+  const std::string process = Body(player, "void CVideoPlayer::Process()");
+  ASSERT_FALSE(process.empty());
+  const size_t take = process.find("ProcessRestoreSeek();");
+  const size_t messages = process.find("HandleMessages();", take);
   ASSERT_NE(take, std::string::npos);
   ASSERT_NE(messages, std::string::npos);
-  const std::string taken = player.substr(take, messages - take);
-  for (const char* part : {"m_State.canseek && !m_pInputStream->IsRealtime()",
-                           "m_playSpeed == DVD_PLAYSPEED_PAUSE", "mode.accurate = true;",
-                           "mode.trickplay = true;", "mode.sync = true;",
-                           "m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));",
-                           "m_processInfo->SetRestoreSeekMade(ask);"})
-    EXPECT_NE(taken.find(part), std::string::npos) << part;
-  EXPECT_EQ(taken.find("OnPlayBackSeek"), std::string::npos);
-  EXPECT_NE(player.find("m_processInfo->SetRestoreSeekMade(std::exchange(m_restoreSeekFlushed, 0u));"),
-            std::string::npos);
+  const std::string restore = Body(player, "void CVideoPlayer::ProcessRestoreSeek()");
+  ASSERT_FALSE(restore.empty());
+  EXPECT_EQ(restore.find("OnPlayBackSeek"), std::string::npos);
+  // said there only
+  const auto count = [](const std::string& text)
+  {
+    int n = 0;
+    for (size_t at = text.find("SetRestoreSeekMade"); at != std::string::npos;
+         at = text.find("SetRestoreSeekMade", at + 1))
+      ++n;
+    return n;
+  };
+  EXPECT_GT(count(restore), 0);
+  EXPECT_EQ(count(player), count(restore));
 }
 
 // ActiveAE lists the devices again and decides before anything is unconfigured;

@@ -175,3 +175,20 @@ yacer_add_test(
   DEFINES KODI_SOURCE_DIR="${KODI_SOURCE}"
   LIBRARIES pthread
 )
+
+# A Virtual Sound toggle while paused (29_31): ProcessRestoreSeek, extracted
+# unchanged from the patched tree, against a stand-in message queue and process
+# info, through what can become of the seek it queues; the ask is said made
+# once the streams are on the clock again, or at once when nothing was flushed,
+# whatever the seek's fate, with nothing outside the player to end the wait.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/videoplayer_restore_seek_sections.py")
+execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/videoplayer_restore_seek_sections.py"
+  "${KODI_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/restore_seek"
+  COMMAND_ERROR_IS_FATAL ANY)
+yacer_add_test(
+  NAME RestoreSeek
+  STANDARD 20
+  SOURCES TestRestoreSeek.cpp
+  INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}/restore_seek
+)
