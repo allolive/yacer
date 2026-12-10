@@ -7,8 +7,12 @@ changes, and across a suspend it need not have. Measured on the AM9 Pro: after a
 the receiver reports that nothing is attended while the TV still believes ARC is active.
 
 hdmitx reads the hot-plug line again in its own resume and keeps it as its state, which
-get_hpd_state() returns (declared by hdmitx's own hdmi_tx_ext.h, which the driver
-includes where hdmitx is built). The driver now hands that state to the receiver from a PM
+get_hpd_state() returns. It is in hdmi_tx_ext.c, which asks tx20 or tx21, whichever
+is built, and is itself built into the media module whatever hdmitx is configured,
+like the earcrx callback registration from the same file the driver already calls
+unguarded; it is declared beside that registration in hdmi_earc.h, so the call is
+built wherever the driver is (hdmi_tx_ext.h, included only with CONFIG_AMLOGIC_HDMITX,
+would leave a tx21-only kernel without it). The driver now hands that state to the receiver from a PM
 .complete callback: the PM core runs .complete only after every device's .resume has
 returned, so hdmitx's reading is the one after this resume, whatever order the two
 devices resume in. A cable that went away during the suspend is reported as gone.
@@ -20,8 +24,23 @@ SET_SYSTEM_SLEEP_PM_OPS keeps them on the same transitions the legacy pair serve
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
+diff --git a/include/linux/amlogic/media/sound/hdmi_earc.h b/include/linux/amlogic/media/sound/hdmi_earc.h
+index b2dd8a9..efe6908 100644
+--- a/include/linux/amlogic/media/sound/hdmi_earc.h
++++ b/include/linux/amlogic/media/sound/hdmi_earc.h
+@@ -8,6 +8,10 @@
+ 
+ int register_earcrx_callback(void (*callback)(bool st));
+ void unregister_earcrx_callback(void);
++/* hdmitx's hot-plug state (hdmi_tx_ext.c, as the two above), as its last
++ * hot-plug event or its resume read it
++ */
++int get_hpd_state(void);
+ int register_earctx_callback(void (*callback)(int earc_port, bool st));
+ void unregister_earctx_callback(void);
+ 
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index 65b7785..59d7544 100644
+index 078889f..c7a8cfa 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -290,6 +290,8 @@ struct earc {
@@ -33,7 +52,7 @@ index 65b7785..59d7544 100644
  	/* stream ready to read the channel status and audio type */
  	bool stream_stable;
  	bool bch_err;
-@@ -2449,6 +2451,9 @@ static void earc_resume(void)
+@@ -2436,6 +2438,9 @@ static void earc_resume(struct earc *p_earc)
  		/* keep 5v low for 300ms */
  		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
  		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
@@ -43,7 +62,7 @@ index 65b7785..59d7544 100644
  	}
  	if (!p_earc->chipinfo->tx_enable) {
  		p_earc->resumed = true;
-@@ -3718,9 +3723,9 @@ int earc_platform_remove(struct platform_device *pdev)
+@@ -3708,9 +3713,9 @@ int earc_platform_remove(struct platform_device *pdev)
  	return 0;
  }
  
@@ -54,8 +73,8 @@ index 65b7785..59d7544 100644
 +	struct earc *p_earc = dev_get_drvdata(dev);
  
  	if (!p_earc->resumed)
- 		earc_resume();
-@@ -3728,10 +3733,30 @@ static int earc_platform_resume(struct platform_device *pdev)
+ 		earc_resume(p_earc);
+@@ -3718,10 +3723,33 @@ static int earc_platform_resume(struct platform_device *pdev)
  	return 0;
  }
  
@@ -77,10 +96,13 @@ index 65b7785..59d7544 100644
 +	if (!p_earc->rx_hpd_after_resume)
 +		return;
 +	p_earc->rx_hpd_after_resume = false;
-+#ifdef CONFIG_AMLOGIC_HDMITX
-+	/* hdmi_tx_ext.h: hdmitx's own reading; no hdmitx, no cable state to give */
++	/*
++	 * hdmitx's own reading: hdmi_tx_ext.c asks tx20 or tx21, whichever is
++	 * built, and is itself built into the media module whatever hdmitx is
++	 * configured, as the earcrx callback registration this driver already
++	 * calls; with no hdmitx started it reads as no cable
++	 */
 +	earc_hdmitx_hpdst(get_hpd_state());
-+#endif
 +}
 +
 +static int __maybe_unused earc_platform_suspend(struct device *dev)
@@ -89,7 +111,7 @@ index 65b7785..59d7544 100644
  
  	if (p_earc->chipinfo->rx_enable) {
  		/* disconnect when suspend */
-@@ -3772,15 +3797,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
+@@ -3762,15 +3790,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
  	return 0;
  }
  
