@@ -12,7 +12,8 @@ white and its 709 to 2020 matrix the three shares, its SDR is decoded with
 BT.1886's 2.4 instead of 2.2, the graphics layers are converted instead of passing as they are, at the
 conversion's own gain or, with the optional pair, at that gain times the
 multiplier, no channel past the cap (the driver scales its own gain, which no
-caller needs to know), and the HDR infoframe
+caller needs to know; the multiplier has no upper limit of its own, as the cap
+bounds what it gives), and the HDR infoframe
 states the white sent. Where SBTM supplies the matrix nothing is done.
 
 While it is in force the policy reads as forced; the HDMI driver is told to
@@ -367,10 +368,10 @@ index 5cb463e..b3cab05 100644
  static inline void amvideo_fs3d_snapshot(struct fs3d_snapshot *out)
 diff --git a/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h b/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h
 new file mode 100644
-index 0000000..ac86a2f
+index 0000000..3fb1850
 --- /dev/null
 +++ b/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,157 @@
 +/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
 +/*
 + * Frame-sequential 3D: SDR sent as HDR10, brightened and white balanced by the
@@ -440,8 +441,11 @@ index 0000000..ac86a2f
 +	}
 +	if ((n != 4 && n != 6) || v.white < 100 || v.white > 10000)
 +		return false;
-+	if (n == 6 && (v.gfx < FS3D_SDR_HDR_UNITY || v.gfx > 100 * FS3D_SDR_HDR_UNITY ||
-+		       v.cap < 100 || v.cap > 10000))
++	/*
++	 * no upper limit on the multiplier: the cap bounds the gain it gives,
++	 * and the product is taken in 64 bits
++	 */
++	if (n == 6 && (v.gfx < FS3D_SDR_HDR_UNITY || v.cap < 100 || v.cap > 10000))
 +		return false;
 +	for (i = 0; i < 3; i++)
 +		if (v.gain[i] < 250 || v.gain[i] > FS3D_SDR_HDR_UNITY)
@@ -467,14 +471,14 @@ index 0000000..ac86a2f
 +static inline u32 fs3d_sdr_hdr_gfx_gain(u32 own, const struct fs3d_sdr_hdr *v)
 +{
 +	u32 cap = v->cap * FS3D_SDR_HDR_OOTF_ONE / 10000;
-+	u32 gain = (u32)div64_u64((u64)own * v->gfx + FS3D_SDR_HDR_UNITY / 2,
-+				  FS3D_SDR_HDR_UNITY);
++	u64 gain = div64_u64((u64)own * v->gfx + FS3D_SDR_HDR_UNITY / 2,
++			     FS3D_SDR_HDR_UNITY);
 +
 +	if (!v->gfx)
 +		return own;
 +	if (gain > cap)
 +		gain = cap;
-+	return gain > own ? gain : own;
++	return gain > own ? (u32)gain : own;
 +}
 +
 +/* the BT.709 to BT.2020 matrix, with each BT.2020 row's share of the white */

@@ -45,8 +45,11 @@ TEST(Fs3dSdrHdr, TakesAMultiplierAndACapForTheGraphicsToo)
   // left out, they keep the conversion's own gain
   ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000\n", &v));
   EXPECT_EQ(v.gfx, 0U);
+  // no upper limit on the multiplier: the cap bounds what it gives
+  ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000 4000000000 1740\n", &v));
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(16, &v), 89U);
   for (const char* text : {"1018 965 878 1000 5567", "1018 965 878 1000 999 1740",
-                           "1018 965 878 1000 100001 1740", "1018 965 878 1000 5567 99",
+                           "1018 965 878 1000 5567 99",
                            "1018 965 878 1000 5567 10001", "1018 965 878 1000 5567 1740 7"})
     EXPECT_FALSE(fs3d_sdr_hdr_parse(text, &v)) << text;
 }
