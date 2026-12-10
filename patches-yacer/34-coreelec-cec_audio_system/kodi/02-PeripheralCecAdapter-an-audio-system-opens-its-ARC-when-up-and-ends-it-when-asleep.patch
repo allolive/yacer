@@ -6,7 +6,9 @@ nothing told the TV that this device had come up or gone to sleep: after a suspe
 a reboot the TV kept an audio return channel open to a device that no longer took it.
 A client that is an audio system now opens that channel through libCEC's own call for
 it (AudioSystemStartArc, the libcec patches of this group) once Kodi's CEC client is
-up and on wake, and ends it on sleep (AudioSystemEndArc). Reboot and shutdown end it
+up and on wake, and ends it on sleep (AudioSystemEndArc). The opening runs on the
+adapter's own thread, the wake only queuing it: the exchange takes up to a second a
+step, which the announcement thread does not wait for. Reboot and shutdown end it
 from libCEC's own client close.
 
 An audio system is never made the active source: Kodi's activation at the client's
@@ -19,10 +21,18 @@ guarded by the audio-system device type, nothing for any other device type.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index 9db147e..43bdfdf 100644
+index 9db147e..8d137fc 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-@@ -279,6 +279,9 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -204,6 +204,7 @@ void CPeripheralCecAdapter::ResetMembers(void)
+   m_bIsRunning = false;
+   m_bDeviceRemoved = false;
+   m_bActiveSourcePending = false;
++  m_bArcStartPending = false;
+   m_bStandbyPending = false;
+   m_bActiveSourceBeforeStandby = false;
+   m_bOnPlayReceived = false;
+@@ -279,6 +280,9 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
        std::unique_lock lock(m_critSection);
        m_bGoingToStandby = true;
      }
@@ -32,17 +42,21 @@ index 9db147e..43bdfdf 100644
      UnregisterDevice();
    }
    else if (flag == ANNOUNCEMENT::System && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
-@@ -295,6 +298,9 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -295,6 +299,13 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
        }
        if (bActivate)
          ActivateSource();
-+      // ... and waking opens it again (an audio system is no source: ProcessActivateSource)
++      // ... and waking opens it again, on the adapter's own thread (ProcessActivateSource): the
++      // exchange with the TV takes up to a second a step, not this announcement's time
 +      if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
-+        m_cecAdapter->AudioSystemStartArc();
++      {
++        std::unique_lock lock(m_critSection);
++        m_bArcStartPending = true;
++      }
      }
    }
    else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
-@@ -484,6 +490,10 @@ void CPeripheralCecAdapter::Process(void)
+@@ -484,6 +495,10 @@ void CPeripheralCecAdapter::Process(void)
        RequestAmpAudioStatus();
    }
  
@@ -53,7 +67,7 @@ index 9db147e..43bdfdf 100644
    CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
        this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
  
-@@ -2209,8 +2219,10 @@ void CPeripheralCecAdapterUpdateThread::UpdateAudioSystemStatus(void)
+@@ -2209,8 +2224,10 @@ void CPeripheralCecAdapterUpdateThread::UpdateAudioSystemStatus(void)
  
  bool CPeripheralCecAdapterUpdateThread::SetInitialConfiguration(void)
  {
@@ -66,13 +80,38 @@ index 9db147e..43bdfdf 100644
      m_adapter->m_cecAdapter->SetActiveSource();
  
    // devices to wake are set
-@@ -2369,7 +2381,8 @@ void CPeripheralCecAdapter::ProcessActivateSource(void)
+@@ -2362,14 +2379,21 @@ void CPeripheralCecAdapter::ActivateSource(void)
+ void CPeripheralCecAdapter::ProcessActivateSource(void)
+ {
+   bool bActivate(false);
++  bool bStartArc(false);
+ 
+   {
+     std::unique_lock lock(m_critSection);
+     bActivate = m_bActiveSourcePending;
      m_bActiveSourcePending = false;
++    bStartArc = m_bArcStartPending;
++    m_bArcStartPending = false;
    }
  
 -  if (bActivate)
++  if (bStartArc)
++    m_cecAdapter->AudioSystemStartArc();
++
 +  // an audio system is never the active source: it keeps its audio return channel instead
 +  if (bActivate && !m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
      m_cecAdapter->SetActiveSource();
  }
  
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+index f344e66..af9b468 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -323,6 +323,7 @@ private:
+   mutable CCriticalSection m_critSection;
+   CEC::libcec_configuration m_configuration;
+   bool m_bActiveSourcePending;
++  bool m_bArcStartPending; //!< an audio system's channel to open on the adapter's thread
+   bool m_bStandbyPending;
+   CDateTime m_preventActivateSourceOnPlay;
+   bool m_bActiveSourceBeforeStandby;

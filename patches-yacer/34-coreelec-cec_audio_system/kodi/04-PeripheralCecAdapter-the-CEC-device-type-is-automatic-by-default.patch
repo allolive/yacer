@@ -68,7 +68,7 @@ index c5033de..25cf1a9 100644
  
      <setting key="device_name" type="string" value="CoreELEC" order="20" label="36059" />
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index b3d9b1a..a5cfcc7 100644
+index 9d2c05c..2fa29f2 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 @@ -32,6 +32,9 @@
@@ -89,7 +89,7 @@ index b3d9b1a..a5cfcc7 100644
  #define LOCALISED_ID_ALWAYS 36055
  #define LOCALISED_ID_UNLESS_PLAYING 36056
  #define LOCALISED_ID_VOLUME_ALWAYS 20422
-@@ -1913,6 +1917,15 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+@@ -1918,6 +1922,15 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
    // device name 'XBMC'
    snprintf(m_configuration.strDeviceName, 13, "%s", GetSettingString("device_name").c_str());
  
@@ -105,7 +105,7 @@ index b3d9b1a..a5cfcc7 100644
    // set the primary device type
    m_configuration.deviceTypes.Clear();
    switch (GetSettingInt("device_type"))
-@@ -1926,6 +1939,18 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+@@ -1931,6 +1944,18 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
      case LOCALISED_ID_AUDIO_SYSTEM:
        m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
        break;
@@ -125,19 +125,18 @@ index b3d9b1a..a5cfcc7 100644
      default:
        m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_RECORDING_DEVICE);
 diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
-index 3a2a046..884492a 100644
+index 3a2a046..780cb07 100644
 --- a/xbmc/utils/AMLUtils.cpp
 +++ b/xbmc/utils/AMLUtils.cpp
-@@ -7,6 +7,8 @@
+@@ -7,6 +7,7 @@
   */
  
  #include <fcntl.h>
-+#include <filesystem>
 +#include <fstream>
  #include <regex>
  #include <string.h>
  #include <sys/ioctl.h>
-@@ -291,6 +293,19 @@ bool aml_support_dolby_vision()
+@@ -291,6 +292,19 @@ bool aml_support_dolby_vision()
    return (support_dv == 1);
  }
  

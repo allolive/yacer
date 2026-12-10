@@ -102,7 +102,7 @@ index c55b77b..a1fa24b 100644
        cec_command CommandFromString(const char* strCommand);
  
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
-index 052e47b..b0cf594 100644
+index b300e88..7fb2fd3 100644
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
 @@ -70,6 +70,25 @@ bool CCECAudioSystem::SetAudioStatus(uint8_t status)

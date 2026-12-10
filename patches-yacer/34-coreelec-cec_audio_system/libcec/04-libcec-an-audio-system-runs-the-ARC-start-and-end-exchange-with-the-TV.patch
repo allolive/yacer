@@ -191,7 +191,7 @@ index 9c5f81d..c55b77b 100644
        cec_logical_address GetActiveSource(void);
        bool IsActiveSource(cec_logical_address iAddress);
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
-index a96b997..052e47b 100644
+index a96b997..b300e88 100644
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
 @@ -49,7 +49,9 @@ CCECAudioSystem::CCECAudioSystem(CCECProcessor *processor, cec_logical_address a
@@ -205,7 +205,7 @@ index a96b997..052e47b 100644
  {
    m_type = CEC_DEVICE_TYPE_AUDIO_SYSTEM;
  }
-@@ -127,6 +129,75 @@ bool CCECAudioSystem::StartSystemAudioMode(void)
+@@ -127,6 +129,76 @@ bool CCECAudioSystem::StartSystemAudioMode(void)
    return true;
  }
  
@@ -229,7 +229,8 @@ index a96b997..052e47b 100644
 +   Terminated), as in the CEC audio return channel exchange of an audio system. A TV that never answers
 +   leaves the state as it was: no retry, one second at most. The wait is for a report that arrives after
 +   the count was taken, just before the command went out, so it needs no state set beforehand that the
-+   TV has not confirmed. */
++   TV has not confirmed. The wait is CEC's own response time: a follower answers a message that asks
++   for a response within 1 second (HDMI 1.4b CEC, 9.2 Message Time Constraints). */
 +#define CEC_ARC_REPLY_WAIT_MS 1000
 +bool CCECAudioSystem::TransmitArc(cec_opcode opcode, bool bExpectActive)
 +{

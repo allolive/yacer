@@ -13,7 +13,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index 43bdfdf..b3d9b1a 100644
+index 8d137fc..9d2c05c 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 @@ -34,6 +34,7 @@
@@ -24,8 +24,8 @@ index 43bdfdf..b3d9b1a 100644
  #include <cstdlib>
  #include <mutex>
  
-@@ -303,6 +304,13 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-         m_cecAdapter->AudioSystemStartArc();
+@@ -308,6 +309,13 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+       }
      }
    }
 +  else if (flag == ANNOUNCEMENT::Application &&
@@ -38,7 +38,7 @@ index 43bdfdf..b3d9b1a 100644
    else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
             message == "OnStop")
    {
-@@ -492,10 +500,14 @@ void CPeripheralCecAdapter::Process(void)
+@@ -497,10 +505,14 @@ void CPeripheralCecAdapter::Process(void)
  
    // an audio system opens its audio return channel with the TV once it is up
    if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
@@ -54,7 +54,7 @@ index 43bdfdf..b3d9b1a 100644
  
    m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
    m_queryThread->Create(false);
-@@ -508,6 +520,9 @@ void CPeripheralCecAdapter::Process(void)
+@@ -513,6 +525,9 @@ void CPeripheralCecAdapter::Process(void)
      if (!m_bStop)
        ProcessAudioStatus();
  
@@ -64,7 +64,7 @@ index 43bdfdf..b3d9b1a 100644
      if (!m_bStop)
        ProcessActivateSource();
  
-@@ -696,6 +711,19 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
+@@ -701,6 +716,19 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
    m_audioStatusWanted = std::max(m_audioStatusWanted, std::chrono::steady_clock::now());
  }
  
@@ -85,7 +85,7 @@ index 43bdfdf..b3d9b1a 100644
  {
    const auto now = std::chrono::steady_clock::now();
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
-index f344e66..aae3c44 100644
+index af9b468..a773d00 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
 @@ -49,6 +49,7 @@ public:
