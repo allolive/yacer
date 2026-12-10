@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:00:00 -0500
+Subject: [PATCH] libcec: an audio system turns the system audio mode on and announces it
+
+A TV that sends its sound to an audio system asks it for its system audio
+mode. libCEC had no mode to give for a device it runs as an audio system: it
+kept its own "unknown" value, which is not a mode that may go on the bus.
+
+For a device libCEC runs as an audio system, the system audio mode is never
+"unknown" on the bus: an audio system that is on and answering is amplifying,
+so a mode nobody has set is turned on and announced once to everyone when the
+TV first asks, as an amplifier does when it comes on, and the TV then hands it
+the sound without being told to. The announcement states "on" (Set System
+Audio Mode 01): sending the mode the device held at that moment would put the
+"unknown" value (02) on the bus, which is not a valid value, and a TV given it
+does not hand its sound to the box. Measured on the AM9 Pro after a reboot:
+with that frame the TV completed the audio return channel exchange and asked
+for the audio mode four times in a second but sent no sound; a Set System
+Audio Mode "on" (5f 72 01) made it enable the box as its sound output and the
+capture carried audio at once.
+
+The mode counts as on only once the announcement went out; a transmit that
+failed is tried again at the next question. A mode the TV has turned off stays
+off.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+index 267d15c..a96b997 100644
+--- a/src/libcec/devices/CECAudioSystem.cpp
++++ b/src/libcec/devices/CECAudioSystem.cpp
+@@ -105,13 +105,38 @@ bool CCECAudioSystem::TransmitSetSystemAudioMode(cec_logical_address dest, bool
+   return m_handler->TransmitSetSystemAudioMode(m_iLogicalAddress, dest, state, bIsReply);
+ }
+ 
++/* An audio system that is on and answering is amplifying, so until the TV has said otherwise its system
++   audio mode is on, and it says so once to everyone, as an amplifier does when it comes on: the TV then
++   hands it the sound. Once the TV has turned the mode off it stays off - this only acts on a mode nobody
++   has set yet, so a user who switched it off is not argued with. Returns true when it announced. */
++bool CCECAudioSystem::StartSystemAudioMode(void)
++{
++  {
++    CLockObject lock(m_mutex);
++    if (m_systemAudioModeStatus != CEC_SYSTEM_AUDIO_STATUS_UNKNOWN)
++      return false;
++  }
++  /* the mode is on only once it has been announced: a transmit that failed is tried again at the next
++     question, and the state never claims a mode nobody heard */
++  LIB_CEC->AddLog(CEC_LOG_DEBUG, "<< %x -> %x: set system audio mode 'on'", m_iLogicalAddress, CECDEVICE_BROADCAST);
++  if (!m_handler->TransmitSetSystemAudioMode(m_iLogicalAddress, CECDEVICE_BROADCAST, CEC_SYSTEM_AUDIO_STATUS_ON, false))
++    return false;
++  CLockObject lock(m_mutex);
++  if (m_systemAudioModeStatus == CEC_SYSTEM_AUDIO_STATUS_UNKNOWN)
++    m_systemAudioModeStatus = CEC_SYSTEM_AUDIO_STATUS_ON;
++  return true;
++}
++
+ bool CCECAudioSystem::TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply)
+ {
+   cec_system_audio_status state;
+   {
+     CLockObject lock(m_mutex);
+     LIB_CEC->AddLog(CEC_LOG_DEBUG, "<< %x -> %x: system audio mode '%s'", m_iLogicalAddress, dest, ToString((cec_system_audio_status)m_systemAudioModeStatus));
+-    state = (cec_system_audio_status)m_systemAudioModeStatus;
++    /* "unknown" is libCEC's own value, not one that goes on the bus: a mode that has not been announced
++       is reported off, and stays unset so that the next question announces it again */
++    state = m_systemAudioModeStatus == CEC_SYSTEM_AUDIO_STATUS_UNKNOWN ?
++        CEC_SYSTEM_AUDIO_STATUS_OFF : (cec_system_audio_status)m_systemAudioModeStatus;
+   }
+ 
+   return m_handler->TransmitSystemAudioModeStatus(m_iLogicalAddress, dest, state, bIsReply);
+diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSystem.h
+index 7e77f24..48171dc 100644
+--- a/src/libcec/devices/CECAudioSystem.h
++++ b/src/libcec/devices/CECAudioSystem.h
+@@ -47,6 +47,7 @@ namespace CEC
+     bool SetSystemAudioModeStatus(const cec_system_audio_status mode);
+     bool TransmitAudioStatus(cec_logical_address dest, bool bIsReply);
+     bool TransmitSetSystemAudioMode(cec_logical_address dest, bool bIsReply);
++    bool StartSystemAudioMode(void);
+     bool TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply);
+ 
+     uint8_t VolumeUp(const cec_logical_address source, bool bSendRelease = true);
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+index 2d1d0e9..1fa0d07 100644
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -441,6 +441,7 @@ int CCECCommandHandler::HandleGiveSystemAudioModeStatus(const cec_command &comma
+     CCECAudioSystem *device = CCECBusDevice::AsAudioSystem(GetDevice(command.destination));
+     if (device)
+     {
++      device->StartSystemAudioMode();
+       device->TransmitSystemAudioModeStatus(command.initiator, true);
+       return COMMAND_HANDLED;
+     }

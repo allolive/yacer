@@ -1,0 +1,261 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:00:00 -0500
+Subject: [PATCH] libcec: an audio system answers the TV's Request Short Audio Descriptors
+
+A TV that sends its sound to an audio system asks it which sound formats it
+takes (Request Short Audio Descriptors). libCEC refused the request as an
+unknown opcode.
+
+For a device libCEC runs as an audio system, the request is answered from the
+formats the platform reports. libCEC holds no list of its own: an adapter may
+now say which short audio descriptors its device takes
+(IAdapterCommunication::GetShortAudioDescriptors, by default none), and a
+request is refused when it cannot. The AOCEC adapter takes them from the box's
+eARC receiver, the Capabilities Data Structure it advertises to the TV (the
+"eARC_RX CDS" sound control: the audio data block of its CTA-861 descriptors),
+so the TV is told the same thing over CEC and over eARC and the list lives in
+one place. Any other device type still refuses the opcode as before.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/src/libcec/CECProcessor.cpp b/src/libcec/CECProcessor.cpp
+index 8497384..8e6a5da 100644
+--- a/src/libcec/CECProcessor.cpp
++++ b/src/libcec/CECProcessor.cpp
+@@ -591,6 +591,11 @@ uint16_t CCECProcessor::GetDetectedPhysicalAddress(void) const
+   return m_communication ? m_communication->GetPhysicalAddress() : CEC_INVALID_PHYSICAL_ADDRESS;
+ }
+ 
++bool CCECProcessor::GetShortAudioDescriptors(std::vector<uint8_t> &descriptors) const
++{
++  return m_communication && m_communication->GetShortAudioDescriptors(descriptors);
++}
++
+ bool CCECProcessor::ClearLogicalAddresses(void)
+ {
+   cec_logical_addresses addresses; addresses.Clear();
+diff --git a/src/libcec/CECProcessor.h b/src/libcec/CECProcessor.h
+index cb3d8e9..dc9a5d3 100644
+--- a/src/libcec/CECProcessor.h
++++ b/src/libcec/CECProcessor.h
+@@ -90,6 +90,7 @@ namespace CEC
+       bool UnregisterClient(CECClientPtr client);
+       void UnregisterClients(void);
+       uint16_t GetPhysicalAddressFromEeprom(void);
++      bool GetShortAudioDescriptors(std::vector<uint8_t> &descriptors) const;
+       CECClientPtr GetPrimaryClient(void);
+       CECClientPtr GetClient(const cec_logical_address address);
+ 
+diff --git a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp
+index d6e401e..bdca537 100644
+--- a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp
++++ b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.cpp
+@@ -37,6 +37,10 @@
+ #include "platform/util/timeutils.h"
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
++#include <dirent.h>
++#include <string.h>
++#include <unistd.h>
++#include <sound/asound.h>
+ 
+ #if defined(HAVE_AOCEC_API)
+ #include "AOCEC.h"
+@@ -189,6 +193,76 @@ cec_vendor_id CAOCECAdapterCommunication::GetVendorId(void)
+   return cec_vendor_id(vendor_id);
+ }
+ 
++/* The audio system's formats are what its eARC receiver advertises: the Capabilities Data Structure
++   (CDS) the receiver hands to the TV. Read it from the sound card's control, and take the short audio
++   descriptors out of its CTA-861 audio data block, so the TV is told the same thing over CEC and over
++   eARC and the list lives in one place. */
++#define EARC_RX_CDS_CONTROL  "eARC_RX CDS"
++#define CDS_BLOCK_AUDIO      1    /* CTA-861 data block tag: audio data block */
++
++static bool ReadEarcRxCds(uint8_t *cds, size_t size)
++{
++  DIR *dir = opendir("/dev/snd");
++  if (!dir)
++    return false;
++
++  bool found = false;
++  struct dirent *entry;
++  while (!found && (entry = readdir(dir)) != NULL)
++  {
++    if (strncmp(entry->d_name, "controlC", 8) != 0)
++      continue;
++
++    std::string path = std::string("/dev/snd/") + entry->d_name;
++    int fd = open(path.c_str(), O_RDONLY);
++    if (fd < 0)
++      continue;
++
++    struct snd_ctl_elem_value value;
++    memset(&value, 0, sizeof(value));
++    value.id.iface = SNDRV_CTL_ELEM_IFACE_MIXER;
++    snprintf((char *)value.id.name, sizeof(value.id.name), "%s", EARC_RX_CDS_CONTROL);
++    if (ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) == 0)
++    {
++      memcpy(cds, value.value.bytes.data, size < sizeof(value.value.bytes.data) ? size : sizeof(value.value.bytes.data));
++      found = true;
++    }
++    close(fd);
++  }
++  closedir(dir);
++  return found;
++}
++
++bool CAOCECAdapterCommunication::GetShortAudioDescriptors(std::vector<uint8_t> &descriptors)
++{
++  uint8_t cds[256];
++  if (!ReadEarcRxCds(cds, sizeof(cds)))
++    return false;
++
++  /* CDS: version, block id, payload length, then CTA-861 data blocks (header byte: tag in bits 5-7,
++     length in bits 0-4) */
++  if (cds[0] != 0x01)
++    return false;
++  size_t i = 3;
++  size_t end = 3 + (size_t)cds[2];
++  if (end > sizeof(cds))
++    end = sizeof(cds);
++  descriptors.clear();
++  while (i < end)
++  {
++    uint8_t tag = cds[i] >> 5;
++    size_t length = cds[i] & 0x1f;
++    i++;
++    if (i + length > end)
++      break;
++    if (tag == CDS_BLOCK_AUDIO)
++      for (size_t j = 0; j + 3 <= length; j += 3)
++        descriptors.insert(descriptors.end(), cds + i + j, cds + i + j + 3);
++    i += length;
++  }
++  return !descriptors.empty();
++}
++
+ uint16_t CAOCECAdapterCommunication::GetPhysicalAddress(void)
+ {
+   int phys_addr = CEC_INVALID_PHYSICAL_ADDRESS;
+diff --git a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h
+index 71c3507..0cc2d7d 100644
+--- a/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h
++++ b/src/libcec/adapter/AOCEC/AOCECAdapterCommunication.h
+@@ -78,6 +78,7 @@ namespace CEC
+     uint16_t GetPhysicalAddress(void);
+     bool SetControlledMode(bool UNUSED(controlled)) { return true; }
+     cec_vendor_id GetVendorId(void);
++    bool GetShortAudioDescriptors(std::vector<uint8_t> &descriptors);
+     bool SupportsSourceLogicalAddress(const cec_logical_address address) { return address > CECDEVICE_TV && address <= CECDEVICE_BROADCAST; }
+     cec_adapter_type GetAdapterType(void) { return ADAPTERTYPE_AOCEC; }
+     uint16_t GetAdapterVendorId(void) const { return 1; }
+diff --git a/src/libcec/adapter/AdapterCommunication.h b/src/libcec/adapter/AdapterCommunication.h
+index 4aedf38..00e7058 100644
+--- a/src/libcec/adapter/AdapterCommunication.h
++++ b/src/libcec/adapter/AdapterCommunication.h
+@@ -34,6 +34,7 @@
+ 
+ #include "env.h"
+ #include <string>
++#include <vector>
+ 
+ namespace CEC
+ {
+@@ -209,6 +210,15 @@ namespace CEC
+      */
+     virtual cec_vendor_id GetVendorId(void) = 0;
+ 
++    /*!
++     * @brief The sound formats this device takes when it is an audio system, as CEA-861 short
++     *        audio descriptors, if the platform can tell. An adapter that cannot says so, and a
++     *        request for them is then refused rather than answered from a guess.
++     * @param descriptors Filled with the descriptors, 3 bytes each
++     * @return True when the platform supplied them
++     */
++    virtual bool GetShortAudioDescriptors(std::vector<uint8_t> &UNUSED(descriptors)) { return false; }
++
+     /*!
+      * @brief Checks whether a logical address is supported by the adapter.
+      * @param address The address to check.
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+index 1fa0d07..e3a0a61 100644
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -123,6 +123,9 @@ bool CCECCommandHandler::HandleCommand(const cec_command &command)
+   case CEC_OPCODE_GET_CEC_VERSION:
+     iHandled = HandleGetCecVersion(command);
+     break;
++  case CEC_OPCODE_REQUEST_SHORT_AUDIO_DESCRIPTORS:
++    iHandled = HandleRequestShortAudioDescriptors(command);
++    break;
+   case CEC_OPCODE_USER_CONTROL_PRESSED:
+     iHandled = HandleUserControlPressed(command);
+     break;
+@@ -372,6 +375,53 @@ int CCECCommandHandler::HandleGiveDevicePowerStatus(const cec_command &command)
+   return CEC_ABORT_REASON_INVALID_OPERAND;
+ }
+ 
++/* the CEC commands below are for an audio system that libCEC runs; for any other device they
++   are refused as before */
++static bool IsOurAudioSystem(CCECProcessor *processor, CCECBusDevice *device, const cec_logical_address destination)
++{
++  return processor->CECInitialised() &&
++         processor->IsHandledByLibCEC(destination) &&
++         device && device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM;
++}
++
++int CCECCommandHandler::HandleRequestShortAudioDescriptors(const cec_command &command)
++{
++  CCECBusDevice *device = GetDevice(command.destination);
++  if (!IsOurAudioSystem(m_processor, device, command.destination))
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++  if (command.parameters.size == 0 || command.parameters.size > 4)
++    return CEC_ABORT_REASON_INVALID_OPERAND;
++
++  /* the formats come from the platform, which knows what the device takes; without them the
++     request is refused, not answered from a guess */
++  std::vector<uint8_t> descriptors;
++  if (!m_processor->GetShortAudioDescriptors(descriptors))
++    return CEC_ABORT_REASON_REFUSED;
++
++  cec_command response;
++  cec_command::Format(response, command.destination, command.initiator, CEC_OPCODE_REPORT_SHORT_AUDIO_DESCRIPTORS);
++  for (uint8_t i = 0; i < command.parameters.size; i++)
++  {
++    if ((command.parameters[i] & 0xc0) != 0)
++      continue; /* only the CEA-861 audio format codes are asked for here */
++    for (size_t j = 0; j + 3 <= descriptors.size(); j += 3)
++    {
++      /* a descriptor's format code is bits 3-6 of its first byte */
++      if (((descriptors[j] >> 3) & 0x0f) == (command.parameters[i] & 0x3f) && response.parameters.size + 3 <= 12 /* at most four descriptors fit a CEC frame */)
++      {
++        response.PushBack(descriptors[j]);
++        response.PushBack(descriptors[j + 1]);
++        response.PushBack(descriptors[j + 2]);
++      }
++    }
++  }
++  if (response.parameters.size == 0)
++    return CEC_ABORT_REASON_INVALID_OPERAND;
++
++  Transmit(response, false, true);
++  return COMMAND_HANDLED;
++}
++
+ int CCECCommandHandler::HandleGiveDeviceVendorId(const cec_command &command)
+ {
+   if (m_processor->CECInitialised() && m_processor->IsHandledByLibCEC(command.destination))
+diff --git a/src/libcec/implementations/CECCommandHandler.h b/src/libcec/implementations/CECCommandHandler.h
+index 070d4a5..6c90c18 100644
+--- a/src/libcec/implementations/CECCommandHandler.h
++++ b/src/libcec/implementations/CECCommandHandler.h
+@@ -123,6 +123,7 @@ namespace CEC
+     virtual int HandleGiveAudioStatus(const cec_command &command);
+     virtual int HandleGiveDeckStatus(const cec_command &command);
+     virtual int HandleGiveDevicePowerStatus(const cec_command &command);
++    virtual int HandleRequestShortAudioDescriptors(const cec_command &command);
+     virtual int HandleGiveDeviceVendorId(const cec_command &command);
+     virtual int HandleGiveOSDName(const cec_command &command);
+     virtual int HandleGivePhysicalAddress(const cec_command &command);

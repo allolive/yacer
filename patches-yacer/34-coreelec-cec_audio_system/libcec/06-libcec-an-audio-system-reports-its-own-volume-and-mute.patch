@@ -21,12 +21,13 @@ against earlier headers keep working.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/include/cec.h b/include/cec.h
+index b431b08..28946a5 100644
 --- a/include/cec.h
 +++ b/include/cec.h
-@@ -501,6 +501,17 @@
-      * @return True when the command was acked, false otherwise.
+@@ -522,6 +522,17 @@ namespace CEC
+      *         always false for a client that is not running as an audio system.
       */
-     virtual bool SendPlay(cec_logical_address iDestination, cec_play_mode mode) = 0;
+     virtual bool AudioSystemEndArc(void) = 0;
 +
 +    /*!
 +     * @brief Tell the audio system that libCEC runs what its own volume and mute are. It is what the audio
@@ -42,9 +43,10 @@ diff --git a/include/cec.h b/include/cec.h
  };
  
 diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
+index 40b140c..2ca3a48 100644
 --- a/src/libcec/CECClient.cpp
 +++ b/src/libcec/CECClient.cpp
-@@ -947,6 +947,14 @@
+@@ -931,6 +931,14 @@ uint8_t CCECClient::AudioStatus(void)
    return device && audio && audio->IsPresent() ? audio->GetAudioStatus(device->GetLogicalAddress()) : (uint8_t)CEC_AUDIO_VOLUME_STATUS_UNKNOWN;
  }
  
@@ -60,9 +62,10 @@ diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
  {
    CCECBusDevice *device = GetPrimaryDevice();
 diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
+index 028d9a9..3077b87 100644
 --- a/src/libcec/CECClient.h
 +++ b/src/libcec/CECClient.h
-@@ -319,6 +319,7 @@
+@@ -320,6 +320,7 @@ namespace CEC
      virtual uint8_t               AudioMute(void);
      virtual uint8_t               AudioUnmute(void);
      virtual uint8_t               AudioStatus(void);
@@ -70,10 +73,39 @@ diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
      virtual uint8_t               SystemAudioModeStatus(void);
      virtual bool                  SendKeypress(const cec_logical_address iDestination, const cec_user_control_code key, bool bWait = true);
      virtual bool                  SendKeyRelease(const cec_logical_address iDestination, bool bWait = true);
+diff --git a/src/libcec/LibCEC.cpp b/src/libcec/LibCEC.cpp
+index 93a777f..cda5b96 100644
+--- a/src/libcec/LibCEC.cpp
++++ b/src/libcec/LibCEC.cpp
+@@ -652,6 +652,11 @@ uint8_t CLibCEC::AudioStatus(void)
+   return m_client ? m_client->AudioStatus() : (uint8_t)CEC_AUDIO_VOLUME_STATUS_UNKNOWN;
+ }
+ 
++bool CLibCEC::SetAudioSystemStatus(uint8_t status)
++{
++  return m_client ? m_client->SetAudioSystemStatus(status) : false;
++}
++
+ uint8_t CLibCEC::SystemAudioModeStatus(void)
+ {
+   return m_client ? m_client->SystemAudioModeStatus() : (uint8_t)CEC_SYSTEM_AUDIO_STATUS_UNKNOWN;
+diff --git a/src/libcec/LibCEC.h b/src/libcec/LibCEC.h
+index c55b77b..a1fa24b 100644
+--- a/src/libcec/LibCEC.h
++++ b/src/libcec/LibCEC.h
+@@ -164,6 +164,7 @@ namespace CEC
+       uint8_t AudioMute(void);
+       uint8_t AudioUnmute(void);
+       uint8_t AudioStatus(void);
++      bool SetAudioSystemStatus(uint8_t status);
+ 
+       cec_command CommandFromString(const char* strCommand);
+ 
 diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+index 052e47b..b0cf594 100644
 --- a/src/libcec/devices/CECAudioSystem.cpp
 +++ b/src/libcec/devices/CECAudioSystem.cpp
-@@ -71,6 +71,25 @@
+@@ -70,6 +70,25 @@ bool CCECAudioSystem::SetAudioStatus(uint8_t status)
    return false;
  }
  
@@ -100,9 +132,10 @@ diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudio
  {
    CLockObject lock(m_mutex);
 diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSystem.h
+index 67b1f77..81b1723 100644
 --- a/src/libcec/devices/CECAudioSystem.h
 +++ b/src/libcec/devices/CECAudioSystem.h
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,7 @@ namespace CEC
      virtual ~CCECAudioSystem(void) {};
  
      bool SetAudioStatus(uint8_t status);
@@ -110,29 +143,3 @@ diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSy
      bool SetSystemAudioModeStatus(const cec_system_audio_status mode);
      bool TransmitAudioStatus(cec_logical_address dest, bool bIsReply);
      bool TransmitSetSystemAudioMode(cec_logical_address dest, bool bIsReply);
-diff --git a/src/libcec/LibCEC.cpp b/src/libcec/LibCEC.cpp
---- a/src/libcec/LibCEC.cpp
-+++ b/src/libcec/LibCEC.cpp
-@@ -642,6 +642,11 @@
-   return m_client ? m_client->AudioStatus() : (uint8_t)CEC_AUDIO_VOLUME_STATUS_UNKNOWN;
- }
- 
-+bool CLibCEC::SetAudioSystemStatus(uint8_t status)
-+{
-+  return m_client ? m_client->SetAudioSystemStatus(status) : false;
-+}
-+
- uint8_t CLibCEC::SystemAudioModeStatus(void)
- {
-   return m_client ? m_client->SystemAudioModeStatus() : (uint8_t)CEC_SYSTEM_AUDIO_STATUS_UNKNOWN;
-diff --git a/src/libcec/LibCEC.h b/src/libcec/LibCEC.h
---- a/src/libcec/LibCEC.h
-+++ b/src/libcec/LibCEC.h
-@@ -162,6 +162,7 @@
-       uint8_t AudioMute(void);
-       uint8_t AudioUnmute(void);
-       uint8_t AudioStatus(void);
-+      bool SetAudioSystemStatus(uint8_t status);
- 
-       cec_command CommandFromString(const char* strCommand);
- 
