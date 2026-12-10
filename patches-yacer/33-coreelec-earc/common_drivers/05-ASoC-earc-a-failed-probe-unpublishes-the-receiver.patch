@@ -14,10 +14,16 @@ so the descriptor is only ever NULL or valid. It returns before anything is regi
 so it has nothing to undo. The descriptor itself is now devm-managed: a probe that fails
 later, or a removal, used to keep the GPIO requested.
 
-The cmdc and dmac clocks earctx_cmdc_setup() and earcrx_cmdc_setup() start
-stayed on after a failed probe and after a removal; both now switch them off as
-the suspend does (earc_clocks_off), once nothing can start them again. A
-transmitter setup whose dmac clock fails no longer leaves its cmdc clock on.
+The cmdc and dmac clocks the cmdc setups start stayed on after a failed probe
+and after a removal, and the suspend turned them off by disabling until the
+clock framework said off, which can take another user's enable and hides an
+imbalance (and left rx_dmac_srcpll's resume enable on). Each clock the driver
+keeps on now holds one enable, recorded (earc_clk_hold, earc_tx_dmac_hold),
+and gives back only that one (earc_clocks_release): at suspend, at the end of
+a failed probe and at removal. The resume takes back exactly what the suspend
+gave back, the cmdc clocks included where no dmac clock is present, and an
+enable asked again while held is no second one. A transmitter setup whose
+dmac clock fails gives its cmdc clock back.
 
 A receiver-only chip returned from earc_resume() before setting resumed, so the clock
 enable in the hot-plug callback ran on every plug.
@@ -25,10 +31,152 @@ enable in the hot-plug callback ran on every plug.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index f0c34ac..fb88580 100644
+index f0c34ac..e43c3f8 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
-@@ -2383,8 +2383,10 @@ static void earc_resume(void)
+@@ -269,7 +269,12 @@ struct earc {
+ 
+ 	/* whether dmac clock is on */
+ 	bool rx_dmac_clk_on;
+-	bool tx_dmac_clk_on;
++	bool tx_dmac_clk_on;	/* also: this driver holds one enable of clk_tx_dmac */
++	/* the one enable this driver holds on each of these clocks, if any */
++	bool rx_cmdc_held;
++	bool rx_dmac_held;
++	bool rx_dmac_srcpll_held;
++	bool tx_cmdc_held;
+ 	bool rx_bootup_auto_cal;
+ 	bool tx_bootup_auto_cal;
+ 	/* mute in channel status */
+@@ -329,6 +334,75 @@ static const struct snd_pcm_hardware earc_hardware = {
+ 	.channels_max = 32,
+ };
+ 
++/*
++ * Each clock the driver keeps on is enabled once and disabled once: a held
++ * flag records the enable, so an enable asked again is no second one and a
++ * disable is only ever of an enable this driver made.
++ */
++static int earc_clk_hold(struct earc *p_earc, struct clk *clk, bool *held,
++			 const char *name)
++{
++	int ret;
++
++	if (*held || IS_ERR_OR_NULL(clk))
++		return 0;
++	ret = clk_prepare_enable(clk);
++	if (ret) {
++		dev_err(p_earc->dev, "Can't enable earc %s: %d\n", name, ret);
++		return ret;
++	}
++	*held = true;
++	return 0;
++}
++
++static void earc_clk_release(struct clk *clk, bool *held)
++{
++	if (!*held)
++		return;
++	clk_disable_unprepare(clk);
++	*held = false;
++}
++
++static int earc_tx_dmac_hold(struct earc *p_earc)
++{
++	unsigned long flags;
++	int ret;
++
++	if (p_earc->tx_dmac_clk_on || IS_ERR_OR_NULL(p_earc->clk_tx_dmac))
++		return 0;
++	ret = clk_prepare_enable(p_earc->clk_tx_dmac);
++	if (ret) {
++		dev_err(p_earc->dev, "Can't enable earc clk_tx_dmac: %d\n", ret);
++		return ret;
++	}
++	spin_lock_irqsave(&p_earc->tx_lock, flags);
++	p_earc->tx_dmac_clk_on = true;
++	spin_unlock_irqrestore(&p_earc->tx_lock, flags);
++	return 0;
++}
++
++static void earc_tx_dmac_release(struct earc *p_earc)
++{
++	unsigned long flags;
++
++	if (!p_earc->tx_dmac_clk_on)
++		return;
++	spin_lock_irqsave(&p_earc->tx_lock, flags);
++	p_earc->tx_dmac_clk_on = false;
++	spin_unlock_irqrestore(&p_earc->tx_lock, flags);
++	clk_disable_unprepare(p_earc->clk_tx_dmac);
++}
++
++/* every enable this driver holds, given back (suspend, failed probe, removal) */
++static void earc_clocks_release(struct earc *p_earc)
++{
++	earc_clk_release(p_earc->clk_rx_cmdc, &p_earc->rx_cmdc_held);
++	earc_clk_release(p_earc->clk_rx_dmac, &p_earc->rx_dmac_held);
++	earc_clk_release(p_earc->clk_rx_dmac_srcpll, &p_earc->rx_dmac_srcpll_held);
++	earc_clk_release(p_earc->clk_tx_cmdc, &p_earc->tx_cmdc_held);
++	earc_tx_dmac_release(p_earc);
++}
++
+ static void earc_clock_enable(void)
+ {
+ 	struct earc *p_earc = s_earc;
+@@ -348,24 +422,15 @@ static void earc_clock_enable(void)
+ 			}
+ 			if (!IS_ERR_OR_NULL(p_earc->clk_tx_dmac) &&
+ 			    !IS_ERR_OR_NULL(p_earc->clk_tx_dmac_srcpll)) {
+-				unsigned long flags;
+-
+ 				ret = clk_set_parent(p_earc->clk_tx_dmac,
+ 						p_earc->clk_tx_dmac_srcpll);
+ 				if (ret)
+ 					dev_err(p_earc->dev, "Can't resume set clk_tx_dmac parent clock\n");
+-				ret = clk_prepare_enable(p_earc->clk_tx_dmac);
+-				if (ret)
+-					dev_err(p_earc->dev, "Can't resume enable earc clk_tx_dmac\n");
+-
+-				spin_lock_irqsave(&p_earc->tx_lock, flags);
+-				p_earc->tx_dmac_clk_on = true;
+-				spin_unlock_irqrestore(&p_earc->tx_lock, flags);
+-
+-				ret = clk_prepare_enable(p_earc->clk_tx_cmdc);
+-				if (ret)
+-					dev_err(p_earc->dev, "Can't resume enable earc clk_tx_cmdc\n");
++				earc_tx_dmac_hold(p_earc);
+ 			}
++			/* what the suspend gave back, taken again: as the probe's setup */
++			earc_clk_hold(p_earc, p_earc->clk_tx_cmdc, &p_earc->tx_cmdc_held,
++				      "clk_tx_cmdc");
+ 		}
+ 
+ 		if (p_earc->chipinfo->rx_enable) {
+@@ -382,16 +447,13 @@ static void earc_clock_enable(void)
+ 						p_earc->clk_rx_dmac_srcpll);
+ 				if (ret)
+ 					dev_err(p_earc->dev, "Can't resume set clk_rx_dmac parent clock\n");
+-				ret = clk_prepare_enable(p_earc->clk_rx_cmdc);
+-				if (ret)
+-					dev_err(p_earc->dev, "Can't resume enable earc clk_rx_cmdc\n");
+-				ret = clk_prepare_enable(p_earc->clk_rx_dmac);
+-				if (ret)
+-					dev_err(p_earc->dev, "Can't resume enable earc clk_rx_dmac\n");
+-				ret = clk_prepare_enable(p_earc->clk_rx_dmac_srcpll);
+-				if (ret)
+-					dev_err(p_earc->dev, "Can't resume enable earc clk_rx_dmac_srcpll\n");
++				earc_clk_hold(p_earc, p_earc->clk_rx_dmac, &p_earc->rx_dmac_held,
++					      "clk_rx_dmac");
++				earc_clk_hold(p_earc, p_earc->clk_rx_dmac_srcpll,
++					      &p_earc->rx_dmac_srcpll_held, "clk_rx_dmac_srcpll");
+ 			}
++			earc_clk_hold(p_earc, p_earc->clk_rx_cmdc, &p_earc->rx_cmdc_held,
++				      "clk_rx_cmdc");
+ 		}
+ 	}
+ }
+@@ -2383,8 +2445,10 @@ static void earc_resume(void)
  		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
  		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
  	}
@@ -40,51 +188,51 @@ index f0c34ac..fb88580 100644
  
  	dev_info(p_earc->dev, "%s arc_version %d, earc mode is %d\n",
  		__func__, p_earc->chipinfo->arc_version, p_earc->tx_earc_mode);
-@@ -3240,6 +3242,8 @@ static int earctx_cmdc_setup(struct earc *p_earc)
- 		ret = clk_prepare_enable(p_earc->clk_tx_dmac);
+@@ -3171,11 +3235,10 @@ static int earcrx_cmdc_setup(struct earc *p_earc)
+ 	if (!IS_ERR_OR_NULL(p_earc->clk_rx_cmdc)) {
+ 		clk_set_rate(p_earc->clk_rx_cmdc, 10000000);
+ 
+-		ret = clk_prepare_enable(p_earc->clk_rx_cmdc);
+-		if (ret) {
+-			dev_err(p_earc->dev, "Can't enable earc clk_rx_cmdc\n");
++		ret = earc_clk_hold(p_earc, p_earc->clk_rx_cmdc, &p_earc->rx_cmdc_held,
++				    "clk_rx_cmdc");
++		if (ret)
+ 			return ret;
+-		}
+ 	}
+ 	/* Default: arc arc_initiated */
+ 	earcrx_cmdc_arc_connect(p_earc->rx_cmdc_map, true);
+@@ -3227,22 +3290,21 @@ static int earctx_cmdc_setup(struct earc *p_earc)
+ 	if (!IS_ERR_OR_NULL(p_earc->clk_tx_cmdc)) {
+ 		clk_set_rate(p_earc->clk_tx_cmdc, 10000000);
+ 
+-		ret = clk_prepare_enable(p_earc->clk_tx_cmdc);
+-		if (ret) {
+-			dev_err(p_earc->dev, "Can't enable earc clk_tx_cmdc\n");
++		ret = earc_clk_hold(p_earc, p_earc->clk_tx_cmdc, &p_earc->tx_cmdc_held,
++				    "clk_tx_cmdc");
++		if (ret)
+ 			return ret;
+-		}
+ 
+ 		/* dmac default 48k clock */
+ 		clk_set_rate(p_earc->clk_tx_dmac_srcpll, MPLL_HBR_FIXED_FREQ);
+ 		clk_set_rate(p_earc->clk_tx_dmac, 30720000);
+ 
+-		ret = clk_prepare_enable(p_earc->clk_tx_dmac);
++		ret = earc_tx_dmac_hold(p_earc);
  		if (ret) {
- 			dev_err(p_earc->dev, "Can't enable earc clk_tx_dmac\n");
+-			dev_err(p_earc->dev, "Can't enable earc clk_tx_dmac\n");
 +			/* half set up is not left running */
-+			clk_disable_unprepare(p_earc->clk_tx_cmdc);
++			earc_clk_release(p_earc->clk_tx_cmdc, &p_earc->tx_cmdc_held);
  			return ret;
  		}
- 		p_earc->tx_dmac_clk_on = true;
-@@ -3324,6 +3328,34 @@ exit:
- 	mod_timer(&p_earc->rx_detect_point_timer, jiffies + delay);
- }
- 
-+/*
-+ * The cmdc and dmac clocks off, as the suspend switches them off (whatever
-+ * enables them took): a probe that fails, or a removal, leaves none running.
-+ */
-+static void earc_clocks_off(struct earc *p_earc)
-+{
-+	unsigned long flags;
-+
-+	mutex_lock(&earc_mutex);
-+	if (!IS_ERR_OR_NULL(p_earc->clk_rx_cmdc))
-+		while (__clk_is_enabled(p_earc->clk_rx_cmdc))
-+			clk_disable_unprepare(p_earc->clk_rx_cmdc);
-+	if (!IS_ERR_OR_NULL(p_earc->clk_rx_dmac))
-+		while (__clk_is_enabled(p_earc->clk_rx_dmac))
-+			clk_disable_unprepare(p_earc->clk_rx_dmac);
-+	if (!IS_ERR_OR_NULL(p_earc->clk_tx_cmdc))
-+		while (__clk_is_enabled(p_earc->clk_tx_cmdc))
-+			clk_disable_unprepare(p_earc->clk_tx_cmdc);
-+	if (!IS_ERR_OR_NULL(p_earc->clk_tx_dmac)) {
-+		spin_lock_irqsave(&p_earc->tx_lock, flags);
-+		p_earc->tx_dmac_clk_on = false;
-+		spin_unlock_irqrestore(&p_earc->tx_lock, flags);
-+		while (__clk_is_enabled(p_earc->clk_tx_dmac))
-+			clk_disable_unprepare(p_earc->clk_tx_dmac);
-+	}
-+	mutex_unlock(&earc_mutex);
-+}
-+
- static int earc_platform_probe(struct platform_device *pdev)
- {
- 	struct device_node *node = pdev->dev.of_node;
-@@ -3416,8 +3448,11 @@ static int earc_platform_probe(struct platform_device *pdev)
+-		p_earc->tx_dmac_clk_on = true;
+ 	}
+ 	/* Default: no time out to connect RX */
+ 	earctx_cmdc_set_timeout(p_earc->tx_cmdc_map, 1);
+@@ -3416,8 +3478,11 @@ static int earc_platform_probe(struct platform_device *pdev)
  			}
  		}
  
@@ -98,7 +246,7 @@ index f0c34ac..fb88580 100644
  		gpiod_direction_output(p_earc->hdmitx_5v_desc, GPIOF_OUT_INIT_HIGH);
  
  		p_earc->irq_earc_rx =
-@@ -3533,7 +3568,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3533,7 +3598,7 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_tx %u\n", p_earc->irq_earc_tx);
@@ -107,7 +255,7 @@ index f0c34ac..fb88580 100644
  		}
  	}
  
-@@ -3563,16 +3598,41 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3563,16 +3628,43 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_rx %u\n", p_earc->irq_earc_rx);
@@ -139,7 +287,9 @@ index f0c34ac..fb88580 100644
 +	s_earc = NULL;
 +	snd_soc_unregister_component(&pdev->dev);
 +	/* the clocks earctx_cmdc_setup and earcrx_cmdc_setup started */
-+	earc_clocks_off(p_earc);
++	mutex_lock(&earc_mutex);
++	earc_clocks_release(p_earc);
++	mutex_unlock(&earc_mutex);
 +	return ret;
  }
  
@@ -150,12 +300,54 @@ index f0c34ac..fb88580 100644
  	if (!IS_ERR_OR_NULL(s_earc->rx_top_map))
  		unregister_earcrx_callback();
  #ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
-@@ -3581,6 +3641,8 @@ int earc_platform_remove(struct platform_device *pdev)
+@@ -3581,6 +3673,10 @@ int earc_platform_remove(struct platform_device *pdev)
  #endif
  	s_earc = NULL;
  	snd_soc_unregister_component(&pdev->dev);
-+	/* streams closed with the component: nothing turns them on again */
-+	earc_clocks_off(p_earc);
++	/* streams closed with the component: nothing takes them again */
++	mutex_lock(&earc_mutex);
++	earc_clocks_release(p_earc);
++	mutex_unlock(&earc_mutex);
  	return 0;
  }
  
+@@ -3615,36 +3711,9 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 	}
+ 
+ 	mutex_lock(&earc_mutex);
+-	if (p_earc->suspend_clk_off) {
+-		if (p_earc->chipinfo->rx_enable) {
+-			if (!IS_ERR_OR_NULL(p_earc->clk_rx_cmdc)) {
+-				while (__clk_is_enabled(p_earc->clk_rx_cmdc))
+-					clk_disable_unprepare(p_earc->clk_rx_cmdc);
+-			}
+-
+-			if (!IS_ERR_OR_NULL(p_earc->clk_rx_dmac)) {
+-				while (__clk_is_enabled(p_earc->clk_rx_dmac))
+-					clk_disable_unprepare(p_earc->clk_rx_dmac);
+-			}
+-		}
+-
+-		if (p_earc->chipinfo->tx_enable) {
+-			if (!IS_ERR_OR_NULL(p_earc->clk_tx_cmdc)) {
+-				while (__clk_is_enabled(p_earc->clk_tx_cmdc))
+-					clk_disable_unprepare(p_earc->clk_tx_cmdc);
+-			}
+-
+-			if (!IS_ERR_OR_NULL(p_earc->clk_tx_dmac)) {
+-				unsigned long flags;
+-
+-				spin_lock_irqsave(&p_earc->tx_lock, flags);
+-				p_earc->tx_dmac_clk_on = false;
+-				spin_unlock_irqrestore(&p_earc->tx_lock, flags);
+-				while (__clk_is_enabled(p_earc->clk_tx_dmac))
+-					clk_disable_unprepare(p_earc->clk_tx_dmac);
+-			}
+-		}
+-	}
++	/* the enables this driver holds, given back: earc_clock_enable() takes them again */
++	if (p_earc->suspend_clk_off)
++		earc_clocks_release(p_earc);
+ 
+ 	p_earc->resumed = false;
+ 	p_earc->last_tx_audio_coding_type = AUDIO_CODING_TYPE_UNDEFINED;
