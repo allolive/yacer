@@ -5,8 +5,14 @@ The eARC node is now enabled on a board, so its probe error paths can be reached
 They returned with s_earc, the hdmitx and hdmirx hot-plug callbacks and the same-source
 ops still pointing at memory devm frees, so the next hot-plug called into freed memory,
 and left the sound component registered. A hot-plug callback that ran during the probe
-may also have queued work on that memory. The error paths now unpublish all of them,
-cancel that work, waiting for any that is running, and unregister the component.
+may also have queued work on that memory. The error path and the removal now take the
+driver down in the order nothing touches what is already gone (earc_teardown): the
+sound component, then what calls in from outside (the hot-plug callbacks, the
+same-source ops, s_earc), then the interrupts (freed: no handler runs or queues work
+any more), then every work item the probe set up (cancelled and waited for; none
+queues another), and last the clocks the registers need. The suspend likewise waits
+for every work item before it gives the clocks back: the delayed ones cancelled as
+before, the others (the disconnect it just queued among them) run to their end.
 
 gpiod_get_optional() returns an ERR_PTR for an error other than "absent" (a deferred
 probe included); the probe ignored it and carried the pointer. It now fails the probe,
@@ -31,10 +37,10 @@ enable in the hot-plug callback ran on every plug.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index f0c34ac..e43c3f8 100644
+index f0c34ac..65b7785 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
-@@ -269,7 +269,12 @@ struct earc {
+@@ -269,7 +269,17 @@ struct earc {
  
  	/* whether dmac clock is on */
  	bool rx_dmac_clk_on;
@@ -45,10 +51,15 @@ index f0c34ac..e43c3f8 100644
 +	bool rx_dmac_held;
 +	bool rx_dmac_srcpll_held;
 +	bool tx_cmdc_held;
++	/* what the probe set up, for its error path and the removal to undo */
++	bool tx_work_init;
++	bool rx_work_init;
++	bool tx_irq_on;
++	bool rx_irq_on;
  	bool rx_bootup_auto_cal;
  	bool tx_bootup_auto_cal;
  	/* mute in channel status */
-@@ -329,6 +334,75 @@ static const struct snd_pcm_hardware earc_hardware = {
+@@ -329,6 +339,75 @@ static const struct snd_pcm_hardware earc_hardware = {
  	.channels_max = 32,
  };
  
@@ -124,7 +135,7 @@ index f0c34ac..e43c3f8 100644
  static void earc_clock_enable(void)
  {
  	struct earc *p_earc = s_earc;
-@@ -348,24 +422,15 @@ static void earc_clock_enable(void)
+@@ -348,24 +427,15 @@ static void earc_clock_enable(void)
  			}
  			if (!IS_ERR_OR_NULL(p_earc->clk_tx_dmac) &&
  			    !IS_ERR_OR_NULL(p_earc->clk_tx_dmac_srcpll)) {
@@ -153,7 +164,7 @@ index f0c34ac..e43c3f8 100644
  		}
  
  		if (p_earc->chipinfo->rx_enable) {
-@@ -382,16 +447,13 @@ static void earc_clock_enable(void)
+@@ -382,16 +452,13 @@ static void earc_clock_enable(void)
  						p_earc->clk_rx_dmac_srcpll);
  				if (ret)
  					dev_err(p_earc->dev, "Can't resume set clk_rx_dmac parent clock\n");
@@ -176,7 +187,7 @@ index f0c34ac..e43c3f8 100644
  		}
  	}
  }
-@@ -2383,8 +2445,10 @@ static void earc_resume(void)
+@@ -2383,8 +2450,10 @@ static void earc_resume(void)
  		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
  		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
  	}
@@ -188,7 +199,7 @@ index f0c34ac..e43c3f8 100644
  
  	dev_info(p_earc->dev, "%s arc_version %d, earc mode is %d\n",
  		__func__, p_earc->chipinfo->arc_version, p_earc->tx_earc_mode);
-@@ -3171,11 +3235,10 @@ static int earcrx_cmdc_setup(struct earc *p_earc)
+@@ -3171,11 +3240,10 @@ static int earcrx_cmdc_setup(struct earc *p_earc)
  	if (!IS_ERR_OR_NULL(p_earc->clk_rx_cmdc)) {
  		clk_set_rate(p_earc->clk_rx_cmdc, 10000000);
  
@@ -203,7 +214,7 @@ index f0c34ac..e43c3f8 100644
  	}
  	/* Default: arc arc_initiated */
  	earcrx_cmdc_arc_connect(p_earc->rx_cmdc_map, true);
-@@ -3227,22 +3290,21 @@ static int earctx_cmdc_setup(struct earc *p_earc)
+@@ -3227,22 +3295,21 @@ static int earctx_cmdc_setup(struct earc *p_earc)
  	if (!IS_ERR_OR_NULL(p_earc->clk_tx_cmdc)) {
  		clk_set_rate(p_earc->clk_tx_cmdc, 10000000);
  
@@ -232,7 +243,72 @@ index f0c34ac..e43c3f8 100644
  	}
  	/* Default: no time out to connect RX */
  	earctx_cmdc_set_timeout(p_earc->tx_cmdc_map, 1);
-@@ -3416,8 +3478,11 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3324,6 +3391,64 @@ exit:
+ 	mod_timer(&p_earc->rx_detect_point_timer, jiffies + delay);
+ }
+ 
++/*
++ * Every work item the probe set up, cancelled and waited for. None queues
++ * another: each is queued only by an interrupt, a hot-plug callback, a
++ * control or the stream.
++ */
++static void earc_cancel_work(struct earc *p_earc)
++{
++	if (p_earc->tx_work_init) {
++		cancel_delayed_work_sync(&p_earc->tx_resume_work);
++		cancel_delayed_work_sync(&p_earc->send_uevent_work);
++		cancel_work_sync(&p_earc->tx_hold_bus_work);
++		cancel_work_sync(&p_earc->earctx_reg_init_work);
++		cancel_delayed_work_sync(&p_earc->gain_disable_work);
++	}
++	if (p_earc->rx_work_init) {
++		cancel_work_sync(&p_earc->rx_dmac_int_work);
++		cancel_work_sync(&p_earc->rx_xrun_work);
++		cancel_delayed_work_sync(&p_earc->rx_stable_work);
++		cancel_delayed_work_sync(&p_earc->rx_pll_detect_work);
++		cancel_delayed_work_sync(&p_earc->hdmitx_5v_work);
++	}
++	cancel_work_sync(&p_earc->work);
++}
++
++/*
++ * The driver going (a failed probe, a removal), in the order nothing can
++ * touch what is already gone: the sound component (its streams and
++ * controls), what calls in from outside (the hdmitx and hdmirx hot-plug
++ * callbacks, the same-source ops, s_earc), the interrupts (freed, so no
++ * handler runs or queues work), every work item, and last the clocks the
++ * registers need.
++ */
++static void earc_teardown(struct platform_device *pdev, struct earc *p_earc)
++{
++	snd_soc_unregister_component(&pdev->dev);
++	if (!IS_ERR_OR_NULL(p_earc->rx_top_map))
++		unregister_earcrx_callback();
++	if (!IS_ERR_OR_NULL(p_earc->tx_top_map)) {
++#ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
++		unregister_earctx_callback();
++#endif
++		register_samesrc_ops(SHAREBUFFER_EARCTX, NULL);
++	}
++	s_earc = NULL;
++	if (p_earc->tx_irq_on) {
++		devm_free_irq(p_earc->dev, p_earc->irq_earc_tx, p_earc);
++		p_earc->tx_irq_on = false;
++	}
++	if (p_earc->rx_irq_on) {
++		devm_free_irq(p_earc->dev, p_earc->irq_earc_rx, p_earc);
++		p_earc->rx_irq_on = false;
++	}
++	earc_cancel_work(p_earc);
++	mutex_lock(&earc_mutex);
++	earc_clocks_release(p_earc);
++	mutex_unlock(&earc_mutex);
++}
++
+ static int earc_platform_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+@@ -3416,8 +3541,11 @@ static int earc_platform_probe(struct platform_device *pdev)
  			}
  		}
  
@@ -246,22 +322,41 @@ index f0c34ac..e43c3f8 100644
  		gpiod_direction_output(p_earc->hdmitx_5v_desc, GPIOF_OUT_INIT_HIGH);
  
  		p_earc->irq_earc_rx =
-@@ -3533,7 +3598,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3523,6 +3651,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 		INIT_WORK(&p_earc->tx_hold_bus_work, tx_hold_bus_work_func);
+ 		INIT_WORK(&p_earc->earctx_reg_init_work, earctx_reg_init_work_func);
+ 		INIT_DELAYED_WORK(&p_earc->gain_disable_work, gain_disable_work_func);
++		p_earc->tx_work_init = true;
+ 
+ 		ret = devm_request_threaded_irq(p_earc->dev,
+ 					p_earc->irq_earc_tx,
+@@ -3533,8 +3662,9 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_tx %u\n", p_earc->irq_earc_tx);
 -			return ret;
 +			goto err_unpublish;
  		}
++		p_earc->tx_irq_on = true;
  	}
  
-@@ -3563,16 +3628,43 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 	if (!IS_ERR_OR_NULL(p_earc->rx_top_map)) {
+@@ -3551,6 +3681,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 		INIT_DELAYED_WORK(&p_earc->rx_stable_work, rx_stable_work_func);
+ 		INIT_DELAYED_WORK(&p_earc->rx_pll_detect_work, rx_pll_detect_work_func);
+ 		INIT_DELAYED_WORK(&p_earc->hdmitx_5v_work, hdmitx_5v_work_func);
++		p_earc->rx_work_init = true;
+ 		if (!p_earc->chipinfo->ana_auto_cal)
+ 			earcrx_efuse_trim_set(p_earc->rx_top_map);
+ 
+@@ -3563,24 +3694,27 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_rx %u\n", p_earc->irq_earc_rx);
 -			return ret;
 +			goto err_unpublish;
  		}
++		p_earc->rx_irq_on = true;
  	}
  	dev_err(dev, "registered eARC platform\n");
  
@@ -270,49 +365,62 @@ index f0c34ac..e43c3f8 100644
 +err_unpublish:
 +	/*
 +	 * Nothing may still call into a driver whose probe failed: the hdmitx
-+	 * hot-plug callbacks and s_earc point at memory devm is about to free.
++	 * hot-plug callbacks, the interrupts, the work and s_earc point at
++	 * memory devm is about to free.
 +	 */
-+	if (!IS_ERR_OR_NULL(p_earc->rx_top_map))
-+		unregister_earcrx_callback();
-+	if (!IS_ERR_OR_NULL(p_earc->tx_top_map)) {
-+#ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
-+		unregister_earctx_callback();
-+#endif
-+		register_samesrc_ops(SHAREBUFFER_EARCTX, NULL);
-+		/* queued by a hot-plug callback that ran before the failure */
-+		cancel_work_sync(&p_earc->earctx_reg_init_work);
-+		cancel_delayed_work_sync(&p_earc->send_uevent_work);
-+	}
-+	cancel_work_sync(&p_earc->work);
-+	s_earc = NULL;
-+	snd_soc_unregister_component(&pdev->dev);
-+	/* the clocks earctx_cmdc_setup and earcrx_cmdc_setup started */
-+	mutex_lock(&earc_mutex);
-+	earc_clocks_release(p_earc);
-+	mutex_unlock(&earc_mutex);
++	earc_teardown(pdev, p_earc);
 +	return ret;
  }
  
  int earc_platform_remove(struct platform_device *pdev)
  {
-+	struct earc *p_earc = s_earc;
-+
- 	if (!IS_ERR_OR_NULL(s_earc->rx_top_map))
- 		unregister_earcrx_callback();
- #ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
-@@ -3581,6 +3673,10 @@ int earc_platform_remove(struct platform_device *pdev)
- #endif
- 	s_earc = NULL;
- 	snd_soc_unregister_component(&pdev->dev);
-+	/* streams closed with the component: nothing takes them again */
-+	mutex_lock(&earc_mutex);
-+	earc_clocks_release(p_earc);
-+	mutex_unlock(&earc_mutex);
+-	if (!IS_ERR_OR_NULL(s_earc->rx_top_map))
+-		unregister_earcrx_callback();
+-#ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
+-	if (!IS_ERR_OR_NULL(s_earc->tx_top_map))
+-		unregister_earctx_callback();
+-#endif
+-	s_earc = NULL;
+-	snd_soc_unregister_component(&pdev->dev);
++	earc_teardown(pdev, s_earc);
  	return 0;
  }
  
-@@ -3615,36 +3711,9 @@ static int earc_platform_suspend(struct platform_device *pdev,
+@@ -3603,48 +3737,33 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 		/* disconnect when suspend */
+ 		if (p_earc->earcrx_5v)
+ 			earcrx_init(0);
+-		/* cancel delay work */
+-		cancel_delayed_work(&p_earc->rx_stable_work);
+-		cancel_delayed_work(&p_earc->rx_pll_detect_work);
+-		cancel_delayed_work(&p_earc->hdmitx_5v_work);
+-	}
+-	if (p_earc->chipinfo->tx_enable) {
+-		cancel_delayed_work(&p_earc->tx_resume_work);
+-		cancel_delayed_work(&p_earc->send_uevent_work);
+-		cancel_delayed_work(&p_earc->gain_disable_work);
  	}
++	/*
++	 * every work item done before the clocks are given back, one still
++	 * running would touch the registers after them: the delayed ones
++	 * cancelled as before, now waited for, the others (the disconnect
++	 * just queued among them) run to their end
++	 */
++	if (p_earc->tx_work_init) {
++		cancel_delayed_work_sync(&p_earc->tx_resume_work);
++		cancel_delayed_work_sync(&p_earc->send_uevent_work);
++		cancel_delayed_work_sync(&p_earc->gain_disable_work);
++		flush_work(&p_earc->tx_hold_bus_work);
++		flush_work(&p_earc->earctx_reg_init_work);
++	}
++	if (p_earc->rx_work_init) {
++		cancel_delayed_work_sync(&p_earc->rx_stable_work);
++		cancel_delayed_work_sync(&p_earc->rx_pll_detect_work);
++		cancel_delayed_work_sync(&p_earc->hdmitx_5v_work);
++		flush_work(&p_earc->rx_dmac_int_work);
++		flush_work(&p_earc->rx_xrun_work);
++	}
++	flush_work(&p_earc->work);
  
  	mutex_lock(&earc_mutex);
 -	if (p_earc->suspend_clk_off) {
