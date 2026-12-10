@@ -127,9 +127,10 @@ TEST(AMLGlassesBoost, SdrWhiteIsItsHundredNitsTimesTheGain)
   EXPECT_EQ(sdr->white, 1018U);
   EXPECT_EQ(sdr->shares[0], 1000U);
   EXPECT_EQ(sdr->shares[2], 1000U);
-  // the graphics' white: the standard 312.5 nits times the same multiplier, under the same cap
-  EXPECT_EQ(sdr->gfxWhite, 1740U);
-  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000 1740");
+  // the graphics: the driver's own gain times the same multiplier, under the same cap
+  EXPECT_EQ(sdr->gfxGain, 10180U);
+  EXPECT_EQ(sdr->capNits, 1739U);
+  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000 10180 1739");
   EXPECT_EQ(SdrHdrLine(std::nullopt), "0");
 }
 
@@ -170,20 +171,21 @@ TEST(AMLGlassesBoost, SdrIsLeftAloneWithoutTheSwitchAGainOrAPeak)
 
 TEST(AMLGlassesBoost, TheGraphicsAreBrightenedByTheSameFactorUnderTheSameCap)
 {
-  // a modest gain: the factor itself
+  // the factor itself, in thousandths of the driver's own gain, with the film's cap
   const auto low = SdrHdr(1.5, 2485.0, {1.0, 1.0, 1.0});
   ASSERT_TRUE(low.has_value());
-  EXPECT_EQ(low->gfxWhite, 469U);
-  EXPECT_EQ(SdrHdrLine(low), "150 1000 1000 1000 469");
-  // a large one: the sink's 70 % cap, as for the film
+  EXPECT_EQ(low->gfxGain, 1500U);
+  EXPECT_EQ(SdrHdrLine(low), "150 1000 1000 1000 1500 1739");
+  // a large gain: the factor the film's white is held to by the cap
   const auto high = SdrHdr(30.0, 2485.0, {1.0, 1.0, 1.0});
   ASSERT_TRUE(high.has_value());
-  EXPECT_EQ(high->gfxWhite, 1740U);
-  // never dimmer than the standard: nothing is asked where the factor is about 1
-  const auto flat = SdrHdr(1.002, 2485.0, {1.0, 1.0, 1.0});
+  EXPECT_EQ(high->gfxGain, 17395U);
+  EXPECT_EQ(high->capNits, 1739U);
+  // a factor that rounds to the driver's own gain asks nothing
+  const auto flat = SdrHdr(1.0004, 2485.0, {1.0, 1.0, 1.0});
   ASSERT_TRUE(flat.has_value());
-  EXPECT_EQ(flat->gfxWhite, 0U);
-  EXPECT_EQ(SdrHdrLine(flat).find(' ', 15), std::string::npos);
+  EXPECT_EQ(flat->gfxGain, 1000U);
+  EXPECT_EQ(SdrHdrLine(flat), "100 1000 1000 1000");
 }
 
 TEST(AMLGlassesBoost, TheHdrStaticMetadataStatesAPeak)

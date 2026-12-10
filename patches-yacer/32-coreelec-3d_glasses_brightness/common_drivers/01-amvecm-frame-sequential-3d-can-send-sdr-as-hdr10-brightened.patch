@@ -2,15 +2,17 @@ From: allolive <160342668+allolive@users.noreply.github.com>
 Subject: [PATCH] amvecm: frame-sequential 3D can send SDR as HDR10, brightened
  and white balanced
 
-A parameter, fs3d_sdr_hdr ("white r g b [graphics]", nits and thousandths; "0" off), in
+A parameter, fs3d_sdr_hdr ("white r g b [graphics cap]": nits, thousandths, and
+optionally the graphics' multiplier in thousandths and its cap in nits; "0" off), in
 force only for the emulation of the 3D mode it was written in, while the video
 is SDR and Dolby Vision is off: the output is forced to HDR10, which also
 converts MVC frames the follow-sink and follow-source policies leave as SDR,
 the video layer's SDR to HDR conversion gets one flat OOTF gain for the asked
 white and its 709 to 2020 matrix the three shares, its SDR is decoded with
 BT.1886's 2.4 instead of 2.2, the graphics layers are converted instead of passing as they are, at the
-conversion's usual white or, with the optional fifth value, at that many nits of
-SDR white (one flat gain, as the video's), and the HDR infoframe
+conversion's own gain or, with the optional pair, at that gain times the
+multiplier, no channel past the cap (the driver scales its own gain, which no
+caller needs to know), and the HDR infoframe
 states the white sent. Where SBTM supplies the matrix nothing is done.
 
 While it is in force the policy reads as forced; the HDMI driver is told to
@@ -22,62 +24,8 @@ too.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
-diff --git a/include/linux/amlogic/media/video_sink/fs3d.h b/include/linux/amlogic/media/video_sink/fs3d.h
---- a/include/linux/amlogic/media/video_sink/fs3d.h
-+++ b/include/linux/amlogic/media/video_sink/fs3d.h
-@@ -36,6 +36,8 @@
- void amvideo_fs3d_start(const struct fs3d_params *p);
- void amvideo_fs3d_stop(void);
- bool amvideo_fs3d_active(void);
-+/* counts the emulations entered from off; 0 while not emulating */
-+u32 amvideo_fs3d_session(void);
- /*
-  * Count the real vsync now being serviced, from the DRM vsync handler (the
-  * video one counts it too; the second call for one vsync changes nothing),
-@@ -51,6 +53,7 @@
- static inline void amvideo_fs3d_start(const struct fs3d_params *p) {}
- static inline void amvideo_fs3d_stop(void) {}
- static inline bool amvideo_fs3d_active(void) { return false; }
-+static inline u32 amvideo_fs3d_session(void) { return 0; }
- static inline bool amvideo_fs3d_tick(struct fs3d_phase *out) { return false; }
- static inline bool amvideo_fs3d_phase(struct fs3d_phase *out) { return false; }
- static inline void amvideo_fs3d_snapshot(struct fs3d_snapshot *out)
-diff --git a/drivers/media/video_sink/fs3d.c b/drivers/media/video_sink/fs3d.c
---- a/drivers/media/video_sink/fs3d.c
-+++ b/drivers/media/video_sink/fs3d.c
-@@ -24,6 +24,8 @@
- static struct fs3d_phase fs3d_ph;
- /* the frame logic waits this vsync: decided once, by the tick */
- static bool fs3d_hold;
-+/* the emulations entered from off, never 0 once one was */
-+static u32 fs3d_session;
- 
- /* under fs3d_lock: count the vsync whose frame started at t, and decide */
- static void fs3d_tick_locked(u64 t)
-@@ -71,6 +73,12 @@
- }
- EXPORT_SYMBOL(amvideo_fs3d_active);
- 
-+u32 amvideo_fs3d_session(void)
-+{
-+	return READ_ONCE(fs3d_on) ? READ_ONCE(fs3d_session) : 0;
-+}
-+EXPORT_SYMBOL(amvideo_fs3d_session);
-+
- /*
-  * While emulating, the film's frame logic runs only at a group's last vsync,
-  * so the frame it picks goes out at the next group's first: a frame never
-@@ -171,6 +179,9 @@
- 	fs3d_par = *p;
- 	fs3d_phase_init(&fs3d_ph, fs3d_period_ns(&p->rates), p->rates.n);
- 	fs3d_hold = true;
-+	/* a new film rate on the same base is the same emulation */
-+	if (!was && !++fs3d_session)
-+		fs3d_session = 1;
- 	WRITE_ONCE(fs3d_on, true);
- 	spin_unlock_irqrestore(&fs3d_lock, flags);
- 
 diff --git a/drivers/drm/meson_hdmi.c b/drivers/drm/meson_hdmi.c
+index 9b40fe1..c59b92f 100644
 --- a/drivers/drm/meson_hdmi.c
 +++ b/drivers/drm/meson_hdmi.c
 @@ -41,6 +41,7 @@
@@ -88,7 +36,7 @@ diff --git a/drivers/drm/meson_hdmi.c b/drivers/drm/meson_hdmi.c
  #include <drm/drm_atomic_uapi.h>
  #include "meson_vpu_pipeline.h"
  
-@@ -2612,7 +2613,8 @@
+@@ -2612,7 +2613,8 @@ static int meson_hdmitx_encoder_atomic_check(struct drm_encoder *encoder,
  
  	/*The recovery mode not have composer to set attr*/
  	if ((!meson_crtc_state->uboot_mode_init && am_hdmi_info.recovery_mode) ||
@@ -99,6 +47,7 @@ diff --git a/drivers/drm/meson_hdmi.c b/drivers/drm/meson_hdmi.c
  						 attr, sequence_id);
  
 diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancement/amvecm/amcsc.c
+index f75f73a..8215296 100644
 --- a/drivers/media/enhancement/amvecm/amcsc.c
 +++ b/drivers/media/enhancement/amvecm/amcsc.c
 @@ -56,6 +56,9 @@
@@ -111,7 +60,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
  #include "hdr/am_hdr10_plus.h"
  #include "hdr/am_hdr10_plus_ootf.h"
  #include "hdr/gamut_convert.h"
-@@ -635,6 +638,89 @@
+@@ -635,6 +638,90 @@ int get_primary_policy(void)
  }
  EXPORT_SYMBOL(get_primary_policy);
  
@@ -188,7 +137,8 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
 +	if (fs3d_sdr_session != amvideo_fs3d_session())
 +		memset(&v, 0, sizeof(v));
 +	spin_unlock_irqrestore(&fs3d_sdr_lock, flags);
-+	return sprintf(buffer, "%u %u %u %u %u\n", v.white, v.gain[0], v.gain[1], v.gain[2], v.gfx);
++	return sprintf(buffer, "%u %u %u %u %u %u\n", v.white, v.gain[0], v.gain[1], v.gain[2],
++		       v.gfx, v.cap);
 +}
 +
 +static const struct kernel_param_ops fs3d_sdr_hdr_ops = {
@@ -196,12 +146,12 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
 +	.get = fs3d_sdr_hdr_get,
 +};
 +module_param_cb(fs3d_sdr_hdr, &fs3d_sdr_hdr_ops, NULL, 0644);
-+MODULE_PARM_DESC(fs3d_sdr_hdr, "SDR in frame-sequential 3D as HDR10: white nits, r g b thousandths, graphics white nits (optional); 0 off");
++MODULE_PARM_DESC(fs3d_sdr_hdr, "SDR in frame-sequential 3D as HDR10: white nits, r g b thousandths, graphics thousandths of the conversion's gain and their cap nits (optional); 0 off");
 +
  int get_hdr_policy(void)
  {
  #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-@@ -655,6 +741,8 @@
+@@ -655,6 +742,8 @@ int get_hdr_policy(void)
  	}
  #endif
  #endif
@@ -210,7 +160,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
  	return hdr_policy;
  }
  EXPORT_SYMBOL(get_hdr_policy);
-@@ -682,6 +770,8 @@
+@@ -682,6 +771,8 @@ EXPORT_SYMBOL(set_cur_hdr_policy);
  #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
  enum output_format_e get_force_output(void)
  {
@@ -219,7 +169,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
  	return force_output;
  }
  EXPORT_SYMBOL(get_force_output);
-@@ -3824,6 +3914,11 @@
+@@ -3824,6 +3915,11 @@ static uint cur_signal_type[VD_PATH_MAX] = {
  module_param_array(cur_signal_type, uint, &vd_path_max, 0664);
  MODULE_PARM_DESC(cur_signal_type, "\n cur_signal_type\n");
  
@@ -231,7 +181,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
  static struct vframe_master_display_colour_s
  cur_master_display_colour[VD_PATH_MAX] = {
  	{
-@@ -9131,6 +9226,14 @@
+@@ -9131,6 +9227,14 @@ int amvecm_matrix_process(struct vframe_s *vf,
  	struct vframe_master_display_colour_s *pa;
  	static bool amdv_enable;
  	int s5_silce_mode = get_s5_slice_mode();
@@ -247,6 +197,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancemen
  	if (vpp_index == VPP_TOP1)
  		vinfo = get_current_vinfo2();
 diff --git a/drivers/media/enhancement/amvecm/amcsc_pip.c b/drivers/media/enhancement/amvecm/amcsc_pip.c
+index 966a81d..94f590d 100644
 --- a/drivers/media/enhancement/amvecm/amcsc_pip.c
 +++ b/drivers/media/enhancement/amvecm/amcsc_pip.c
 @@ -31,6 +31,7 @@
@@ -257,7 +208,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc_pip.c b/drivers/media/enhanc
  #include "set_hdr2_v0.h"
  #include "hdr/am_hdr10_plus.h"
  #include "hdr/gamut_convert.h"
-@@ -2382,6 +2383,15 @@
+@@ -2382,6 +2383,15 @@ static void prepare_hdr_info(struct master_display_info_s *hdr_data,
  			/* content_light_level */
  			hdr_data->max_content = 0;
  			hdr_data->max_frame_average = 0;
@@ -273,7 +224,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc_pip.c b/drivers/media/enhanc
  			hdr_data->luminance[0] = hdr_data->luminance[0] / 10000;
  			hdr_data->present_flag = 1;
  		}
-@@ -3077,6 +3087,13 @@
+@@ -3077,6 +3087,13 @@ void video_post_process(struct vframe_s *vf,
  				hdr_proc(vf, OSD2_HDR, HDR_BYPASS, vinfo, NULL, vpp_index);
  				hdr_proc(vf, OSD3_HDR, HDR_BYPASS, vinfo, NULL, vpp_index);
  			} else {
@@ -287,7 +238,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc_pip.c b/drivers/media/enhanc
  				if (vd_path == VD1_PATH)
  					hdr_proc_multi_slices(vf, VD1_HDR, SDR_HDR,
  						vinfo, NULL, s5_silce_mode, vpp_index);
-@@ -3084,9 +3101,9 @@
+@@ -3084,9 +3101,9 @@ void video_post_process(struct vframe_s *vf,
  					hdr_proc(vf, VD2_HDR, SDR_HDR, vinfo, NULL, vpp_index);
  				else if (vd_path == VD3_PATH)
  					hdr_proc(vf, VD3_HDR, SDR_HDR, vinfo, NULL, vpp_index);
@@ -301,6 +252,7 @@ diff --git a/drivers/media/enhancement/amvecm/amcsc_pip.c b/drivers/media/enhanc
  		} else if (sdr_process_mode[vd_path] == PROC_SDR_TO_HLG) {
  			if (vd_path == VD1_PATH)
 diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enhancement/amvecm/set_hdr2_v0.c
+index 26ff903..e289824 100644
 --- a/drivers/media/enhancement/amvecm/set_hdr2_v0.c
 +++ b/drivers/media/enhancement/amvecm/set_hdr2_v0.c
 @@ -42,6 +42,7 @@
@@ -311,7 +263,7 @@ diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enha
  #include "hdr/am_hdr_sbtm.h"
  #include "arch/vpp_s7d_sr_regs.h"
  
-@@ -4141,6 +4142,44 @@
+@@ -4141,6 +4142,44 @@ enum hdr_process_sel hdr_func(enum hdr_module_sel module_sel,
  				}
  			}
  		}
@@ -337,9 +289,9 @@ diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enha
 +			}
 +		}
 +		/*
-+		 * frame-sequential 3D: the graphics' white brightened as the video's
-+		 * is, one flat gain for the white asked for them; without one they keep
-+		 * the standard conversion
++		 * frame-sequential 3D: the graphics brightened as the video is, the
++		 * conversion's own gain times the multiplier asked, under the cap;
++		 * without one they keep the standard conversion
 +		 */
 +		if ((module_sel == OSD1_HDR || module_sel == OSD2_HDR ||
 +		     module_sel == OSD3_HDR) && (hdr_process_select & SDR_HDR) &&
@@ -347,20 +299,78 @@ diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enha
 +			struct fs3d_sdr_hdr fs3d;
 +
 +			if (fs3d_sdr_hdr_active(&fs3d) && fs3d.gfx) {
-+				u32 ootf = fs3d_sdr_hdr_ootf(fs3d.gfx);
-+
 +				for (i = 0; i < HDR2_OOTF_LUT_SIZE; i++)
-+					hdr_lut_param.ogain_lut[i] = ootf;
++					hdr_lut_param.ogain_lut[i] =
++						fs3d_sdr_hdr_gfx_gain(hdr_lut_param.ogain_lut[i],
++								      &fs3d);
 +			}
 +		}
  		hdr_mtx_param.mtx_on = MTX_ON;
  		hdr_mtx_param.p_sel = hdr_process_select;
  	} else if (hdr_process_select & HLG_HDR ||
+diff --git a/drivers/media/video_sink/fs3d.c b/drivers/media/video_sink/fs3d.c
+index b83039d..f704c68 100644
+--- a/drivers/media/video_sink/fs3d.c
++++ b/drivers/media/video_sink/fs3d.c
+@@ -24,6 +24,8 @@ static struct fs3d_params fs3d_par;
+ static struct fs3d_phase fs3d_ph;
+ /* the frame logic waits this vsync: decided once, by the tick */
+ static bool fs3d_hold;
++/* the emulations entered from off, never 0 once one was */
++static u32 fs3d_session;
+ 
+ /* under fs3d_lock: count the vsync whose frame started at t, and decide */
+ static void fs3d_tick_locked(u64 t)
+@@ -71,6 +73,12 @@ bool amvideo_fs3d_active(void)
+ }
+ EXPORT_SYMBOL(amvideo_fs3d_active);
+ 
++u32 amvideo_fs3d_session(void)
++{
++	return READ_ONCE(fs3d_on) ? READ_ONCE(fs3d_session) : 0;
++}
++EXPORT_SYMBOL(amvideo_fs3d_session);
++
+ /*
+  * While emulating, the film's frame logic runs only at a group's last vsync,
+  * so the frame it picks goes out at the next group's first: a frame never
+@@ -171,6 +179,9 @@ void amvideo_fs3d_start(const struct fs3d_params *p)
+ 	fs3d_par = *p;
+ 	fs3d_phase_init(&fs3d_ph, fs3d_period_ns(&p->rates), p->rates.n);
+ 	fs3d_hold = true;
++	/* a new film rate on the same base is the same emulation */
++	if (!was && !++fs3d_session)
++		fs3d_session = 1;
+ 	WRITE_ONCE(fs3d_on, true);
+ 	spin_unlock_irqrestore(&fs3d_lock, flags);
+ 
+diff --git a/include/linux/amlogic/media/video_sink/fs3d.h b/include/linux/amlogic/media/video_sink/fs3d.h
+index 5cb463e..b3cab05 100644
+--- a/include/linux/amlogic/media/video_sink/fs3d.h
++++ b/include/linux/amlogic/media/video_sink/fs3d.h
+@@ -36,6 +36,8 @@ struct fs3d_snapshot {
+ void amvideo_fs3d_start(const struct fs3d_params *p);
+ void amvideo_fs3d_stop(void);
+ bool amvideo_fs3d_active(void);
++/* counts the emulations entered from off; 0 while not emulating */
++u32 amvideo_fs3d_session(void);
+ /*
+  * Count the real vsync now being serviced, from the DRM vsync handler (the
+  * video one counts it too; the second call for one vsync changes nothing),
+@@ -51,6 +53,7 @@ bool amvideo_fs3d_scanout(int *vpos, int *hpos);
+ static inline void amvideo_fs3d_start(const struct fs3d_params *p) {}
+ static inline void amvideo_fs3d_stop(void) {}
+ static inline bool amvideo_fs3d_active(void) { return false; }
++static inline u32 amvideo_fs3d_session(void) { return 0; }
+ static inline bool amvideo_fs3d_tick(struct fs3d_phase *out) { return false; }
+ static inline bool amvideo_fs3d_phase(struct fs3d_phase *out) { return false; }
+ static inline void amvideo_fs3d_snapshot(struct fs3d_snapshot *out)
 diff --git a/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h b/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h
 new file mode 100644
+index 0000000..ac86a2f
 --- /dev/null
 +++ b/include/linux/amlogic/media/video_sink/fs3d_sdr_hdr.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,154 @@
 +/* SPDX-License-Identifier: (GPL-2.0+ OR MIT) */
 +/*
 + * Frame-sequential 3D: SDR sent as HDR10, brightened and white balanced by the
@@ -389,7 +399,8 @@ new file mode 100644
 +struct fs3d_sdr_hdr {
 +	u32 white;	/* nits of the strongest channel of SDR white; 0: off */
 +	u32 gain[3];	/* red, green, blue of BT.2020, in thousandths of white */
-+	u32 gfx;	/* nits of the graphics' SDR white; 0: the conversion's standard */
++	u32 gfx;	/* the graphics' gain: thousandths of the conversion's own; 0: its own */
++	u32 cap;	/* with gfx: nits no channel of the graphics goes past */
 +};
 +
 +/*
@@ -409,26 +420,28 @@ new file mode 100644
 +}
 +
 +/*
-+ * "white red green blue [graphics]", or "0" for off. False for anything else; the
-+ * strongest channel is the white itself, so no share is above 1000. The graphics'
-+ * white is the nits their SDR white is sent at, brightened for the glasses as the
-+ * video is; left out, it is the conversion's standard.
++ * "white red green blue [graphics cap]", or "0" for off. False for anything else;
++ * the strongest channel is the white itself, so no share is above 1000. The
++ * graphics are brightened for the glasses as the video is: their gain is the
++ * conversion's own times graphics thousandths, no channel past cap nits; left
++ * out, it is the conversion's own.
 + */
 +static inline bool fs3d_sdr_hdr_parse(const char *text, struct fs3d_sdr_hdr *out)
 +{
-+	struct fs3d_sdr_hdr v = { 0, { 0, 0, 0 }, 0 };
++	struct fs3d_sdr_hdr v = { 0, { 0, 0, 0 }, 0, 0 };
 +	char rest = 0;
-+	int n = sscanf(text, "%u %u %u %u %u %c", &v.white, &v.gain[0], &v.gain[1],
-+		       &v.gain[2], &v.gfx, &rest);
++	int n = sscanf(text, "%u %u %u %u %u %u %c", &v.white, &v.gain[0], &v.gain[1],
++		       &v.gain[2], &v.gfx, &v.cap, &rest);
 +	int i;
 +
 +	if (n == 1 && v.white == 0) {
 +		*out = v;
 +		return true;
 +	}
-+	if ((n != 4 && n != 5) || v.white < 100 || v.white > 10000)
++	if ((n != 4 && n != 6) || v.white < 100 || v.white > 10000)
 +		return false;
-+	if (n == 5 && (v.gfx < 100 || v.gfx > 10000))
++	if (n == 6 && (v.gfx < FS3D_SDR_HDR_UNITY || v.gfx > 100 * FS3D_SDR_HDR_UNITY ||
++		       v.cap < 100 || v.cap > 10000))
 +		return false;
 +	for (i = 0; i < 3; i++)
 +		if (v.gain[i] < 250 || v.gain[i] > FS3D_SDR_HDR_UNITY)
@@ -444,6 +457,24 @@ new file mode 100644
 +static inline u32 fs3d_sdr_hdr_ootf(u32 white)
 +{
 +	return (white * FS3D_SDR_HDR_OOTF_ONE + 9999) / 10000;
++}
++
++/*
++ * The graphics' OOTF gain where the conversion's own is own: times the
++ * multiplier asked, no channel past the cap (the whole step under it), never
++ * below its own.
++ */
++static inline u32 fs3d_sdr_hdr_gfx_gain(u32 own, const struct fs3d_sdr_hdr *v)
++{
++	u32 cap = v->cap * FS3D_SDR_HDR_OOTF_ONE / 10000;
++	u32 gain = (u32)div64_u64((u64)own * v->gfx + FS3D_SDR_HDR_UNITY / 2,
++				  FS3D_SDR_HDR_UNITY);
++
++	if (!v->gfx)
++		return own;
++	if (gain > cap)
++		gain = cap;
++	return gain > own ? gain : own;
 +}
 +
 +/* the BT.709 to BT.2020 matrix, with each BT.2020 row's share of the white */
