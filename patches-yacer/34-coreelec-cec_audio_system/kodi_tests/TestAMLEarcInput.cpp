@@ -3,8 +3,8 @@
  *
  *  Whether the board's eARC input is switched on, read from the sound card's PCM list. The
  *  function is the shipped one, cut out of AMLUtils.cpp by this directory's CMakeLists.txt
- *  (the rest of that file needs the settings and the windowing); the test points it at files it
- *  writes instead of /proc/asound/pcm.
+ *  (the rest of that file needs the settings and the windowing), with the file it reads,
+ *  /proc/asound/pcm, replaced by kPcmFile: the file each test writes.
  */
 
 #include <cstdio>
@@ -16,7 +16,15 @@
 
 #include <gtest/gtest.h>
 
+namespace
+{
+// what the shipped function reads in place of /proc/asound/pcm
+std::string pcmFile;
+}
+
+#define kPcmFile pcmFile
 #include "AMLEarcInputFunction.inc"
+#undef kPcmFile
 
 namespace
 {
@@ -40,6 +48,7 @@ protected:
     ASSERT_GE(fd, 0);
     close(fd);
     m_path = name;
+    pcmFile = m_path;
   }
   void TearDown() override { std::remove(m_path.c_str()); }
 
@@ -56,30 +65,30 @@ protected:
 TEST_F(AMLEarcInput, TheBoxWithTheInputOnHasTheReceiverCapture)
 {
   Write(std::string(kWithoutEarc) + kEarcLine + kHdmiLine);
-  EXPECT_TRUE(aml_earc_input_present(m_path.c_str()));
+  EXPECT_TRUE(aml_earc_input_present());
 }
 
 TEST_F(AMLEarcInput, TheSameCardWithoutTheReceiverLineHasNoInput)
 {
   Write(std::string(kWithoutEarc) + kHdmiLine);
-  EXPECT_FALSE(aml_earc_input_present(m_path.c_str()));
+  EXPECT_FALSE(aml_earc_input_present());
 }
 
 TEST_F(AMLEarcInput, AnEarcDeviceThatOnlyPlaysIsTheOutputNotTheInput)
 {
   Write(std::string(kWithoutEarc) +
         "00-04: EARC/ARC-dummy-alsaPORT-earc soc:dummy-4 :  : playback 1\n" + kHdmiLine);
-  EXPECT_FALSE(aml_earc_input_present(m_path.c_str()));
+  EXPECT_FALSE(aml_earc_input_present());
 }
 
 TEST_F(AMLEarcInput, AMissingFileHasNoInput)
 {
   std::remove(m_path.c_str());
-  EXPECT_FALSE(aml_earc_input_present(m_path.c_str()));
+  EXPECT_FALSE(aml_earc_input_present());
 }
 
 TEST_F(AMLEarcInput, AnEmptyFileHasNoInput)
 {
   Write("");
-  EXPECT_FALSE(aml_earc_input_present(m_path.c_str()));
+  EXPECT_FALSE(aml_earc_input_present());
 }

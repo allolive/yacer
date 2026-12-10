@@ -12,14 +12,12 @@ two as unknown, so the TV gave up and asked again every few seconds, restarting 
 playing source's audio each time. The libcec patch answers them for a device libCEC runs
 as an audio system: on, the formats the box takes, and the ARC start/stop exchange.
 
-The audio system also keeps the TV's picture of the audio return channel true: it opens it
-when it is up (Kodi's CEC client start, and wake), ending first whatever the TV believed from
-before, and ends it when it goes down (sleep through Kodi, reboot / shutdown / Kodi stopping
-through libCEC's client close), as Android's audio system does, one second at most per step.
-
-Once the channel is open (and at every restart of it, which an input change comes through) the
-audio system also asks the TV for its current latency over CEC (HDMI 2.0 Request Current Latency).
-It is a probe, only logged: whether this TV answers when asked is what it finds out.
+The audio system also keeps the TV's picture of the audio return channel true, through two
+libCEC calls of its own (AudioSystemStartArc, AudioSystemEndArc): it opens the channel when it
+is up (Kodi's CEC client start, and wake), ending first whatever the TV believed from before,
+and ends it when it goes down (sleep through Kodi, reboot / shutdown / Kodi stopping through
+libCEC's client close), as Android's audio system does, one second at most per step. An audio
+system is never made the active source.
 
 An audio system also reports its own volume and mute: Kodi's level goes to libCEC (a new
 SetAudioSystemStatus), which answers a source's or the TV's Give Audio Status with it and reports a
