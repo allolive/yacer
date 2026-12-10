@@ -4,7 +4,7 @@ Subject: [PATCH] PeripheralCecAdapter: an audio system hands Kodi's volume to li
 For a client that is an audio system the volume and mute are Kodi's own, and libCEC now
 has a place for them (SetAudioSystemStatus): it answers the TV's and the sources' Give Audio
 Status with them and reports a change to the TV. Kodi's volume announcements mark the level
-dirty and the CEC thread, which already runs the volume and status work, hands it to libCEC
+pending, under the adapter's lock as its other pending work, and the CEC thread, which already runs the volume and status work, hands it to libCEC
 once at start and after each change. Nothing for any other device type.
 
 Shared Kodi code is touched because the volume announcements and the CEC thread are in
@@ -13,7 +13,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index 8d137fc..9d2c05c 100644
+index f997a35..890eb83 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 @@ -34,6 +34,7 @@
@@ -23,9 +23,17 @@ index 8d137fc..9d2c05c 100644
 +#include <cmath>
  #include <cstdlib>
  #include <mutex>
- 
-@@ -308,6 +309,13 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
-       }
+ #include <utility>
+@@ -206,6 +207,7 @@ void CPeripheralCecAdapter::ResetMembers(void)
+   m_bDeviceRemoved = false;
+   m_bActiveSourcePending = false;
+   m_bArcStartPending = false;
++  m_bAudioSystemStatusPending = false;
+   m_bStandbyPending = false;
+   m_bActiveSourceBeforeStandby = false;
+   m_bOnPlayReceived = false;
+@@ -311,6 +313,16 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+         m_bArcStartPending = true;
      }
    }
 +  else if (flag == ANNOUNCEMENT::Application &&
@@ -33,19 +41,25 @@ index 8d137fc..9d2c05c 100644
 +  {
 +    // an audio system's level is Kodi's: libCEC is told on the CEC thread, not on this one
 +    if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
-+      m_audioSystemStatusDirty = true;
++    {
++      std::unique_lock lock(m_critSection);
++      m_bAudioSystemStatusPending = true;
++    }
 +  }
    else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
             message == "OnStop")
    {
-@@ -497,10 +505,14 @@ void CPeripheralCecAdapter::Process(void)
- 
-   // an audio system opens its audio return channel with the TV once it is up
-   if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
-+  {
-     m_cecAdapter->AudioSystemStartArc();
-+    m_audioSystemStatusDirty = true;
-+  }
+@@ -491,6 +503,8 @@ void CPeripheralCecAdapter::Process(void)
+     m_bActiveSourceBeforeStandby = false;
+     // an audio system opens its audio return channel with the TV once it is up (ProcessArcStart)
+     m_bArcStartPending = m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
++    // ... and hands Kodi's level to libCEC (ProcessAudioSystemStatus)
++    m_bAudioSystemStatusPending = m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
+     /* keys pressed while CEC was disabled are not sent late. learn the amp's level and mute state
+        again */
+     for (; !m_volumeChangeQueue.empty(); m_volumeChangeQueue.pop())
+@@ -501,7 +515,8 @@ void CPeripheralCecAdapter::Process(void)
+   }
  
    CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
 -      this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
@@ -54,9 +68,9 @@ index 8d137fc..9d2c05c 100644
  
    m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
    m_queryThread->Create(false);
-@@ -513,6 +525,9 @@ void CPeripheralCecAdapter::Process(void)
+@@ -517,6 +532,9 @@ void CPeripheralCecAdapter::Process(void)
      if (!m_bStop)
-       ProcessAudioStatus();
+       ProcessArcStart();
  
 +    if (!m_bStop)
 +      ProcessAudioSystemStatus();
@@ -64,14 +78,17 @@ index 8d137fc..9d2c05c 100644
      if (!m_bStop)
        ProcessActivateSource();
  
-@@ -701,6 +716,19 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
+@@ -705,6 +723,22 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
    m_audioStatusWanted = std::max(m_audioStatusWanted, std::chrono::steady_clock::now());
  }
  
 +void CPeripheralCecAdapter::ProcessAudioSystemStatus(void)
 +{
-+  if (!m_audioSystemStatusDirty.exchange(false))
-+    return;
++  {
++    std::unique_lock lock(m_critSection);
++    if (!std::exchange(m_bAudioSystemStatusPending, false))
++      return;
++  }
 +
 +  // for an audio system the volume and mute are Kodi's: libCEC answers the TV's and the sources'
 +  // <Give Audio Status> with them, and reports a change to the TV while the system audio mode is on
@@ -85,18 +102,10 @@ index 8d137fc..9d2c05c 100644
  {
    const auto now = std::chrono::steady_clock::now();
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
-index af9b468..a773d00 100644
+index 9ad13b8..c6acd74 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
-@@ -49,6 +49,7 @@ public:
- #include "threads/SystemClock.h"
- #include "threads/Thread.h"
- 
-+#include <atomic>
- #include <chrono>
- #include <queue>
- #include <vector>
-@@ -185,6 +186,7 @@ private:
+@@ -187,6 +187,7 @@ private:
     */
    void CloseMutedVolumeBar(void);
    void ProcessAudioStatus(void);
@@ -104,12 +113,12 @@ index af9b468..a773d00 100644
  
    void PushCecKeypress(const CEC::cec_keypress& key);
    void PushCecKeypress(const CecButtonPress& key);
-@@ -315,6 +317,8 @@ private:
-   std::chrono::steady_clock::time_point m_ampVolumeSettled;
-   int m_iExitCode;
-   bool m_bIsMuted;
-+  /* Kodi's volume changed since libCEC was last told what the audio system's level is */
-+  std::atomic<bool> m_audioSystemStatusDirty{false};
-   bool m_bGoingToStandby;
-   bool m_bIsRunning;
-   bool m_bDeviceRemoved;
+@@ -327,6 +328,8 @@ private:
+   bool m_bActiveSourcePending;
+   bool m_bArcStartPending; //!< an audio system's channel to open on the adapter's thread
+   CCriticalSection m_arcExchange; //!< held through a start or an end of that channel
++  //! Kodi's volume changed since libCEC was last told what the audio system's level is
++  bool m_bAudioSystemStatusPending;
+   bool m_bStandbyPending;
+   CDateTime m_preventActivateSourceOnPlay;
+   bool m_bActiveSourceBeforeStandby;
