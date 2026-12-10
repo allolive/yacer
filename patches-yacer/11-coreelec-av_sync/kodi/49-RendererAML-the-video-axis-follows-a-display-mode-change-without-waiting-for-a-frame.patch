@@ -44,7 +44,7 @@ index 3399667..06c671f 100644
        m_prevCodec = amli->m_amlCodec;
        // Refreshes what the decode thread and the debug overlay read.
        static_cast<CWinSystemAmlogic*>(CServiceBroker::GetWinSystem())->SampleFrameLatency();
-@@ -302,16 +304,72 @@ void CRendererAML::RenderUpdate(int index, int index2, bool clear, unsigned int
+@@ -302,16 +304,73 @@ void CRendererAML::RenderUpdate(int index, int index2, bool clear, unsigned int
        codec.swap(m_pendingGeometry);
      }
      if (codec && codec->IsOpen())
@@ -79,8 +79,9 @@ index 3399667..06c671f 100644
 +  // shows its first frame before the switch, set for the old mode, and the
 +  // player then holds it paused through the change and the sink's wait after
 +  // it: on the new mode the picture sat in the old mode's corner (the top-left
-+  // quarter going from 1080p to 2160p) until the next frame, 1.6 to 2.6 s
-+  // later. The area and the mode are known as soon as the display is back.
++  // quarter going from 1080p to 2160p) until the next frame, 1.9 s later
++  // (median), up to 2.8 s. The area and the mode are known as soon as the
++  // display is back.
 +  const RESOLUTION res = CServiceBroker::GetWinSystem()->GetGfxContext().GetVideoResolution();
 +  if (m_sourceRect == m_geometrySource && m_destRect == m_geometryDest && res == m_geometryRes)
 +    return;
