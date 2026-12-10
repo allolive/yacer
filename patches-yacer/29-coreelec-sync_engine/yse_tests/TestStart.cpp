@@ -71,20 +71,20 @@ protected:
 TEST_F(Start, FourCoresWithoutNprocPinsTheLast)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
-  EXPECT_EQ(Run("holder"), "yse-holder --rt-cpu 3\n");
+  EXPECT_EQ(Run("holder"), "yse-holder --log-file /storage/.kodi/temp/yse.log --rt-cpu 3\n");
 }
 
 TEST_F(Start, TheCoreGetsThePageAndTheSameCpu)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
-  EXPECT_EQ(Run("core"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3\n");
+  EXPECT_EQ(Run("core"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 // g12b (serial 29...): the second A53
 TEST_F(Start, G12bPinsCpu1)
 {
   CpuInfo(6, "290b0a0000000000000000000000abcd");
-  EXPECT_EQ(Run("core"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 1\n");
+  EXPECT_EQ(Run("core"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 1 --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 // a CPU it cannot name (an override past the last, a count it cannot read):
@@ -92,13 +92,13 @@ TEST_F(Start, G12bPinsCpu1)
 TEST_F(Start, ACpuItCannotNameIsNoArgument)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
-  EXPECT_EQ(Run("core", "YSE_RT_CPU=7"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500\n");
+  EXPECT_EQ(Run("core", "YSE_RT_CPU=7"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 TEST_F(Start, NoProcessorLinesIsNoArgument)
 {
   CpuInfo(0, "48080b0000000000000000000000abcd");
-  EXPECT_EQ(Run("holder"), "yse-holder\n");
+  EXPECT_EQ(Run("holder"), "yse-holder --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 // "Audio PLL trimming" off: Kodi writes "off" to the engine's flag, and the
@@ -108,18 +108,18 @@ TEST_F(Start, TheTrimFlagOffStartsTheCoreWithoutTrim)
   CpuInfo(4, "48080b0000000000000000000000abcd");
   std::ofstream(m_dir + "/yse-trim") << "off\n";
   EXPECT_EQ(Run("core", "YSE_TRIM=" + m_dir + "/yse-trim"),
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --no-trim\n");
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --no-trim --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 TEST_F(Start, TheTrimFlagOnOrAbsentTrims)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
   EXPECT_EQ(Run("core", "YSE_TRIM=" + m_dir + "/no-such-file"),
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3\n");
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n");
   std::ofstream(m_dir + "/yse-trim") << "on\n";
   EXPECT_EQ(Run("core", "YSE_TRIM=" + m_dir + "/yse-trim"),
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3\n"
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3\n");
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n"
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 // a flag without its newline, or with blanks around it, still says off;
@@ -129,11 +129,11 @@ TEST_F(Start, TheTrimFlagIsReadAsOneWord)
   CpuInfo(4, "48080b0000000000000000000000abcd");
   std::ofstream(m_dir + "/yse-trim") << "  off";
   EXPECT_EQ(Run("core", "YSE_TRIM=" + m_dir + "/yse-trim"),
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --no-trim\n");
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --no-trim --log-file /storage/.kodi/temp/yse.log\n");
   std::ofstream(m_dir + "/yse-trim2") << "offline\n";
   EXPECT_EQ(Run("core", "YSE_TRIM=" + m_dir + "/yse-trim2"),
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --no-trim\n"
-            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3\n");
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --no-trim --log-file /storage/.kodi/temp/yse.log\n"
+            "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 // the holder has no trim to turn off
@@ -141,19 +141,19 @@ TEST_F(Start, TheHolderIgnoresTheTrimFlag)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
   std::ofstream(m_dir + "/yse-trim") << "off\n";
-  EXPECT_EQ(Run("holder", "YSE_TRIM=" + m_dir + "/yse-trim"), "yse-holder --rt-cpu 3\n");
+  EXPECT_EQ(Run("holder", "YSE_TRIM=" + m_dir + "/yse-trim"), "yse-holder --log-file /storage/.kodi/temp/yse.log --rt-cpu 3\n");
 }
 
 // the timed start's lead-in (yse.conf YSE_LEADIN_MS)
 TEST_F(Start, TheLeadInComesFromTheConfig)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
-  EXPECT_EQ(Run("core", "YSE_LEADIN_MS=700"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 700 --rt-cpu 3\n");
+  EXPECT_EQ(Run("core", "YSE_LEADIN_MS=700"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 700 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n");
 }
 
 // a lead-in that is not a number: the default (each test its own args log)
 TEST_F(Start, ALeadInThatIsNoNumberIsTheDefault)
 {
   CpuInfo(4, "48080b0000000000000000000000abcd");
-  EXPECT_EQ(Run("core", "YSE_LEADIN_MS=x"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3\n");
+  EXPECT_EQ(Run("core", "YSE_LEADIN_MS=x"), "yse-core --page /run/yse/page --start-file /run/yse/start --lead-in-ms 500 --rt-cpu 3 --log-file /storage/.kodi/temp/yse.log\n");
 }

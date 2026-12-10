@@ -411,7 +411,7 @@ TEST(EngineCapsFollower, TheRestoreSeekIsAskedOfThePlayerWhileACodecHoldsIt)
 {
   AMLSyncEngine::SetRestoreSeeker({});
   EXPECT_FALSE(AMLSyncEngine::AskRestoreSeek().has_value());
-  EXPECT_TRUE(AMLSyncEngine::RestoreSeekMade(1));
+  EXPECT_TRUE(AMLSyncEngine::IsRestoreSeekMade(1));
   unsigned int asked = 0;
   unsigned int made = 0;
   AMLSyncEngine::SetRestoreSeeker({[&asked] { return ++asked; },
@@ -419,11 +419,11 @@ TEST(EngineCapsFollower, TheRestoreSeekIsAskedOfThePlayerWhileACodecHoldsIt)
   const auto ask = AMLSyncEngine::AskRestoreSeek();
   ASSERT_TRUE(ask.has_value());
   EXPECT_EQ(*ask, 1u);
-  EXPECT_FALSE(AMLSyncEngine::RestoreSeekMade(*ask));
+  EXPECT_FALSE(AMLSyncEngine::IsRestoreSeekMade(*ask));
   made = 1;
-  EXPECT_TRUE(AMLSyncEngine::RestoreSeekMade(*ask));
+  EXPECT_TRUE(AMLSyncEngine::IsRestoreSeekMade(*ask));
   AMLSyncEngine::SetRestoreSeeker({});
-  EXPECT_TRUE(AMLSyncEngine::RestoreSeekMade(2)) << "the codec gone: nothing to wait for";
+  EXPECT_TRUE(AMLSyncEngine::IsRestoreSeekMade(2)) << "the codec gone: nothing to wait for";
 }
 
 // The answer travels in one word from ActiveAE's thread to the watcher's, taken once.

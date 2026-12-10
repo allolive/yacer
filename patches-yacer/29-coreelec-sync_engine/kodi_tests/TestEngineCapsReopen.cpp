@@ -223,7 +223,7 @@ TEST(EngineCapsReopen, AReopenUnderAPausedFilmRestoresItsStreamFirst)
   const size_t reopened = run.find("follower.TakeReopened() && paused && appPlayer->CanSeek()");
   const size_t ask = run.find("restoring = AMLSyncEngine::AskRestoreSeek();");
   const size_t hold = run.find("follower.HoldReopened(true);");
-  const size_t made = run.find("AMLSyncEngine::RestoreSeekMade(*restoring)");
+  const size_t made = run.find("AMLSyncEngine::IsRestoreSeekMade(*restoring)");
   const size_t release = run.find("follower.HoldReopened(false);");
   const size_t write = run.find("AMLSyncEngine::WriteCapsLine(line);");
   for (size_t at : {reopened, ask, hold, made, release, write})
@@ -245,10 +245,10 @@ TEST(EngineCapsReopen, AReopenUnderAPausedFilmRestoresItsStreamFirst)
                            "m_playSpeed == DVD_PLAYSPEED_PAUSE", "mode.accurate = true;",
                            "mode.trickplay = true;", "mode.sync = true;",
                            "m_messenger.Put(std::make_shared<CDVDMsgPlayerSeek>(mode));",
-                           "m_processInfo->RestoreSeekMade(ask);"})
+                           "m_processInfo->SetRestoreSeekMade(ask);"})
     EXPECT_NE(taken.find(part), std::string::npos) << part;
   EXPECT_EQ(taken.find("OnPlayBackSeek"), std::string::npos);
-  EXPECT_NE(player.find("m_processInfo->RestoreSeekMade(std::exchange(m_restoreSeekFlushed, 0u));"),
+  EXPECT_NE(player.find("m_processInfo->SetRestoreSeekMade(std::exchange(m_restoreSeekFlushed, 0u));"),
             std::string::npos);
 }
 

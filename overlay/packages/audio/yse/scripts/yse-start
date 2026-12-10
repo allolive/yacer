@@ -39,8 +39,10 @@ leadin=${YSE_LEADIN_MS:-500}
 case "$leadin" in
   ''|*[!0-9]*) leadin=500 ;;
 esac
+# the holder and the core write one log, beside Kodi's
+log=/storage/.kodi/temp/yse.log
 case "$1" in
-  holder) exec "$bin/yse-holder" --log-file /storage/.kodi/temp/yse.log $pin ${YSE_HOLDER_ARGS} ;;
-  core) exec "$bin/yse-core" --page /run/yse/page --start-file /run/yse/start --lead-in-ms "$leadin" $pin $notrim --log-file /storage/.kodi/temp/yse.log ${YSE_CORE_ARGS} ;;
+  holder) exec "$bin/yse-holder" --log-file "$log" $pin ${YSE_HOLDER_ARGS} ;;
+  core) exec "$bin/yse-core" --page /run/yse/page --start-file /run/yse/start --lead-in-ms "$leadin" $pin $notrim --log-file "$log" ${YSE_CORE_ARGS} ;;
   *) echo "usage: yse-start holder|core" >&2; exit 2 ;;
 esac
