@@ -24,7 +24,22 @@ which may enable the clocks, under the mutex; the hdmirx one, which hdmirx
 calls from its timer and which only queues work, under the spinlock. A
 callback that had read s_earc before the teardown cleared it could
 otherwise queue work on the receiver after earc_cancel_work(), onto memory
-devm then frees. The suspend likewise waits
+devm then frees. The helpers the other auge drivers call (is_earc_spdif(),
+get_earcrx_chnum_mult_mode(), the aml_get_earctx_*() reads,
+aml_earctx_enable()) and the same-source ops read s_earc the same way:
+under the spinlock, as a trigger and hdmirx's arc switch call them in
+atomic context; the two that set clock rates (sharebuffer_earctx_prepare(),
+aml_earctx_set_audio_coding_type(), from a prepare and a control) under the
+mutex, the prepare calling the coding-type setter's body on the pointer it
+holds. Read without either, a caller could follow s_earc into the memory
+the teardown frees. The probe sets up each work item before anything that
+can queue it is reachable: the common work before s_earc is published, the
+tx work items before the hdmirx callback and the same-source ops are
+registered (the hdmirx timer could otherwise call earctx_init() onto work
+not yet initialised). The suspend's disconnect (earcrx_init(), and the
+earcrx_5v it reads) now runs under earc_mutex, as the hdmitx hot-plug
+callback's does, so the two cannot program the receiver at once. The
+suspend likewise waits
 for every work item before it gives the clocks back: the delayed ones cancelled as
 before, the others (the disconnect it just queued among them) run to their end.
 
@@ -57,7 +72,7 @@ another enable of the clocks.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index f5ae038..bdc7cc2 100644
+index f5ae038..201a25c 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -269,7 +269,17 @@ struct earc {
@@ -79,7 +94,7 @@ index f5ae038..bdc7cc2 100644
  	bool rx_bootup_auto_cal;
  	bool tx_bootup_auto_cal;
  	/* mute in channel status */
-@@ -288,6 +298,26 @@ struct earc {
+@@ -288,17 +298,51 @@ struct earc {
  };
  
  static struct earc *s_earc;
@@ -90,6 +105,9 @@ index f5ae038..bdc7cc2 100644
 + * clocks, under the mutex; the hdmirx one, called from hdmirx's timer, under
 + * the spinlock. So once earc_teardown() has cleared it, no callback still
 + * holds the old pointer, and none queues work after earc_cancel_work().
++ * The helpers other auge drivers call do the same: those that may run in
++ * atomic context (a trigger, hdmirx's arc switch) under the spinlock, the
++ * two that set clock rates (a prepare, a control) under the mutex.
 + */
 +static DEFINE_SPINLOCK(earc_entry_lock);
 +
@@ -106,7 +124,32 @@ index f5ae038..bdc7cc2 100644
  
  bool is_earc_spdif(void)
  {
-@@ -329,13 +359,78 @@ static const struct snd_pcm_hardware earc_hardware = {
+-	return !!s_earc;
++	unsigned long flags;
++	bool ret;
++
++	spin_lock_irqsave(&earc_entry_lock, flags);
++	ret = !!s_earc;
++	spin_unlock_irqrestore(&earc_entry_lock, flags);
++	return ret;
+ }
+ 
+ bool get_earcrx_chnum_mult_mode(void)
+ {
++	unsigned long flags;
++	bool ret = false;
++
++	spin_lock_irqsave(&earc_entry_lock, flags);
+ 	if (s_earc && s_earc->chipinfo)
+-		return s_earc->chipinfo->chnum_mult_mode;
+-	return false;
++		ret = s_earc->chipinfo->chnum_mult_mode;
++	spin_unlock_irqrestore(&earc_entry_lock, flags);
++	return ret;
+ }
+ 
+ #define EARC_BUFFER_BYTES (512 * 1024 * 2)
+@@ -329,13 +373,78 @@ static const struct snd_pcm_hardware earc_hardware = {
  	.channels_max = 32,
  };
  
@@ -189,7 +232,7 @@ index f5ae038..bdc7cc2 100644
  
  	if (p_earc->suspend_clk_off) {
  		if (p_earc->chipinfo->tx_enable) {
-@@ -348,24 +443,15 @@ static void earc_clock_enable(void)
+@@ -348,24 +457,15 @@ static void earc_clock_enable(void)
  			}
  			if (!IS_ERR_OR_NULL(p_earc->clk_tx_dmac) &&
  			    !IS_ERR_OR_NULL(p_earc->clk_tx_dmac_srcpll)) {
@@ -218,7 +261,7 @@ index f5ae038..bdc7cc2 100644
  		}
  
  		if (p_earc->chipinfo->rx_enable) {
-@@ -382,16 +468,13 @@ static void earc_clock_enable(void)
+@@ -382,16 +482,13 @@ static void earc_clock_enable(void)
  						p_earc->clk_rx_dmac_srcpll);
  				if (ret)
  					dev_err(p_earc->dev, "Can't resume set clk_rx_dmac parent clock\n");
@@ -241,7 +284,59 @@ index f5ae038..bdc7cc2 100644
  		}
  	}
  }
-@@ -462,7 +545,7 @@ static void earctx_reg_init_work_func(struct work_struct *p_work)
+@@ -427,32 +524,43 @@ static void tx_hold_bus_work_func(struct work_struct *p_work)
+ 
+ bool aml_get_earctx_enable(void)
+ {
+-	unsigned long flags;
++	unsigned long entry_flags, flags;
+ 	bool ret = false;
+ 
++	spin_lock_irqsave(&earc_entry_lock, entry_flags);
+ 	if (!s_earc)
+-		return false;
++		goto out;
+ 	spin_lock_irqsave(&s_earc->tx_lock, flags);
+ 	if (s_earc->tx_dmac_clk_on)
+ 		ret = get_earctx_enable(s_earc->tx_cmdc_map, s_earc->tx_dmac_map);
+ 	spin_unlock_irqrestore(&s_earc->tx_lock, flags);
++out:
++	spin_unlock_irqrestore(&earc_entry_lock, entry_flags);
+ 	return ret;
+ }
+ 
+ enum attend_type aml_get_earctx_connected_device_type(void)
+ {
+-	if (!s_earc)
+-		return -ENOTCONN;
++	unsigned long flags;
++	enum attend_type ret = -ENOTCONN;
+ 
+-	return s_earc->earctx_connected_device_type;
++	spin_lock_irqsave(&earc_entry_lock, flags);
++	if (s_earc)
++		ret = s_earc->earctx_connected_device_type;
++	spin_unlock_irqrestore(&earc_entry_lock, flags);
++	return ret;
+ }
+ 
+ bool aml_get_earctx_reset_hpd(void)
+ {
+-	if (!s_earc)
+-		return 0;
++	unsigned long flags;
++	bool ret = false;
+ 
+-	return s_earc->tx_reset_hpd;
++	spin_lock_irqsave(&earc_entry_lock, flags);
++	if (s_earc)
++		ret = s_earc->tx_reset_hpd;
++	spin_unlock_irqrestore(&earc_entry_lock, flags);
++	return ret;
+ }
+ 
+ static void earctx_reg_init_work_func(struct work_struct *p_work)
+@@ -462,7 +570,7 @@ static void earctx_reg_init_work_func(struct work_struct *p_work)
  
  	mutex_lock(&earc_mutex);
  	if (!p_earc->resumed)
@@ -250,7 +345,7 @@ index f5ae038..bdc7cc2 100644
  	st = p_earc->earctx_5v && p_earc->tx_ui_flag;
  	if (!st) {
  		/* set disconnect when cable plugout */
-@@ -486,10 +569,8 @@ static void earctx_reg_init_work_func(struct work_struct *p_work)
+@@ -486,10 +594,8 @@ static void earctx_reg_init_work_func(struct work_struct *p_work)
  	mutex_unlock(&earc_mutex);
  }
  
@@ -262,7 +357,7 @@ index f5ae038..bdc7cc2 100644
  	schedule_work(&p_earc->earctx_reg_init_work);
  	st = st && p_earc->tx_ui_flag;
  	if (!st)
-@@ -503,10 +584,8 @@ static void earctx_init(int earc_port, bool st)
+@@ -503,10 +609,8 @@ static void earctx_init(int earc_port, bool st)
  		schedule_delayed_work(&p_earc->send_uevent_work, msecs_to_jiffies(700));
  }
  
@@ -274,7 +369,7 @@ index f5ae038..bdc7cc2 100644
  	st = st && p_earc->rx_ui_flag;
  
  	if (!p_earc->rx_bootup_auto_cal) {
-@@ -977,7 +1056,7 @@ static irqreturn_t earc_tx_isr(int irq, void *data)
+@@ -977,7 +1081,7 @@ static irqreturn_t earc_tx_isr(int irq, void *data)
  
  		mutex_lock(&earc_mutex);
  		if (!p_earc->resumed)
@@ -283,7 +378,7 @@ index f5ae038..bdc7cc2 100644
  		state = earctx_cmdc_get_tx_stat_bits(p_earc->tx_cmdc_map);
  
  		dev_info(p_earc->dev, "EARCTX_CMDC_STATUS_CH tx state: 0x%x, last state: 0x%x\n",
-@@ -1007,7 +1086,7 @@ static irqreturn_t earc_tx_isr(int irq, void *data)
+@@ -1007,7 +1111,7 @@ static irqreturn_t earc_tx_isr(int irq, void *data)
  		dev_info(p_earc->dev, "EARCTX_CMDC_TIMEOUT\n");
  		mutex_lock(&earc_mutex);
  		if (!p_earc->resumed)
@@ -292,7 +387,7 @@ index f5ae038..bdc7cc2 100644
  		earctx_cmdc_arc_connect(p_earc->tx_cmdc_map, true);
  		mutex_unlock(&earc_mutex);
  		p_earc->tx_reset_hpd = false;
-@@ -1022,14 +1101,14 @@ static irqreturn_t earc_tx_isr(int irq, void *data)
+@@ -1022,14 +1126,14 @@ static irqreturn_t earc_tx_isr(int irq, void *data)
  		dev_info(p_earc->dev, "EARCTX_CMDC_IDLE1\n");
  		mutex_lock(&earc_mutex);
  		if (!p_earc->resumed)
@@ -309,7 +404,281 @@ index f5ae038..bdc7cc2 100644
  		earctx_update_attend_event(p_earc, false, true);
  		mutex_unlock(&earc_mutex);
  		dev_info(p_earc->dev, "EARCTX_CMDC_IDLE2\n");
-@@ -2369,22 +2448,22 @@ static void hdmitx_5v_work_func(struct work_struct *p_work)
+@@ -1444,7 +1548,9 @@ int spdif_codec_to_earc_codec[][2] = {
+ 
+ };
+ 
+-int aml_earctx_set_audio_coding_type(enum audio_coding_types new_coding_type)
++/* earc_mutex held: see earc_publish() */
++static int earctx_set_coding_type(struct earc *p_earc,
++				  enum audio_coding_types new_coding_type)
+ {
+ 	struct frddr *fr;
+ 	enum attend_type type;
+@@ -1452,52 +1558,62 @@ int aml_earctx_set_audio_coding_type(enum audio_coding_types new_coding_type)
+ 	int channels, rate;
+ 	unsigned long flags;
+ 
+-	if (!s_earc || IS_ERR_OR_NULL(s_earc->tx_cmdc_map))
++	if (!p_earc || IS_ERR_OR_NULL(p_earc->tx_cmdc_map))
+ 		return 0;
+ 
+-	s_earc->tx_audio_coding_type = new_coding_type;
++	p_earc->tx_audio_coding_type = new_coding_type;
+ 
+-	fr = s_earc->fddr;
++	fr = p_earc->fddr;
+ 	/* Update dmac clk ? */
+-	if (s_earc->earctx_on) {
++	if (p_earc->earctx_on) {
+ 		channels = fr->channels;
+ 		rate = fr->rate;
+ 	} else {
+-		channels = s_earc->ss_info.channels;
+-		rate = s_earc->ss_info.rate;
++		channels = p_earc->ss_info.channels;
++		rate = p_earc->ss_info.rate;
+ 	}
+ 	if (channels > 0 && rate > 0)
+-		earctx_update_clk(s_earc, channels, rate);
++		earctx_update_clk(p_earc, channels, rate);
+ 	else
+ 		return 0;
+ 
+-	spin_lock_irqsave(&s_earc->tx_lock, flags);
+-	if (!s_earc->tx_dmac_clk_on)
++	spin_lock_irqsave(&p_earc->tx_lock, flags);
++	if (!p_earc->tx_dmac_clk_on)
+ 		goto exit;
+ 
+-	dev_info(s_earc->dev, "tx audio coding type: 0x%02x\n", new_coding_type);
++	dev_info(p_earc->dev, "tx audio coding type: 0x%02x\n", new_coding_type);
+ 
+-	type = earctx_cmdc_get_attended_type(s_earc->tx_cmdc_map);
++	type = earctx_cmdc_get_attended_type(p_earc->tx_cmdc_map);
+ 
+ 	/* Update ECC enable/disable */
+-	earctx_compressed_enable(s_earc->tx_dmac_map,
++	earctx_compressed_enable(p_earc->tx_dmac_map,
+ 				 type, new_coding_type, true);
+ 
+ 	/* Update Channel Status in runtime */
+ 	iec_get_cnsmr_cs_info(&cs_info,
+-			      s_earc->tx_audio_coding_type,
++			      p_earc->tx_audio_coding_type,
+ 			      channels,
+ 			      rate);
+-	earctx_set_cs_info(s_earc->tx_dmac_map,
+-			   s_earc->tx_audio_coding_type,
++	earctx_set_cs_info(p_earc->tx_dmac_map,
++			   p_earc->tx_audio_coding_type,
+ 			   &cs_info,
+-			   &s_earc->tx_cs_lpcm_ca);
++			   &p_earc->tx_cs_lpcm_ca);
+ 
+ exit:
+-	spin_unlock_irqrestore(&s_earc->tx_lock, flags);
++	spin_unlock_irqrestore(&p_earc->tx_lock, flags);
+ 	return 0;
+ }
+ 
++int aml_earctx_set_audio_coding_type(enum audio_coding_types new_coding_type)
++{
++	int ret;
++
++	mutex_lock(&earc_mutex);
++	ret = earctx_set_coding_type(s_earc, new_coding_type);
++	mutex_unlock(&earc_mutex);
++	return ret;
++}
++
+ int sharebuffer_earctx_prepare(struct snd_pcm_substream *substream,
+ 	struct frddr *fr, enum aud_codec_types type, int lane_i2s)
+ {
+@@ -1506,50 +1622,59 @@ int sharebuffer_earctx_prepare(struct snd_pcm_substream *substream,
+ 	int bit_depth = snd_pcm_format_width(runtime->format);
+ 	int i;
+ 	unsigned int chmask = 0, swap_masks = 0;
++	struct earc *p_earc;
++	int ret = -ENOTCONN;
+ 
+-	if (!s_earc)
+-		return -ENOTCONN;
++	/* sets clock rates: under earc_mutex (earc_publish()) */
++	mutex_lock(&earc_mutex);
++	p_earc = s_earc;
++	if (!p_earc)
++		goto out;
+ 
+-	earc_type = earctx_cmdc_get_attended_type(s_earc->tx_cmdc_map);
++	earc_type = earctx_cmdc_get_attended_type(p_earc->tx_cmdc_map);
+ 	if (earc_type == ATNDTYP_DISCNCT) {
+-		dev_dbg(s_earc->dev, "%s: Neither eARC_TX or ARC_TX is attended!\n", __func__);
+-		return -ENOTCONN;
++		dev_dbg(p_earc->dev, "%s: Neither eARC_TX or ARC_TX is attended!\n", __func__);
++		goto out;
+ 	}
+ 
+-	if (IS_ERR_OR_NULL(s_earc->clk_tx_dmac) || IS_ERR_OR_NULL(s_earc->clk_tx_dmac_srcpll))
+-		return -ENOTCONN;
++	if (IS_ERR_OR_NULL(p_earc->clk_tx_dmac) || IS_ERR_OR_NULL(p_earc->clk_tx_dmac_srcpll))
++		goto out;
+ 
+ 	/* same source channels always 2 */
+-	s_earc->ss_info.channels =  2;
+-	s_earc->ss_info.rate = runtime->rate;
+-	aml_earctx_set_audio_coding_type(spdif_codec_to_earc_codec[type][1]);
++	p_earc->ss_info.channels =  2;
++	p_earc->ss_info.rate = runtime->rate;
++	earctx_set_coding_type(p_earc, spdif_codec_to_earc_codec[type][1]);
+ 	for (i = 0; i < runtime->channels; i++)
+ 		chmask |= (1 << i);
+ 	swap_masks = (2 * lane_i2s) | (2 * lane_i2s + 1) << 4;
+-	earctx_dmac_init(s_earc->tx_top_map,
+-			 s_earc->tx_dmac_map,
+-			 s_earc->chipinfo->earc_spdifout_lane_mask,
++	earctx_dmac_init(p_earc->tx_top_map,
++			 p_earc->tx_dmac_map,
++			 p_earc->chipinfo->earc_spdifout_lane_mask,
+ 			 chmask,
+ 			 swap_masks,
+-			 s_earc->tx_mute);
+-	earctx_dmac_set_format(s_earc->tx_dmac_map,
++			 p_earc->tx_mute);
++	earctx_dmac_set_format(p_earc->tx_dmac_map,
+ 			       fr->fifo_id,
+ 			       bit_depth - 1,
+ 			       spdifout_get_frddr_type(bit_depth));
+-	earctx_set_cs_mute(s_earc->tx_dmac_map, s_earc->tx_cs_mute);
+-	s_earc->same_src_on = 1;
++	earctx_set_cs_mute(p_earc->tx_dmac_map, p_earc->tx_cs_mute);
++	p_earc->same_src_on = 1;
+ 
+-	s_earc->tx_stream_state = SNDRV_PCM_STATE_PREPARED;
+-
+-	return 0;
++	p_earc->tx_stream_state = SNDRV_PCM_STATE_PREPARED;
++	ret = 0;
++out:
++	mutex_unlock(&earc_mutex);
++	return ret;
+ }
+ 
+ void aml_earctx_enable(bool enable)
+ {
+-	unsigned long flags;
++	unsigned long entry_flags, flags;
+ 
++	/* called from a trigger: under earc_entry_lock (earc_publish()) */
++	spin_lock_irqsave(&earc_entry_lock, entry_flags);
+ 	if (!s_earc)
+-		return;
++		goto out;
+ 	spin_lock_irqsave(&s_earc->tx_lock, flags);
+ 	if (s_earc->tx_dmac_clk_on) {
+ 		if (enable && s_earc->last_tx_audio_coding_type != s_earc->tx_audio_coding_type) {
+@@ -1569,6 +1694,8 @@ void aml_earctx_enable(bool enable)
+ 			s_earc->tx_stream_state = SNDRV_PCM_STATE_DISCONNECTED;
+ 	}
+ 	spin_unlock_irqrestore(&s_earc->tx_lock, flags);
++out:
++	spin_unlock_irqrestore(&earc_entry_lock, entry_flags);
+ }
+ 
+ static int earc_dai_trigger(struct snd_pcm_substream *substream, int cmd,
+@@ -1789,6 +1916,26 @@ static const char *const attended_type[] = {
+ 	"eARC"
+ };
+ 
++/*
++ * The same-source ops are called by the other auge drivers, a trigger among
++ * them: s_earc under earc_entry_lock (earc_publish()). The sharebuffer calls
++ * come back into the exported helpers, which take it themselves.
++ */
++static bool earctx_ss_yields(const char *fn)
++{
++	unsigned long flags;
++	bool ret = true;
++
++	spin_lock_irqsave(&earc_entry_lock, flags);
++	if (s_earc) {
++		ret = s_earc->earctx_on;
++		if (ret)
++			dev_dbg(s_earc->dev, "%s earctx priority\n", fn);
++	}
++	spin_unlock_irqrestore(&earc_entry_lock, flags);
++	return ret;
++}
++
+ static int ss_prepare(struct snd_pcm_substream *substream,
+ 			void *pfrddr,
+ 			int samesource_sel,
+@@ -1797,11 +1944,9 @@ static int ss_prepare(struct snd_pcm_substream *substream,
+ 			int share_lvl,
+ 			int separated)
+ {
+-	if (s_earc->earctx_on) {
+-		dev_dbg(s_earc->dev, "%s earctx priority\n", __func__);
++	if (earctx_ss_yields(__func__))
+ 		return 0;
+-	}
+-	dev_dbg(s_earc->dev, "%s() %d, lvl %d\n", __func__, __LINE__, share_lvl);
++	pr_debug("%s() lvl %d\n", __func__, share_lvl);
+ 
+ 	sharebuffer_prepare(substream,
+ 		pfrddr,
+@@ -1816,11 +1961,9 @@ static int ss_prepare(struct snd_pcm_substream *substream,
+ 
+ static int ss_trigger(int cmd, int samesource_sel, bool reenable)
+ {
+-	if (s_earc->earctx_on) {
+-		dev_dbg(s_earc->dev, "%s earctx priority\n", __func__);
++	if (earctx_ss_yields(__func__))
+ 		return 0;
+-	}
+-	dev_dbg(s_earc->dev, "%s() ss %d\n", __func__, samesource_sel);
++	pr_debug("%s() ss %d\n", __func__, samesource_sel);
+ 	sharebuffer_trigger(cmd, samesource_sel, reenable);
+ 
+ 	return 0;
+@@ -1829,23 +1972,30 @@ static int ss_trigger(int cmd, int samesource_sel, bool reenable)
+ static int ss_free(struct snd_pcm_substream *substream,
+ 	void *pfrddr, int samesource_sel, int share_lvl)
+ {
+-	if (s_earc->earctx_on) {
+-		dev_dbg(s_earc->dev, "%s earctx priority\n", __func__);
++	unsigned long entry_flags, flags;
++	bool valid;
++
++	spin_lock_irqsave(&earc_entry_lock, entry_flags);
++	if (!s_earc || s_earc->earctx_on) {
++		if (s_earc)
++			dev_dbg(s_earc->dev, "%s earctx priority\n", __func__);
++		spin_unlock_irqrestore(&earc_entry_lock, entry_flags);
+ 		return 0;
+ 	}
+ 	dev_info(s_earc->dev, "%s() samesrc %d, lvl %d\n",
+ 		__func__, samesource_sel, share_lvl);
+ 	s_earc->same_src_on = 0;
+-	if (aml_check_sharebuffer_valid(pfrddr, samesource_sel)) {
+-		unsigned long flags;
+-
++	valid = aml_check_sharebuffer_valid(pfrddr, samesource_sel);
++	if (valid) {
+ 		/* first mute arc when release same source */
+ 		spin_lock_irqsave(&s_earc->tx_lock, flags);
+ 		if (s_earc->tx_dmac_clk_on)
+ 			earctx_dmac_mute(s_earc->tx_dmac_map, true);
+ 		spin_unlock_irqrestore(&s_earc->tx_lock, flags);
+-		sharebuffer_free(substream, pfrddr, samesource_sel, share_lvl);
+ 	}
++	spin_unlock_irqrestore(&earc_entry_lock, entry_flags);
++	if (valid)
++		sharebuffer_free(substream, pfrddr, samesource_sel, share_lvl);
+ 	return 0;
+ }
+ 
+@@ -2369,22 +2519,22 @@ static void hdmitx_5v_work_func(struct work_struct *p_work)
  	gpiod_set_value(p_earc->hdmitx_5v_desc, 1);
  }
  
@@ -340,7 +709,7 @@ index f5ae038..bdc7cc2 100644
  
  	dev_info(p_earc->dev, "%s arc_version %d, earc mode is %d\n",
  		__func__, p_earc->chipinfo->arc_version, p_earc->tx_earc_mode);
-@@ -2425,7 +2504,7 @@ static void tx_resume_work_func(struct work_struct *p_work)
+@@ -2425,7 +2575,7 @@ static void tx_resume_work_func(struct work_struct *p_work)
  	struct earc *p_earc = container_of(p_work, struct earc, tx_resume_work.work);
  
  	dev_info(p_earc->dev, "%s earctx init", __func__);
@@ -349,7 +718,7 @@ index f5ae038..bdc7cc2 100644
  }
  
  int earctx_earc_mode_put(struct snd_kcontrol *kcontrol,
-@@ -2732,7 +2811,7 @@ static int arc_set_ui_flag(struct snd_kcontrol *kcontrol,
+@@ -2732,7 +2882,7 @@ static int arc_set_ui_flag(struct snd_kcontrol *kcontrol,
  		/* wait hdp is high */
  		if (p_earc->tx_ui_flag)
  			usleep_range(1000 * 600, 1000 * 650);
@@ -358,7 +727,7 @@ index f5ae038..bdc7cc2 100644
  	}
  
  	return 0;
-@@ -2764,7 +2843,7 @@ static int arcrx_set_ui_flag(struct snd_kcontrol *kcontrol,
+@@ -2764,7 +2914,7 @@ static int arcrx_set_ui_flag(struct snd_kcontrol *kcontrol,
  			gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
  			schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
  		}
@@ -367,7 +736,7 @@ index f5ae038..bdc7cc2 100644
  		if (!p_earc->rx_ui_flag)
  			earcrx_update_attend_event(p_earc, false, false);
  	}
-@@ -3148,18 +3227,23 @@ MODULE_DEVICE_TABLE(of, earc_device_id);
+@@ -3148,18 +3298,23 @@ MODULE_DEVICE_TABLE(of, earc_device_id);
  
  void earc_hdmitx_hpdst(bool st)
  {
@@ -395,7 +764,7 @@ index f5ae038..bdc7cc2 100644
  }
  
  static int earcrx_cmdc_setup(struct earc *p_earc)
-@@ -3171,11 +3255,10 @@ static int earcrx_cmdc_setup(struct earc *p_earc)
+@@ -3171,11 +3326,10 @@ static int earcrx_cmdc_setup(struct earc *p_earc)
  	if (!IS_ERR_OR_NULL(p_earc->clk_rx_cmdc)) {
  		clk_set_rate(p_earc->clk_rx_cmdc, 10000000);
  
@@ -410,7 +779,7 @@ index f5ae038..bdc7cc2 100644
  	}
  	/* Default: arc arc_initiated */
  	earcrx_cmdc_arc_connect(p_earc->rx_cmdc_map, true);
-@@ -3190,7 +3273,7 @@ static void send_uevent_work_func(struct work_struct *p_work)
+@@ -3190,7 +3344,7 @@ static void send_uevent_work_func(struct work_struct *p_work)
  
  	mutex_lock(&earc_mutex);
  	if (!p_earc->resumed)
@@ -419,7 +788,7 @@ index f5ae038..bdc7cc2 100644
  	if (type == ATNDTYP_ARC) {
  		earctx_enable_d2a(p_earc->tx_top_map, true);
  		earctx_update_attend_event(p_earc, false, true);
-@@ -3204,10 +3287,17 @@ static void send_uevent_work_func(struct work_struct *p_work)
+@@ -3204,10 +3358,17 @@ static void send_uevent_work_func(struct work_struct *p_work)
  
  void earc_hdmirx_hpdst(int earc_port, bool st)
  {
@@ -439,7 +808,7 @@ index f5ae038..bdc7cc2 100644
  
  	dev_info(p_earc->dev, "HDMIRX cable port:%d is %s\n",
  		 earc_port,
-@@ -3215,7 +3305,9 @@ void earc_hdmirx_hpdst(int earc_port, bool st)
+@@ -3215,7 +3376,9 @@ void earc_hdmirx_hpdst(int earc_port, bool st)
  	p_earc->earctx_port = earc_port; /* get earc port id from hdmirx */
  	p_earc->earctx_5v = st;
  	p_earc->last_tx_audio_coding_type = AUDIO_CODING_TYPE_UNDEFINED;
@@ -450,7 +819,7 @@ index f5ae038..bdc7cc2 100644
  }
  
  static int earctx_cmdc_setup(struct earc *p_earc)
-@@ -3227,22 +3319,21 @@ static int earctx_cmdc_setup(struct earc *p_earc)
+@@ -3227,22 +3390,21 @@ static int earctx_cmdc_setup(struct earc *p_earc)
  	if (!IS_ERR_OR_NULL(p_earc->clk_tx_cmdc)) {
  		clk_set_rate(p_earc->clk_tx_cmdc, 10000000);
  
@@ -479,7 +848,7 @@ index f5ae038..bdc7cc2 100644
  	}
  	/* Default: no time out to connect RX */
  	earctx_cmdc_set_timeout(p_earc->tx_cmdc_map, 1);
-@@ -3324,6 +3415,68 @@ exit:
+@@ -3324,6 +3486,68 @@ exit:
  	mod_timer(&p_earc->rx_detect_point_timer, jiffies + delay);
  }
  
@@ -548,7 +917,7 @@ index f5ae038..bdc7cc2 100644
  static int earc_platform_probe(struct platform_device *pdev)
  {
  	struct device_node *node = pdev->dev.of_node;
-@@ -3416,8 +3569,11 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3416,8 +3640,11 @@ static int earc_platform_probe(struct platform_device *pdev)
  			}
  		}
  
@@ -562,24 +931,42 @@ index f5ae038..bdc7cc2 100644
  
  		p_earc->irq_earc_rx =
  			platform_get_irq_byname(pdev, "earc_rx");
-@@ -3502,7 +3658,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3502,8 +3729,9 @@ static int earc_platform_probe(struct platform_device *pdev)
  		return ret;
  	}
  
 -	s_earc = p_earc;
-+	earc_publish(p_earc);
++	/* the work set up before anything can queue it: s_earc, the callbacks */
  	INIT_WORK(&p_earc->work, earc_work_func);
++	earc_publish(p_earc);
  
  	if (!IS_ERR_OR_NULL(p_earc->tx_top_map)) {
-@@ -3522,6 +3678,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 		/* default is mute, need HDMI ARC Switch */
+@@ -3512,16 +3740,18 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 		p_earc->tx_ui_flag = 1;
+ 		p_earc->last_tx_audio_coding_type = AUDIO_CODING_TYPE_UNDEFINED;
+ 		earctx_cmdc_setup(p_earc);
+-#ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
+-		register_earctx_callback(earc_hdmirx_hpdst);
+-#endif
+-		earctx_ss_ops.private = p_earc;
+-		register_samesrc_ops(SHAREBUFFER_EARCTX, &earctx_ss_ops);
+ 		INIT_DELAYED_WORK(&p_earc->tx_resume_work, tx_resume_work_func);
+ 		INIT_DELAYED_WORK(&p_earc->send_uevent_work, send_uevent_work_func);
  		INIT_WORK(&p_earc->tx_hold_bus_work, tx_hold_bus_work_func);
  		INIT_WORK(&p_earc->earctx_reg_init_work, earctx_reg_init_work_func);
  		INIT_DELAYED_WORK(&p_earc->gain_disable_work, gain_disable_work_func);
 +		p_earc->tx_work_init = true;
++		/* the hdmirx callback and the same-source ops queue the work above */
++#ifdef CONFIG_AMLOGIC_MEDIA_TVIN_HDMI
++		register_earctx_callback(earc_hdmirx_hpdst);
++#endif
++		earctx_ss_ops.private = p_earc;
++		register_samesrc_ops(SHAREBUFFER_EARCTX, &earctx_ss_ops);
  
  		ret = devm_request_threaded_irq(p_earc->dev,
  					p_earc->irq_earc_tx,
-@@ -3532,8 +3689,9 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3532,8 +3762,9 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_tx %u\n", p_earc->irq_earc_tx);
@@ -590,7 +977,7 @@ index f5ae038..bdc7cc2 100644
  	}
  
  	if (!IS_ERR_OR_NULL(p_earc->rx_top_map)) {
-@@ -3550,6 +3708,7 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3550,6 +3781,7 @@ static int earc_platform_probe(struct platform_device *pdev)
  		INIT_DELAYED_WORK(&p_earc->rx_stable_work, rx_stable_work_func);
  		INIT_DELAYED_WORK(&p_earc->rx_pll_detect_work, rx_pll_detect_work_func);
  		INIT_DELAYED_WORK(&p_earc->hdmitx_5v_work, hdmitx_5v_work_func);
@@ -598,7 +985,7 @@ index f5ae038..bdc7cc2 100644
  		if (!p_earc->chipinfo->ana_auto_cal)
  			earcrx_efuse_trim_set(p_earc->rx_top_map);
  
-@@ -3562,24 +3721,27 @@ static int earc_platform_probe(struct platform_device *pdev)
+@@ -3562,24 +3794,27 @@ static int earc_platform_probe(struct platform_device *pdev)
  					p_earc);
  		if (ret) {
  			dev_err(p_earc->dev, "failed to claim earc_rx %u\n", p_earc->irq_earc_rx);
@@ -635,7 +1022,7 @@ index f5ae038..bdc7cc2 100644
  	return 0;
  }
  
-@@ -3588,7 +3750,7 @@ static int earc_platform_resume(struct platform_device *pdev)
+@@ -3588,7 +3823,7 @@ static int earc_platform_resume(struct platform_device *pdev)
  	struct earc *p_earc = dev_get_drvdata(&pdev->dev);
  
  	if (!p_earc->resumed)
@@ -644,9 +1031,13 @@ index f5ae038..bdc7cc2 100644
  
  	return 0;
  }
-@@ -3601,49 +3763,34 @@ static int earc_platform_suspend(struct platform_device *pdev,
+@@ -3599,51 +3834,38 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 	struct earc *p_earc = dev_get_drvdata(&pdev->dev);
+ 
  	if (p_earc->chipinfo->rx_enable) {
- 		/* disconnect when suspend */
+-		/* disconnect when suspend */
++		/* disconnect when suspend: earcrx_5v and the registers are the mutex's */
++		mutex_lock(&earc_mutex);
  		if (p_earc->earcrx_5v)
 -			earcrx_init(0);
 -		/* cancel delay work */
@@ -659,6 +1050,7 @@ index f5ae038..bdc7cc2 100644
 -		cancel_delayed_work(&p_earc->send_uevent_work);
 -		cancel_delayed_work(&p_earc->gain_disable_work);
 +			earcrx_init(p_earc, 0);
++		mutex_unlock(&earc_mutex);
  	}
 +	/*
 +	 * every work item done before the clocks are given back, one still

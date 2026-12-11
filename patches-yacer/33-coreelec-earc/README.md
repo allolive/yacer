@@ -12,9 +12,12 @@ audio to the box. Measured with a TV playing: eARC connected, Dolby TrueHD
 (MAT) and Dolby Digital Plus with Atmos captured intact, the TrueHD decoding to
 the same samples as the source.
 
-Probe failures unpublish the receiver (05); a hot-plug callback reads the receiver
-under the lock its removal clears it under, so none queues work after the removal
-has cancelled it. After a suspend the receiver attends the
+Probe failures unpublish the receiver (05); a hot-plug callback, and every helper
+the other audio drivers call, reads the receiver under the lock its removal clears it
+under, so none follows it into freed memory or queues work after the removal has
+cancelled it. The probe sets up the work items before the callbacks that queue them
+are registered, and the suspend's disconnect runs under the mutex the hot-plug
+callback's does. After a suspend the receiver attends the
 cable again (06): once every device has resumed, it takes the hot-plug state hdmitx read
 in its own resume, since the board has no hdmitx_5v pin whose pulse would report it.
 

@@ -44,7 +44,7 @@ index b2dd8a9..efe6908 100644
  void unregister_earctx_callback(void);
  
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index bdc7cc2..56d9063 100644
+index 201a25c..54eb563 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -290,6 +290,8 @@ struct earc {
@@ -56,7 +56,7 @@ index bdc7cc2..56d9063 100644
  	/* stream ready to read the channel status and audio type */
  	bool stream_stable;
  	bool bch_err;
-@@ -2453,6 +2455,10 @@ static void earc_resume(struct earc *p_earc)
+@@ -2524,6 +2526,10 @@ static void earc_resume(struct earc *p_earc)
  	/* the held flags are earc_mutex's, as at every other enable */
  	mutex_lock(&earc_mutex);
  	earc_clock_enable(p_earc);
@@ -67,7 +67,7 @@ index bdc7cc2..56d9063 100644
  	mutex_unlock(&earc_mutex);
  
  	if (p_earc->chipinfo->rx_enable) {
-@@ -3745,9 +3751,9 @@ int earc_platform_remove(struct platform_device *pdev)
+@@ -3818,9 +3824,9 @@ int earc_platform_remove(struct platform_device *pdev)
  	return 0;
  }
  
@@ -79,7 +79,7 @@ index bdc7cc2..56d9063 100644
  
  	if (!p_earc->resumed)
  		earc_resume(p_earc);
-@@ -3755,10 +3761,39 @@ static int earc_platform_resume(struct platform_device *pdev)
+@@ -3828,10 +3834,39 @@ static int earc_platform_resume(struct platform_device *pdev)
  	return 0;
  }
  
@@ -121,8 +121,8 @@ index bdc7cc2..56d9063 100644
 +	struct earc *p_earc = dev_get_drvdata(dev);
  
  	if (p_earc->chipinfo->rx_enable) {
- 		/* disconnect when suspend */
-@@ -3799,15 +3834,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 		/* disconnect when suspend: earcrx_5v and the registers are the mutex's */
+@@ -3874,15 +3909,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
  	return 0;
  }
  
