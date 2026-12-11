@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 1 Nov 2026 11:30:00 -0500
+Subject: [PATCH] GUIWindow: a window opened again animates again
+
+The dim screensaver could stay on for good: the picture drawn at the dim
+level, menus and video under it, while Kodi said the screensaver was off,
+until Kodi was restarted. It followed an add-on update of the skin.
+
+Unloading the skin, CGUIWindowManager::DeInitialize() turns animations
+off on every window open at the time, and closes it. A window loaded
+from a skin file has them turned on again when it is loaded, by
+ClearAll(). A window made in code, such as the dim screensaver, is never
+loaded, and kept them off. Opened again, its open animation was queued
+and never ran. Closed, its close animation was queued and never ran
+either, and since a closing window ends only once that animation is
+done, it stayed open at its dim level, closing, for good.
+
+A window now turns its animations on again when it is opened.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/guilib/GUIWindow.cpp b/xbmc/guilib/GUIWindow.cpp
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -567,6 +567,8 @@
+   m_hasProcessed = false;
+   m_closing = false;
+   m_active = true;
++  // DeInitialize() turned them off, and a window no skin file loads is never reset
++  m_animationsEnabled = true;
+   ResetAnimations();  // we need to reset our animations as those windows that don't dynamically allocate
+                       // need their anims reset. An alternative solution is turning off all non-dynamic
+                       // allocation (which in some respects may be nicer, but it kills hdd spindown and the like)

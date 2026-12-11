@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 9 Dec 2026 01:00:00 -0500
+Subject: [PATCH] AML: the MVC view order comes from the stream's stereo mode,
+ not from whether the first picture has arrived
+
+For a 3D disc SetVideoRect worked the order of the two views out from the
+player's copy of the film's stereo mode (m_processInfo.GetVideoStereoMode()).
+That copy is set when the first decoded picture reaches the player. The
+render thread's first SetVideoRect can run before that (on the box, 0.03 s
+after the first picture in one of four consecutive starts of the same film,
+0.2 s in the other three), and then reads nothing: "block_lr" is the only
+value that gives the normal order, so the views went out swapped, and
+nothing worked the order out again, as the stereo mode is not in the
+change test. The eyes of the whole film were then swapped at random, from
+one playback to the next, while the graphics' halves (osd_eye_invert,
+which comes from the viewer's Invert setting alone) were not: the menus,
+the notices and the subtitles kept their eyes when the film's were swapped.
+
+The layout is now the stream's own (the hints, which are known from the
+open, with the viewer's Invert applied as GetPicture applies it), and the
+player's copy only for a stream that states none: that copy is empty
+before the first picture, and after a Play Next in the same player it still
+holds the previous file's until this file's first picture. A change of it, the first
+picture arriving after SetVideoRect first ran included, applies the view
+order again. The same layout feeds the halves of a side-by-side or
+top-and-bottom film and the frame-packed output chosen for one (the
+non-MVC branch), which had the same hole, and the check that holds a stereo
+film's start on a VRR display until its frame-packed mode is set (it read
+the player's copy too, so a film whose first picture had not arrived was
+not held). The stream's own layout with
+Invert is one helper (StreamStereoMode), which GetPicture now uses too, so the
+two cannot disagree.
+
+The order applied is logged (3 normal, 2 swapped) with what it came from: the
+layout used, the player's, the stream's and Invert, so a film's eyes can be
+checked from the log at every start.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+index 7c33b8d..9c0efd9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
+@@ -3761,11 +3761,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
+     CLog::Log(LOGDEBUG, LOGVIDEO, "CAMLCodec::GetPicture: index: {:d}, pts: {:.3f}, dur:{:.3f}ms elf:{:d}ms",
+       m_bufferIndex, pVideoPicture->pts / DVD_TIME_BASE, pVideoPicture->iDuration / 1000, elapsed_since_last_frame.count());
+ 
+-    pVideoPicture->stereoMode = m_hints.stereo_mode;
+-    if (pVideoPicture->stereoMode == "block_lr" && m_processInfo.GetVideoSettings().m_StereoInvert)
+-      pVideoPicture->stereoMode = "block_rl";
+-    else if (pVideoPicture->stereoMode == "block_rl" && m_processInfo.GetVideoSettings().m_StereoInvert)
+-      pVideoPicture->stereoMode = "block_lr";
++    pVideoPicture->stereoMode = StreamStereoMode();
+ 
+     return CDVDVideoCodec::VC_PICTURE;
+   }
+@@ -3958,6 +3954,31 @@ void CAMLCodec::SetVideoSaturation(const int saturation)
+   CSysfsPath("/sys/class/video/saturation", saturation);
+ }
+ 
++std::string CAMLCodec::StereoLayout() const
++{
++  // The stream's own mode, known from the open, first. The player's copy is set when the first
++  // picture reaches it: SetVideoRect can run before that, and read nothing (which put the MVC
++  // views in the swapped order for the whole film), and after a Play Next in the same player it
++  // still holds the previous file's until this file's first picture. It serves only a stream
++  // that states no mode of its own.
++  const std::string mode = StreamStereoMode();
++  return mode.empty() ? m_processInfo.GetVideoStereoMode() : mode;
++}
++
++std::string CAMLCodec::StreamStereoMode() const
++{
++  // an MVC film's view order swapped by the viewer's Invert
++  const std::string& mode = m_hints.stereo_mode;
++  if (m_processInfo.GetVideoSettings().m_StereoInvert)
++  {
++    if (mode == "block_lr")
++      return "block_rl";
++    if (mode == "block_rl")
++      return "block_lr";
++  }
++  return mode;
++}
++
+ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+ {
+   // this routine gets called every video frame
+@@ -4031,10 +4052,20 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+     m_stereoInvert = stereoInvert;
+     update = true;
+   }
++  // the layout the view order below is worked out from: apply it again when it becomes known
++  // or changes (the first picture arriving after this first ran)
++  const std::string stereoLayout = StereoLayout();
++  if (m_layoutSeen != stereoLayout)
++  {
++    m_layoutSeen = stereoLayout;
++    update = true;
++  }
+   // 3D on a VRR display: a stereo film the player will put in the
+   // hardware-based mode, not there yet (stereoscopic mode still off), waits
+   // for that mode set as it waits for any display change; Ignore never asks
+-  const std::string& fpLayout = m_processInfo.GetVideoStereoMode();
++  // the stream's layout, known from the open (the player's copy is empty before the first
++  // picture, which let a 3D film start before its frame-packed mode was set)
++  const std::string& fpLayout = stereoLayout;
+   const bool fpPending =
+       amlDisplay->aml_display_3d_emulated() && !fpLayout.empty() && fpLayout != "mono" &&
+       m_guiStereoMode == RenderStereoMode::OFF &&
+@@ -4206,7 +4237,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+   {
+     constexpr unsigned int AML_3D_LR = 0x4;
+     constexpr unsigned int AML_3D_TB = 0x8;
+-    const std::string& layout = m_processInfo.GetVideoStereoMode();
++    const std::string& layout = stereoLayout;
+     unsigned int halves = 0;
+     if (layout == "left_right" || layout == "right_left")
+       halves = AML_3D_LR;
+@@ -4244,7 +4275,12 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+     {
+       case VFORMAT_H264MVC:
+         {
+-          mvc_view_mode = m_processInfo.GetVideoStereoMode() == "block_lr" ? 3 : 2;
++          mvc_view_mode = stereoLayout == "block_lr" ? 3 : 2;
++          CLog::Log(LOGDEBUG,
++                    "CAMLCodec::SetVideoRect: MVC view order {} (3 normal, 2 swapped) from layout "
++                    "'{}' (the player's '{}', the stream's '{}', Invert {})",
++                    mvc_view_mode, stereoLayout, m_processInfo.GetVideoStereoMode(),
++                    m_hints.stereo_mode, m_stereoInvert);
+           switch (m_guiStereoMode)
+           {
+             case RenderStereoMode::HARDWAREBASED:
+@@ -4264,7 +4300,8 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+         }
+       default:
+         {
+-          const std::string videoStereoMode{m_processInfo.GetVideoStereoMode()};
++          // the layout known before the first picture reaches the player, as for MVC above
++          const std::string& videoStereoMode = stereoLayout;
+           unsigned int mode{MODE_3D_DISABLE};
+ 
+           if (m_guiStereoMode == RenderStereoMode::HARDWAREBASED &&
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+index 1de525e..c02d81a 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
+@@ -204,11 +204,18 @@ private:
+   RenderStereoView m_guiStereoView = RenderStereoView::OFF;
+   //! the viewer's left/right swap (Invert), as SetVideoRect last saw it
+   bool m_stereoInvert = false;
++  //! the stereo layout SetVideoRect last applied the view order for
++  std::string m_layoutSeen;
+   // 3D on a VRR display: what was last written to the drivers (-1 unknown),
+   // and whether the frame-packed resolution was asked for this film
+   int m_fpOsdInvert = -1;
+   int m_fpSwap = -1;
+   bool m_fpRepicked = false;
++  //! the film's stereo layout as the player shows it: the pictures' own once the first has reached
++  //! the player, the stream's own (StreamStereoMode, as GetPicture gives it) before that
++  std::string StereoLayout() const;
++  //! the stream's own stereo layout as its pictures carry it: the hints' with the viewer's Invert
++  std::string StreamStereoMode() const;
+   float            m_zoom = -1.0f;
+   int              m_contrast = -1;
+   int              m_brightness = -1;

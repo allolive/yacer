@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:00:00 -0500
+Subject: [PATCH] ActiveAE: the engine stats count encoded frames only in a
+ format that has them
+
+CEngineStats counts what is buffered for the sink as PCM samples or, for a
+passthrough sink, as encoded frames whose length it reads from the sink
+format's stream type. The flag that chooses and the format are set at
+different times, and two paths leave them disagreeing:
+
+- FlushEngine resets the stats with m_mode, which Configure has already
+  set for the next request, while the format is still the open sink's. A
+  switch from PCM to passthrough then counts the PCM sink's samples as
+  encoded frames until InitSink sets the new format: one
+  "CAEStreamInfo::GetDuration - invalid stream type" per passthrough start,
+  from the player's delay query while the sink opens.
+- InitSink, when the sink does not answer, sets an invalid format and
+  leaves the flag of the passthrough sink before it: every delay query then
+  logs the same error until a sink opens again. In a night of tests on the
+  box, 2,287 of 2,410 occurrences came from two such stretches, from the
+  engine thread and the players' audio threads.
+
+The duration of an unknown type is 0, so the delay lost only the buffered
+part, which those resets have just cleared; the log filled. The stats now
+count encoded frames only when their own format has a stream type, both
+when reset and when the format is set, so the two cannot disagree.
+
+Shared ActiveAE code (CEngineStats): upstream Kodi behaviour, nothing
+Amlogic.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 78f4845..74dfa01 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -89,7 +89,11 @@ void CEngineStats::Reset(unsigned int sampleRate, bool pcm)
+   m_sinkSampleRate = sampleRate;
+   m_bufferedSamples = 0;
+   m_suspended = false;
+-  m_pcmOutput = pcm;
++  // Encoded frames are counted only in a format that has a frame length. FlushEngine resets
++  // with the mode of the next request while the format here is still the open sink's (or the
++  // invalid one of a sink that failed to open): a PCM or invalid format counted as encoded
++  // frames reads a stream type it does not have at every delay query.
++  m_pcmOutput = pcm || m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_NULL;
+ }
+ 
+ void CEngineStats::UpdateSinkDelay(const AEDelayStatus& status, int samples)
+@@ -294,6 +298,9 @@ void CEngineStats::SetCurrentSinkFormat(const AEAudioFormat& SinkFormat)
+ {
+   std::unique_lock lock(m_lock);
+   m_sinkFormat = SinkFormat;
++  // as in Reset: no encoded frames to count in a format without a stream type
++  if (m_sinkFormat.m_streamInfo.m_type == CAEStreamInfo::STREAM_TYPE_NULL)
++    m_pcmOutput = true;
+ }
+ 
+ AEAudioFormat CEngineStats::GetCurrentSinkFormat()

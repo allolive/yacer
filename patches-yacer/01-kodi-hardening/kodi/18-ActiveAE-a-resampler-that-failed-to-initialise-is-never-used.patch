@@ -1,0 +1,264 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:00:00 -0500
+Subject: [PATCH] ActiveAE: a resampler that failed to initialise is never used
+
+CActiveAEBufferPoolResample::ChangeResampler ignored the result of
+IAEResample::Init. When swresample refuses the formats, the resampler is
+kept with no context, and the next call into it reads through that null
+context: CEngineStats::UpdateStream -> CActiveAEBufferPoolResample::GetDelay
+-> swr_get_delay, a SIGSEGV on the engine thread right after
+"CActiveAEResampleFFMPEG::Init - create context failed".
+
+A resampler whose Init fails is now dropped and the pool marked failed:
+GetDelay and Flush skip it like a pool without one, and ResampleBuffers
+converts nothing, so no sample is passed on in a format it is not in.
+Create reports the failure. Configure treats it as a failed configuration
+(m_extError, the engine's retry with backoff) and builds a failed stream's
+or sink's conversion again at the next configuration, instead of keeping a
+pool that can never convert.
+
+A running conversion makes its resampler again after a resample error,
+for a new centre mix level and at a flush. An Init failing there is the
+same failure, and the stream went silent with nothing said: the pool
+converted nothing from then on and the engine never knew. The engine now
+checks after every pass of its stages, for the sink's conversion and each
+stream's, and takes a pool that failed as a failed configuration at once
+(m_extError, the same retry); a reconfigure does not wait for such a pool
+to drain, as it never does.
+
+Shared ActiveAE code: the failure and the fix are not Amlogic-specific.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index e750011..98eff5d 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -631,7 +631,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             m_extTimeout = 0ms;
+             return;
+           }
+-          if (!m_sinkBuffers->m_inputSamples.empty() || !m_sinkBuffers->m_outputSamples.empty())
++          // a conversion that failed (RunStages) never drains: configured again at once
++          if (!m_extError &&
++              (!m_sinkBuffers->m_inputSamples.empty() || !m_sinkBuffers->m_outputSamples.empty()))
+           {
+             m_extTimeout = 100ms;
+             return;
+@@ -1442,7 +1444,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+         (*it)->InitRemapper();
+       }
+       double resampleRatio = 1.0;
+-      if (initSink && (*it)->m_processingBuffers)
++      if ((*it)->m_processingBuffers &&
++          (initSink || (*it)->m_processingBuffers->ResampleFailed()))
+       {
+         resampleRatio = (*it)->m_processingBuffers->GetRR();
+         (*it)->m_processingBuffers->Flush();
+@@ -1456,8 +1459,16 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+             (*it)->m_inputBuffers->m_format, outputFormat, m_settings.resampleQuality);
+         (*it)->m_processingBuffers->ForceResampler((*it)->m_forceResampler);
+ 
+-        (*it)->m_processingBuffers->Create(MAX_CACHE_LEVEL * 1000, false, m_settings.stereoupmix,
+-                                           m_settings.normalizelevels, m_settings.mixSubLevel);
++        if (!(*it)->m_processingBuffers->Create(MAX_CACHE_LEVEL * 1000, false,
++                                                m_settings.stereoupmix, m_settings.normalizelevels,
++                                                m_settings.mixSubLevel))
++        {
++          // The stream cannot be converted to the format the engine runs in: a failed
++          // configuration, retried like one, and the conversion set up again then.
++          CLog::Log(LOGERROR, "ActiveAE::{} - could not set up the conversion of a stream",
++                    __FUNCTION__);
++          m_extError = true;
++        }
+ 
+         // A stream only sends its resample ratio when it changes, so keep it
+         // across a sink change
+@@ -1513,7 +1524,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+   if (m_sinkBuffers &&
+      (!CompareFormat(m_sinkBuffers->m_format,m_sinkFormat) ||
+       !CompareFormat(m_sinkBuffers->m_inputFormat, sinkInputFormat) ||
+-      m_sinkBuffers->m_format.m_frames != m_sinkFormat.m_frames))
++      m_sinkBuffers->m_format.m_frames != m_sinkFormat.m_frames ||
++      m_sinkBuffers->ResampleFailed()))
+   {
+     m_discardBufferPools.push_back(std::move(m_sinkBuffers));
+   }
+@@ -1521,7 +1533,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+   {
+     m_sinkBuffers = std::make_unique<CActiveAEBufferPoolResample>(sinkInputFormat, m_sinkFormat,
+                                                                   m_settings.resampleQuality);
+-    m_sinkBuffers->Create(MAX_WATER_LEVEL*1000, true, false);
++    if (!m_sinkBuffers->Create(MAX_WATER_LEVEL * 1000, true, false))
++    {
++      CLog::Log(LOGERROR, "ActiveAE::{} - could not set up the conversion to the sink format",
++                __FUNCTION__);
++      m_extError = true;
++    }
+   }
+ 
+   ConfigureLowLatency();
+@@ -2560,6 +2577,22 @@ bool CActiveAE::RunStages()
+     busy = true;
+   }
+ 
++  // A conversion whose resampler could not be set up again mid-stream (after a resample error, a
++  // change of its settings, a flush) converts nothing from then on, and its stream would go silent
++  // with nothing said. It is a failed configuration, as when the conversion is created (Configure):
++  // the engine retries, and the retry sets the conversion up again.
++  if (!m_extError)
++  {
++    bool failed = m_sinkBuffers->ResampleFailed();
++    for (const CActiveAEStream* stream : m_streams)
++      failed |= stream->m_processingBuffers && stream->m_processingBuffers->ResampleFailed();
++    if (failed)
++    {
++      CLog::Log(LOGERROR, "ActiveAE::{} - a conversion could not be set up again", __FUNCTION__);
++      m_extError = true;
++    }
++  }
++
+   return busy;
+ }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+index c4bc3ec..3600d35 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+@@ -12,6 +12,7 @@
+ #include "ActiveAEFilter.h"
+ #include "cores/AudioEngine/AEResampleFactory.h"
+ #include "cores/AudioEngine/Utils/AEUtil.h"
++#include "utils/log.h"
+ 
+ #include <memory>
+ 
+@@ -162,12 +163,13 @@ bool CActiveAEBufferPoolResample::Create(
+       m_inputFormat.m_dataFormat != m_format.m_dataFormat ||
+       m_inputFormat.m_frames != m_format.m_frames || m_changeResampler)
+   {
+-    ChangeResampler();
++    if (!ChangeResampler())
++      return false;
+   }
+   return true;
+ }
+ 
+-void CActiveAEBufferPoolResample::ChangeResampler()
++bool CActiveAEBufferPoolResample::ChangeResampler()
+ {
+   m_resampler = CAEResampleFactory::Create();
+ 
+@@ -186,11 +188,23 @@ void CActiveAEBufferPoolResample::ChangeResampler()
+   srcConfig.bits_per_sample = CAEUtil::DataFormatToUsedBits(m_inputFormat.m_dataFormat);
+   srcConfig.dither_bits = CAEUtil::DataFormatToDitherBits(m_inputFormat.m_dataFormat);
+ 
+-  m_resampler->Init(dstConfig, srcConfig, m_stereoUpmix, m_normalize, m_centerMixLevel,
+-                    m_remap ? &m_format.m_channelLayout : nullptr, m_resampleQuality,
+-                    m_forceResampler, m_mixSubLevel);
+-
+   m_changeResampler = false;
++  m_resampleFailed = false;
++
++  if (!m_resampler->Init(dstConfig, srcConfig, m_stereoUpmix, m_normalize, m_centerMixLevel,
++                         m_remap ? &m_format.m_channelLayout : nullptr, m_resampleQuality,
++                         m_forceResampler, m_mixSubLevel))
++  {
++    // A resampler whose context could not be made is not used: every call into it would read
++    // through that context. Nor is the input passed on as it is, in a format it is not. The
++    // pool converts nothing until it is created again.
++    CLog::Log(LOGERROR, "CActiveAEBufferPoolResample::{} - could not set up the resampler",
++              __FUNCTION__);
++    m_resampler.reset();
++    m_resampleFailed = true;
++    return false;
++  }
++  return true;
+ }
+ 
+ bool CActiveAEBufferPoolResample::ResampleBuffers(int64_t timestamp)
+@@ -198,12 +212,14 @@ bool CActiveAEBufferPoolResample::ResampleBuffers(int64_t timestamp)
+   bool busy = false;
+   CSampleBuffer *in;
+ 
++  if (m_resampleFailed)
++    return false;
++
+   if (!m_resampler)
+   {
+     if (m_changeResampler)
+     {
+-      ChangeResampler();
+-      return true;
++      return ChangeResampler();
+     }
+     while(!m_inputSamples.empty())
+     {
+@@ -446,6 +462,11 @@ void CActiveAEBufferPoolResample::ForceResampler(bool force)
+   m_forceResampler = force;
+ }
+ 
++bool CActiveAEBufferPoolResample::ResampleFailed() const
++{
++  return m_resampleFailed;
++}
++
+ 
+ // ----------------------------------------------------------------------------------
+ // Atempo
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+index 586eb43..5f071aa 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.h
+@@ -93,12 +93,13 @@ public:
+   void FillBuffer();
+   bool DoesNormalize() const;
+   void ForceResampler(bool force);
++  bool ResampleFailed() const;
+   AEAudioFormat m_inputFormat;
+   std::deque<CSampleBuffer*> m_inputSamples;
+   std::deque<CSampleBuffer*> m_outputSamples;
+ 
+ protected:
+-  void ChangeResampler();
++  bool ChangeResampler();
+ 
+   uint8_t *m_planes[16];
+   bool m_empty = true;
+@@ -113,6 +114,7 @@ protected:
+   bool m_normalize = true;
+   float m_mixSubLevel = 0.0f;
+   bool m_changeResampler = false;
++  bool m_resampleFailed = false;
+   bool m_forceResampler = false;
+   AEQuality m_resampleQuality;
+   bool m_stereoUpmix = false;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+index 38edf3c..a290c21 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.cpp
+@@ -769,6 +769,11 @@ void CActiveAEStreamBuffers::ForceResampler(bool force)
+   m_resampleBuffers->ForceResampler(force);
+ }
+ 
++bool CActiveAEStreamBuffers::ResampleFailed() const
++{
++  return m_resampleBuffers->ResampleFailed();
++}
++
+ std::unique_ptr<CActiveAEBufferPool> CActiveAEStreamBuffers::GetResampleBuffers()
+ {
+   return std::move(m_resampleBuffers);
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+index e0771bc..8b06008 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEStream.h
+@@ -124,6 +124,7 @@ public:
+   void FillBuffer();
+   bool DoesNormalize();
+   void ForceResampler(bool force);
++  bool ResampleFailed() const;
+   bool HasWork();
+   std::unique_ptr<CActiveAEBufferPool> GetResampleBuffers();
+   std::unique_ptr<CActiveAEBufferPool> GetAtempoBuffers();

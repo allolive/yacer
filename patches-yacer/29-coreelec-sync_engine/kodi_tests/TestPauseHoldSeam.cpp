@@ -211,7 +211,9 @@ TEST(PauseHoldSeam, TheCodecsSpeedChangePublishesTheClock)
   const size_t end = src.find("\n}\n", at);
   const std::string body = src.substr(at, end - at);
   EXPECT_NE(body.find("ClockChanged("), std::string::npos);
-  EXPECT_NE(body.find("speed == DVD_PLAYSPEED_PAUSE ? 0.0 : clock->GetClockSpeed()"),
+  // the clock's own state (29_30): a stream player set going while the clock is stopped is no
+  // restart
+  EXPECT_NE(body.find("speed == DVD_PLAYSPEED_PAUSE || clock->IsPaused() ? 0.0 : clock->GetClockSpeed()"),
             std::string::npos);
   EXPECT_NE(body.find("const double clockUs = clock->GetClock();"), std::string::npos);
   // before the early return for a closed decoder: a pause before the first

@@ -1,0 +1,124 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] PeripheralCecAdapter: an audio system hands Kodi's volume to libCEC
+
+For a client that is an audio system the volume and mute are Kodi's own, and libCEC now
+has a place for them (SetAudioSystemStatus): it answers the TV's and the sources' Give Audio
+Status with them and reports a change to the TV. Kodi's volume announcements mark the level
+pending, under the adapter's lock as its other pending work, and the CEC thread, which already runs the volume and status work, hands it to libCEC
+once at start and after each change. Nothing for any other device type.
+
+Shared Kodi code is touched because the volume announcements and the CEC thread are in
+the CEC plugin; the Amlogic CEC code has no hook for them.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index ee0db9d..a79eec5 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -34,6 +34,7 @@
+ #include "interfaces/legacy/configini.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdlib>
+ #include <mutex>
+ #include <utility>
+@@ -206,6 +207,7 @@ void CPeripheralCecAdapter::ResetMembers(void)
+   m_bDeviceRemoved = false;
+   m_bActiveSourcePending = false;
+   m_bArcStartPending = false;
++  m_bAudioSystemStatusPending = false;
+   m_bStandbyPending = false;
+   m_bActiveSourceBeforeStandby = false;
+   m_bOnPlayReceived = false;
+@@ -311,6 +313,16 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+         m_bArcStartPending = true;
+     }
+   }
++  else if (flag == ANNOUNCEMENT::Application &&
++           sender == CAnnouncementManager::ANNOUNCEMENT_SENDER && message == "OnVolumeChanged")
++  {
++    // an audio system's level is Kodi's: libCEC is told on the CEC thread, not on this one
++    if (HoldsAudioSystemAddress())
++    {
++      std::unique_lock lock(m_critSection);
++      m_bAudioSystemStatusPending = true;
++    }
++  }
+   else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+            message == "OnStop")
+   {
+@@ -493,6 +505,8 @@ void CPeripheralCecAdapter::Process(void)
+     m_bActiveSourceBeforeStandby = false;
+     // an audio system opens its audio return channel with the TV once it is up (ProcessArcStart)
+     m_bArcStartPending = audioSystem;
++    // ... and hands Kodi's level to libCEC (ProcessAudioSystemStatus)
++    m_bAudioSystemStatusPending = audioSystem;
+     /* keys pressed while CEC was disabled are not sent late. learn the amp's level and mute state
+        again */
+     for (; !m_volumeChangeQueue.empty(); m_volumeChangeQueue.pop())
+@@ -503,7 +517,8 @@ void CPeripheralCecAdapter::Process(void)
+   }
+ 
+   CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
+-      this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player);
++      this, ANNOUNCEMENT::System | ANNOUNCEMENT::GUI | ANNOUNCEMENT::Player |
++                ANNOUNCEMENT::Application);
+ 
+   m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
+   m_queryThread->Create(false);
+@@ -519,6 +534,9 @@ void CPeripheralCecAdapter::Process(void)
+     if (!m_bStop)
+       ProcessArcStart();
+ 
++    if (!m_bStop)
++      ProcessAudioSystemStatus();
++
+     if (!m_bStop)
+       ProcessActivateSource();
+ 
+@@ -707,6 +725,22 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
+   m_audioStatusWanted = std::max(m_audioStatusWanted, std::chrono::steady_clock::now());
+ }
+ 
++void CPeripheralCecAdapter::ProcessAudioSystemStatus(void)
++{
++  {
++    std::unique_lock lock(m_critSection);
++    if (!std::exchange(m_bAudioSystemStatusPending, false))
++      return;
++  }
++
++  // for an audio system the volume and mute are Kodi's: libCEC answers the TV's and the sources'
++  // <Give Audio Status> with them, and reports a change to the TV while the system audio mode is on
++  const auto appVolume = CServiceBroker::GetAppComponents().GetComponent<CApplicationVolumeHandling>();
++  const long percent = std::clamp(std::lround(appVolume->GetVolumePercent()), 0L, 100L);
++  m_cecAdapter->SetAudioSystemStatus(
++      static_cast<uint8_t>(percent | (appVolume->IsMuted() ? CEC_AUDIO_MUTE_STATUS_MASK : 0)));
++}
++
+ void CPeripheralCecAdapter::ProcessAudioStatus(void)
+ {
+   const auto now = std::chrono::steady_clock::now();
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+index b62afda..1b7ea0c 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -190,6 +190,7 @@ private:
+    */
+   void CloseMutedVolumeBar(void);
+   void ProcessAudioStatus(void);
++  void ProcessAudioSystemStatus(void);
+ 
+   void PushCecKeypress(const CEC::cec_keypress& key);
+   void PushCecKeypress(const CecButtonPress& key);
+@@ -330,6 +331,8 @@ private:
+   bool m_bActiveSourcePending;
+   bool m_bArcStartPending; //!< an audio system's channel to open on the adapter's thread
+   CCriticalSection m_arcExchange; //!< held through a start or an end of that channel
++  //! Kodi's volume changed since libCEC was last told what the audio system's level is
++  bool m_bAudioSystemStatusPending;
+   bool m_bStandbyPending;
+   CDateTime m_preventActivateSourceOnPlay;
+   bool m_bActiveSourceBeforeStandby;

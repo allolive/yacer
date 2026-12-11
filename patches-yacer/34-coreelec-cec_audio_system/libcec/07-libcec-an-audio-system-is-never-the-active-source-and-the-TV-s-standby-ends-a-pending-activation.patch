@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:45:00 -0500
+Subject: [PATCH] libcec: an audio system is never the active source, and the TV's standby ends a pending activation
+
+An audio system that libCEC runs never sends Active Source: CCECAudioSystem's
+TransmitActiveSource always returns false, as it should, since the TV's sound
+system is not one of the sources the TV switches between. But libCEC could
+still make it the active source. When the TV routes to the box's address (a
+routing change or set stream path to 2.0.0.0, or the address in a system audio
+mode request) libCEC marks the device there active and activates it. The
+activation can never complete, so it is retried every second for as long as
+libCEC runs, and every attempt first powers the TV on with Image View On.
+Seen on an LG TV: after one routing change to the box the TV could not be
+turned off. It came back on about a second after each standby, and the box
+kept sending 50:04 every second after the HDMI cable was pulled.
+
+Two changes:
+
+ - a device libCEC runs as an audio system is never marked as the active
+   source and never activated, whoever asks. If an activation reaches its
+   command handler anyway (the base handler and the LG one), the handler
+   drops any pending retry, leaves the device inactive and sends nothing.
+   It does not power the TV on;
+ - the TV's Standby ends every activation still waiting for its retry on the
+   devices libCEC runs. This applies to any device type: a source whose
+   Active Source the bus refused kept retrying it after the user turned the
+   TV off. With a TV on libCEC's base handler (any vendor without a handler
+   of its own) every retry sent Image View On first and powered the TV back
+   on, as the audio system's did; with LG's handler a recording device's
+   retries send Active Source only;
+ - a failed activation arms no retry while the TV is in standby. Kodi's
+   own activation (SetActiveSource, on Kodi's thread) can fail just after
+   the TV's standby was handled on libCEC's thread, its cancellation
+   already run; the retry it then armed outlived the standby. The TV's
+   power status is set by the standby before it cancels, and the failed
+   activation reads it under the lock the cancellation takes, so it is
+   either cancelled or sees the TV in standby. An activation whose own
+   Image View On went through still retries: the TV is then coming on.
+
+The libcec_tests replay both TVs (an LG, and a Vizio on the base handler)
+against the patched libCEC on a fake bus.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/src/libcec/devices/CECBusDevice.cpp b/src/libcec/devices/CECBusDevice.cpp
+index 85632b6..db8900d 100644
+--- a/src/libcec/devices/CECBusDevice.cpp
++++ b/src/libcec/devices/CECBusDevice.cpp
+@@ -304,6 +304,15 @@ bool CCECBusDevice::IsHandledByLibCEC(void)
+   return m_deviceStatus == CEC_DEVICE_STATUS_HANDLED_BY_LIBCEC;
+ }
+ 
++/* an audio system that libCEC runs is the TV's sound system, not one of the sources the TV switches
++   between: libCEC never sends Active Source for it (CCECAudioSystem::TransmitActiveSource), so it must
++   never be made the active source either - an activation that cannot complete is retried, and every
++   retry powers the TV on */
++bool CCECBusDevice::RunsAsAudioSystem(void)
++{
++  return GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM && IsHandledByLibCEC();
++}
++
+ bool CCECBusDevice::IsActive(bool suppressPoll /* = true */)
+ {
+   switch (GetStatus(false, suppressPoll))
+@@ -1057,6 +1066,12 @@ bool CCECBusDevice::TransmitMenuState(const cec_logical_address dest, bool bIsRe
+ 
+ bool CCECBusDevice::ActivateSource(uint64_t iDelay /* = 0 */)
+ {
++  if (RunsAsAudioSystem())
++  {
++    LIB_CEC->AddLog(CEC_LOG_DEBUG, "not activating %s (%x): an audio system is not a source", GetLogicalAddressName(), m_iLogicalAddress);
++    return false;
++  }
++
+   MarkAsActiveSource();
+   MarkBusy();
+   bool bReturn(true);
+@@ -1104,6 +1119,14 @@ bool CCECBusDevice::RequestActiveSource(bool bWaitForResponse /* = true */)
+ 
+ void CCECBusDevice::MarkAsActiveSource(void)
+ {
++  /* the TV routing to the box's address (routing change, set stream path, the system audio mode
++     request) names the audio system's input, not a source to activate */
++  if (RunsAsAudioSystem())
++  {
++    LIB_CEC->AddLog(CEC_LOG_DEBUG, "not marking %s (%x) as the active source: an audio system is not a source", GetLogicalAddressName(), m_iLogicalAddress);
++    return;
++  }
++
+   bool bWasActivated(false);
+ 
+   // set the power status to powered on
+diff --git a/src/libcec/devices/CECBusDevice.h b/src/libcec/devices/CECBusDevice.h
+index b7214ab..b5fb5d9 100644
+--- a/src/libcec/devices/CECBusDevice.h
++++ b/src/libcec/devices/CECBusDevice.h
+@@ -111,6 +111,7 @@ namespace CEC
+     virtual const char*           GetLogicalAddressName(void) const;
+     virtual bool                  IsPresent(void);
+     virtual bool                  IsHandledByLibCEC(void);
++    bool                          RunsAsAudioSystem(void);
+     virtual bool                  IsActive(bool suppressPoll = true);
+ 
+     virtual bool                  HandleCommand(const cec_command &command);
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+index 00b1ef5..678b3e9 100644
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -825,6 +825,18 @@ int CCECCommandHandler::HandleStandby(const cec_command &command)
+   if (device)
+     device->SetPowerStatus(CEC_POWER_STATUS_STANDBY);
+ 
++  /* the TV going to standby ends every activation still waiting for its retry: each retry sends
++     Image View On, which turns back on a TV the user has just turned off */
++  if (command.initiator == CECDEVICE_TV)
++  {
++    std::vector<CCECBusDevice *> devices;
++    for (size_t iDevicePtr = 0; iDevicePtr < GetMyDevices(devices); iDevicePtr++)
++    {
++      devices[iDevicePtr]->GetHandler()->CancelActivateSource();
++      devices[iDevicePtr]->MarkHandlerReady();
++    }
++  }
++
+   return COMMAND_HANDLED;
+ }
+ 
+@@ -1412,6 +1424,9 @@ bool CCECCommandHandler::Transmit(cec_command &command, bool bSuppressWait, bool
+ 
+ bool CCECCommandHandler::ActivateSource(bool bTransmitDelayedCommandsOnly /* = false */)
+ {
++  if (RefuseActivateSourceOfAudioSystem())
++    return false;
++
+   if (m_busDevice->IsActiveSource() &&
+       m_busDevice->IsHandledByLibCEC())
+   {
+@@ -1472,11 +1487,7 @@ bool CCECCommandHandler::ActivateSource(bool bTransmitDelayedCommandsOnly /* = f
+     // retry later
+     if (bActiveSourceFailed || !bSourceSwitchAllowed)
+     {
+-      LIB_CEC->AddLog(CEC_LOG_DEBUG, "failed to make '%s' the active source. will retry later", m_busDevice->GetLogicalAddressName());
+-      int64_t now(GetTimeMs());
+-      CLockObject lock(m_mutex);
+-      if (m_iActiveSourcePending == 0 || m_iActiveSourcePending < now)
+-        m_iActiveSourcePending = now + (int64_t)CEC_ACTIVE_SOURCE_SWITCH_RETRY_TIME_MS;
++      RetryActivateSource();
+       return false;
+     }
+     else
+@@ -1499,6 +1510,49 @@ void CCECCommandHandler::ScheduleActivateSource(uint64_t iDelay)
+   m_iActiveSourcePending = GetTimeMs() + iDelay;
+ }
+ 
++void CCECCommandHandler::CancelActivateSource(void)
++{
++  CLockObject lock(m_mutex);
++  if (m_iActiveSourcePending != 0)
++    LIB_CEC->AddLog(CEC_LOG_DEBUG, "cancelling the pending activation of '%s'", m_busDevice->GetLogicalAddressName());
++  m_iActiveSourcePending = 0;
++}
++
++/* a failed activation waits for its retry, unless the TV is in standby: every retry may power it
++   on (Image View On), and the TV's standby ends the activations pending (HandleStandby). the TV's
++   power status is read under the lock the standby's cancellation takes, after the standby has set
++   it: an activation failing on another thread (the client's SetActiveSource) around the standby is
++   either cancelled by it or sees the TV in standby, never re-armed after it */
++void CCECCommandHandler::RetryActivateSource(void)
++{
++  CCECBusDevice* tv = m_processor->GetDevice(CECDEVICE_TV);
++  int64_t now(GetTimeMs());
++  CLockObject lock(m_mutex);
++  if (tv && tv->GetCurrentPowerStatus() == CEC_POWER_STATUS_STANDBY)
++  {
++    LIB_CEC->AddLog(CEC_LOG_DEBUG, "failed to make '%s' the active source. not retrying: the TV is in standby", m_busDevice->GetLogicalAddressName());
++    m_iActiveSourcePending = 0;
++    return;
++  }
++
++  LIB_CEC->AddLog(CEC_LOG_DEBUG, "failed to make '%s' the active source. will retry later", m_busDevice->GetLogicalAddressName());
++  if (m_iActiveSourcePending == 0 || m_iActiveSourcePending < now)
++    m_iActiveSourcePending = now + (int64_t)CEC_ACTIVE_SOURCE_SWITCH_RETRY_TIME_MS;
++}
++
++/* an audio system run by libCEC is never the active source (CCECBusDevice::RunsAsAudioSystem): whatever
++   asked for its activation, nothing is sent, the TV is not powered on, no retry stays pending and the
++   device is not left marked active. returns true when it refused */
++bool CCECCommandHandler::RefuseActivateSourceOfAudioSystem(void)
++{
++  if (!m_busDevice->RunsAsAudioSystem())
++    return false;
++
++  CancelActivateSource();
++  m_busDevice->MarkAsInactiveSource();
++  return true;
++}
++
+ void CCECCommandHandler::RequestEmailFromCustomer(const cec_command& command)
+ {
+   bool bInserted(false);
+diff --git a/src/libcec/implementations/CECCommandHandler.h b/src/libcec/implementations/CECCommandHandler.h
+index 5bc3aeb..a0b9e00 100644
+--- a/src/libcec/implementations/CECCommandHandler.h
++++ b/src/libcec/implementations/CECCommandHandler.h
+@@ -102,6 +102,7 @@ namespace CEC
+     virtual bool TransmitSetStreamPath(uint16_t iStreamPath, bool bIsReply);
+ 
+     virtual void ScheduleActivateSource(uint64_t iDelay);
++    void CancelActivateSource(void);
+ 
+     /**
+      * Called when the cached power status of the device this handler belongs to changed.
+@@ -171,6 +172,8 @@ namespace CEC
+     virtual bool Transmit(cec_command &command, bool bSuppressWait, bool bIsReply);
+ 
+     virtual bool SourceSwitchAllowed(void) { return true; }
++    bool RefuseActivateSourceOfAudioSystem(void);
++    void RetryActivateSource(void);
+ 
+     CCECBusDevice *    m_busDevice;
+     CCECProcessor *    m_processor;
+diff --git a/src/libcec/implementations/SLCommandHandler.cpp b/src/libcec/implementations/SLCommandHandler.cpp
+index 05f5376..55a776b 100644
+--- a/src/libcec/implementations/SLCommandHandler.cpp
++++ b/src/libcec/implementations/SLCommandHandler.cpp
+@@ -506,6 +506,9 @@ bool CSLCommandHandler::TransmitPlay(const cec_logical_address iInitiator, const
+ 
+ bool CSLCommandHandler::ActivateSource(bool bTransmitDelayedCommandsOnly /* = false */)
+ {
++  if (RefuseActivateSourceOfAudioSystem())
++    return false;
++
+   if (m_busDevice->IsActiveSource() &&
+       m_busDevice->IsHandledByLibCEC())
+   {
+@@ -554,11 +557,7 @@ bool CSLCommandHandler::ActivateSource(bool bTransmitDelayedCommandsOnly /* = fa
+     // retry later
+     if (bActiveSourceFailed || !bSourceSwitchAllowed)
+     {
+-      LIB_CEC->AddLog(CEC_LOG_DEBUG, "failed to make '%s' the active source. will retry later", m_busDevice->GetLogicalAddressName());
+-      int64_t now(GetTimeMs());
+-      CLockObject lock(m_mutex);
+-      if (m_iActiveSourcePending == 0 || m_iActiveSourcePending < now)
+-        m_iActiveSourcePending = now + (int64_t)CEC_ACTIVE_SOURCE_SWITCH_RETRY_TIME_MS;
++      RetryActivateSource();
+       return false;
+     }
+     else

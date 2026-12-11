@@ -58,6 +58,30 @@ FetchContent_MakeAvailable(googletest)
 
 enable_testing()
 
+# libCEC with its whole patch stack applied, which prepare-tree.py stages beside
+# the Kodi tree. Suites compile its translation units with LIBCEC_SOURCES. The
+# two headers libCEC's own cmake generates are generated here instead: no
+# hardware backend (an adapter is what a suite stands in for), no udev, and the
+# version libCEC's CMakeLists.txt declares.
+if(NOT LIBCEC_SOURCE)
+  set(LIBCEC_SOURCE "${KODI_SOURCE}/.yacer-libcec")
+endif()
+set(YACER_LIBCEC_GENERATED "${CMAKE_BINARY_DIR}/libcec-generated")
+if(EXISTS "${LIBCEC_SOURCE}/src/libcec/env.h.in")
+  file(READ "${LIBCEC_SOURCE}/CMakeLists.txt" libcec_cmake)
+  foreach(part MAJOR MINOR PATCH)
+    if(NOT libcec_cmake MATCHES "set\\(LIBCEC_VERSION_${part} ([0-9]+)\\)")
+      message(FATAL_ERROR "${LIBCEC_SOURCE}/CMakeLists.txt: no LIBCEC_VERSION_${part}")
+    endif()
+    set(LIBCEC_VERSION_${part} ${CMAKE_MATCH_1})
+  endforeach()
+  set(HAVE_SYS_FILE_HEADER 1)
+  set(HAVE_FLOCK 1)
+  set(LIB_INFO "yacer host tests")
+  configure_file("${LIBCEC_SOURCE}/src/libcec/env.h.in" "${YACER_LIBCEC_GENERATED}/env.h" @ONLY)
+  configure_file("${LIBCEC_SOURCE}/include/version.h.in" "${YACER_LIBCEC_GENERATED}/version.h" @ONLY)
+endif()
+
 # Stand-ins a suite may put ahead of the tree, for a dependency that is built
 # rather than carried in the source (the logger, today). Pass with
 # INCLUDES ${YACER_SHIMS}.
@@ -69,12 +93,13 @@ set(YACER_SHIMS "${CMAKE_CURRENT_SOURCE_DIR}/shims")
 #   NAME          what the suite is called, unique within its group
 #   SOURCES       test sources, relative to the group's own directory
 #   KODI_SOURCES  production translation units to compile in, relative to the tree
+#   LIBCEC_SOURCES  libCEC translation units to compile in, relative to LIBCEC_SOURCE
 #   INCLUDES      extra include directories
 #   DEFINES       compile definitions
 #   LIBRARIES     libraries to link, such as a pkg-config imported target
 #   STANDARD      C++ standard, default 17
 function(yacer_add_test)
-  cmake_parse_arguments(TEST "" "NAME;STANDARD" "SOURCES;KODI_SOURCES;INCLUDES;DEFINES;LIBRARIES" ${ARGN})
+  cmake_parse_arguments(TEST "" "NAME;STANDARD" "SOURCES;KODI_SOURCES;LIBCEC_SOURCES;INCLUDES;DEFINES;LIBRARIES" ${ARGN})
   if(NOT TEST_NAME OR NOT TEST_SOURCES)
     message(FATAL_ERROR "yacer_add_test needs NAME and SOURCES")
   endif()
@@ -110,6 +135,17 @@ function(yacer_add_test)
     endif()
     list(APPEND sources "${KODI_SOURCE}/${source}")
   endforeach()
+  if(TEST_LIBCEC_SOURCES AND NOT EXISTS "${YACER_LIBCEC_GENERATED}/env.h")
+    message(FATAL_ERROR "${case}: no patched libCEC at ${LIBCEC_SOURCE}; prepare-tree.py stages it")
+  endif()
+  foreach(source ${TEST_LIBCEC_SOURCES})
+    if(NOT EXISTS "${LIBCEC_SOURCE}/${source}")
+      message(FATAL_ERROR "${case}: no such file in the patched libCEC: ${source}")
+    endif()
+    list(APPEND sources "${LIBCEC_SOURCE}/${source}")
+    # upstream's code: its warnings are not ours to fail on
+    set_property(SOURCE "${LIBCEC_SOURCE}/${source}" APPEND PROPERTY COMPILE_OPTIONS -Wall -Wextra)
+  endforeach()
 
   add_executable(${target} ${sources})
   set_target_properties(${target} PROPERTIES
@@ -120,6 +156,14 @@ function(yacer_add_test)
   # warning-clean than upstream's translation units are, and -Werror on our own
   # code should answer for our own code.
   target_include_directories(${target} PRIVATE ${TEST_INCLUDES})
+  # libCEC's directories go ahead of Kodi's: its sources reach their own
+  # headers ("platform/...", "env.h") through the include path.
+  if(TEST_LIBCEC_SOURCES)
+    target_include_directories(${target} SYSTEM PRIVATE "${YACER_LIBCEC_GENERATED}"
+                               "${LIBCEC_SOURCE}/src/libcec" "${LIBCEC_SOURCE}/include")
+    find_package(Threads REQUIRED)
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+  endif()
   target_include_directories(${target} SYSTEM PRIVATE "${KODI_SOURCE}/xbmc")
   # FFmpeg declaration headers, staged from the pinned tarball by
   # prepare-tree.py so nothing depends on what the host has installed.

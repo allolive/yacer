@@ -1,0 +1,72 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: auge: tdm: only the TDM wired to HDMI takes HDMI audio over
+
+aml_dai_tdm_prepare() routes HDMI audio to the TDM being prepared when
+the card's "Audio HDMITX source" is anything but spdif_a: it rewrites
+EE_AUDIO_TOHDMITX_CTRL0 whole through i2s_to_hdmitx_ctrl() (data, lrclk
+and bclk selected from this TDM) and notifies hdmitx with
+aud_src_if = AUD_SRC_IF_I2S.
+
+The check used to be "the source names this TDM"
+(src == p_tdm->id + HDMITX_SRC_TDM_A). Commit 170e2c99c ("audio: handle
+i2s source by selected hdmitx source", Portisch, 2023-06) widened it to
+src > HDMITX_SRC_SPDIF, so that the i2s2hdmi TDM carries multichannel
+PCM to HDMI while the source is spdif_b. The widened check holds for
+every TDM, though, not only the one wired to HDMI. With the source on
+spdif_b, opening a TDM that drives a codec (TDM-C to an analogue
+output, say) points HDMI audio at that TDM. Nothing points it back when
+that TDM is closed, so HDMI stays silent until spdif_b or the i2s2hdmi
+TDM is prepared again.
+
+Keep the widened check for the TDM that the DT marks as wired to HDMI
+(the "i2s2hdmi" property, p_tdm->i2s2hdmitx), and the exact match for
+any TDM the source names explicitly. Then:
+
+- spdif_b: spdif_b and the i2s2hdmi TDM take HDMI as before; other
+  TDMs leave it alone.
+- tdm_a/b/c: the named TDM takes HDMI, and so does the i2s2hdmi TDM,
+  as before.
+- spdif_a: no TDM takes HDMI, as before.
+
+The only behaviour that changes is a TDM with no i2s2hdmi property
+taking HDMI over under a source that does not name it. Every CoreELEC
+device tree sets i2s2hdmi = <1> on its i2s2hdmi node (coreelec_common,
+s5, s6, s7, s7d, t7 dtsi), as do Amlogic's reference trees.
+
+This is the only place in auge that keys HDMI routing on the widened
+check: spdif.c and sharebuffer.c compare the source with their own
+spdif id, and nothing in the TDM hw_free, trigger, startup or shutdown
+paths touches EE_AUDIO_TOHDMITX_CTRL0 or notifies hdmitx.
+
+Not specific to this tree; suitable for CoreELEC/common_drivers as is.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+diff --git a/sound/soc/amlogic/auge/tdm.c b/sound/soc/amlogic/auge/tdm.c
+index 7ea0970..4728b45 100644
+--- a/sound/soc/amlogic/auge/tdm.c
++++ b/sound/soc/amlogic/auge/tdm.c
+@@ -2037,6 +2037,7 @@ static int aml_dai_tdm_prepare(struct snd_pcm_substream *substream,
+ 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
+ 		struct frddr *fr = p_tdm->fddr;
+ 		enum frddr_dest dst;
++		enum hdmitx_src hdmitx_src;
+ 		unsigned int fifo_id;
+ 		/*  for ss feature,we only disable that configuration
+ 		 *  for multi-ch to HDMITX,for spdif feature 2 of 8 ch
+@@ -2046,8 +2047,14 @@ static int aml_dai_tdm_prepare(struct snd_pcm_substream *substream,
+ 		if (p_tdm->samesource_sel != SHAREBUFFER_NONE)
+ 			tdm_sharebuffer_prepare(substream, p_tdm);
+ 
+-		/* i2s source to hdmix */
+-		if (get_hdmitx_audio_src(rtd->card) > HDMITX_SRC_SPDIF) {
++		/* i2s source to hdmitx: the TDM wired to HDMI (i2s2hdmi in the
++		 * DT) for any source but spdif_a, another TDM only when the
++		 * source names it. A TDM to a codec must not take HDMI audio
++		 * over: nothing gives it back when that TDM is closed.
++		 */
++		hdmitx_src = get_hdmitx_audio_src(rtd->card);
++		if ((p_tdm->i2s2hdmitx && hdmitx_src > HDMITX_SRC_SPDIF) ||
++		    hdmitx_src == p_tdm->id + HDMITX_SRC_TDM_A) {
+ 			enum aud_codec_types codec_type = get_i2s2hdmitx_audio_format(rtd->card);
+ 			int i2s_out_data_lane_mask = get_hdmitx_i2s_mask(rtd->card);
+ 			unsigned int event_type = 0;

@@ -175,6 +175,11 @@ The Kodi patches:
   period out wherever the poll met the frame handover (the -42 ms samples
   in 3D). Off on a kernel without pic_probe.
 - 68 lists the header-only AML parts in their library's HEADERS.
+- 73 works a 3D disc's MVC view order out from the stream's own stereo mode
+  (with Invert, the helper GetPicture uses) until the first picture gives the
+  player its copy, and again when that copy comes, rather than from an empty
+  copy that swapped the eyes for the whole film at random; the order applied
+  is logged with what it came from.
 
 Gone with HFR VRR, Kodi's own frame-sequential mode (step 5 of the move into
 the drivers): 01, 02, 04, 05, 35-37, 39-42, 44 (now 63), 45 and 49, and the

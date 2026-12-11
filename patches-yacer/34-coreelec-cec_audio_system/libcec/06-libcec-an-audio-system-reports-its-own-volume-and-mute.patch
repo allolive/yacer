@@ -1,0 +1,145 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] libcec: an audio system reports its own volume and mute
+
+An audio system answers <Give Audio Status> with the level it plays at. libCEC kept
+"unknown" (0x7f) for a device it runs as an audio system, and nothing could set it, so a
+source that forwards its volume keys to the audio system (a playback device does, once the
+audio system says the system audio mode is on) never learned the level and could not show
+it. Measured on the AM9 Pro with a second box sending volume up and down: the keys arrive and
+move Kodi's volume, and every <Give Audio Status> that followed was answered 7f.
+
+ICECAdapter gains SetAudioSystemStatus(status): the volume (0 to 100) in bits 0 to 6 and
+the mute state in bit 7, for the audio system libCEC runs. It is the value <Give Audio
+Status> answers, and a change is reported to the TV (<Report Audio Status>) while the system
+audio mode is on. A volume above 100 is cut to 100 so it can never read as the unknown
+value. It returns false, and does nothing, when libCEC runs no audio system.
+
+The method is declared last in ICECAdapter, after every existing virtual function,
+so the order of the interface's virtual table is unchanged and clients built
+against earlier headers keep working.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/include/cec.h b/include/cec.h
+index b431b08..28946a5 100644
+--- a/include/cec.h
++++ b/include/cec.h
+@@ -522,6 +522,17 @@ namespace CEC
+      *         always false for a client that is not running as an audio system.
+      */
+     virtual bool AudioSystemEndArc(void) = 0;
++
++    /*!
++     * @brief Tell the audio system that libCEC runs what its own volume and mute are. It is what the audio
++     *        system answers to <Give Audio Status> and, when the status changes while the system audio mode
++     *        is on, reports to the TV. Not for a device that is not an audio system.
++     *        Declared last so that the order of the virtual functions of the interface, and with it the
++     *        binary interface of existing clients, is the one of earlier releases.
++     * @param status The volume (0 to 100) in bits 0 to 6 and the mute state in bit 7.
++     * @return True when libCEC runs an audio system and took the status.
++     */
++    virtual bool SetAudioSystemStatus(uint8_t status) = 0;
+   };
+ };
+ 
+diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
+index 40b140c..2ca3a48 100644
+--- a/src/libcec/CECClient.cpp
++++ b/src/libcec/CECClient.cpp
+@@ -931,6 +931,14 @@ uint8_t CCECClient::AudioStatus(void)
+   return device && audio && audio->IsPresent() ? audio->GetAudioStatus(device->GetLogicalAddress()) : (uint8_t)CEC_AUDIO_VOLUME_STATUS_UNKNOWN;
+ }
+ 
++bool CCECClient::SetAudioSystemStatus(uint8_t status)
++{
++  CCECAudioSystem *audio = m_processor->GetAudioSystem();
++  if (!audio || !m_processor->IsHandledByLibCEC(audio->GetLogicalAddress()))
++    return false;
++  return audio->SetOwnAudioStatus(status);
++}
++
+ uint8_t CCECClient::SystemAudioModeStatus(void)
+ {
+   CCECBusDevice *device = GetPrimaryDevice();
+diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
+index 028d9a9..3077b87 100644
+--- a/src/libcec/CECClient.h
++++ b/src/libcec/CECClient.h
+@@ -320,6 +320,7 @@ namespace CEC
+     virtual uint8_t               AudioMute(void);
+     virtual uint8_t               AudioUnmute(void);
+     virtual uint8_t               AudioStatus(void);
++    virtual bool                  SetAudioSystemStatus(uint8_t status);
+     virtual uint8_t               SystemAudioModeStatus(void);
+     virtual bool                  SendKeypress(const cec_logical_address iDestination, const cec_user_control_code key, bool bWait = true);
+     virtual bool                  SendKeyRelease(const cec_logical_address iDestination, bool bWait = true);
+diff --git a/src/libcec/LibCEC.cpp b/src/libcec/LibCEC.cpp
+index 93a777f..cda5b96 100644
+--- a/src/libcec/LibCEC.cpp
++++ b/src/libcec/LibCEC.cpp
+@@ -652,6 +652,11 @@ uint8_t CLibCEC::AudioStatus(void)
+   return m_client ? m_client->AudioStatus() : (uint8_t)CEC_AUDIO_VOLUME_STATUS_UNKNOWN;
+ }
+ 
++bool CLibCEC::SetAudioSystemStatus(uint8_t status)
++{
++  return m_client ? m_client->SetAudioSystemStatus(status) : false;
++}
++
+ uint8_t CLibCEC::SystemAudioModeStatus(void)
+ {
+   return m_client ? m_client->SystemAudioModeStatus() : (uint8_t)CEC_SYSTEM_AUDIO_STATUS_UNKNOWN;
+diff --git a/src/libcec/LibCEC.h b/src/libcec/LibCEC.h
+index c55b77b..a1fa24b 100644
+--- a/src/libcec/LibCEC.h
++++ b/src/libcec/LibCEC.h
+@@ -164,6 +164,7 @@ namespace CEC
+       uint8_t AudioMute(void);
+       uint8_t AudioUnmute(void);
+       uint8_t AudioStatus(void);
++      bool SetAudioSystemStatus(uint8_t status);
+ 
+       cec_command CommandFromString(const char* strCommand);
+ 
+diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+index b300e88..7fb2fd3 100644
+--- a/src/libcec/devices/CECAudioSystem.cpp
++++ b/src/libcec/devices/CECAudioSystem.cpp
+@@ -70,6 +70,25 @@ bool CCECAudioSystem::SetAudioStatus(uint8_t status)
+   return false;
+ }
+ 
++bool CCECAudioSystem::SetOwnAudioStatus(uint8_t status)
++{
++  /* 0x7f is "unknown" on the bus: a volume above 100 is not one */
++  if ((status & 0x7f) > 100)
++    status = (status & 0x80) | 100;
++
++  bool bChanged = SetAudioStatus(status);
++  bool bModeOn(false);
++  {
++    CLockObject lock(m_mutex);
++    bModeOn = m_systemAudioModeStatus == CEC_SYSTEM_AUDIO_STATUS_ON;
++  }
++
++  /* a change the TV has not asked about: tell it, as an audio system does, once the mode is on */
++  if (bChanged && bModeOn)
++    TransmitAudioStatus(CECDEVICE_TV, false);
++  return true;
++}
++
+ bool CCECAudioSystem::SetSystemAudioModeStatus(const cec_system_audio_status mode)
+ {
+   CLockObject lock(m_mutex);
+diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSystem.h
+index 67b1f77..81b1723 100644
+--- a/src/libcec/devices/CECAudioSystem.h
++++ b/src/libcec/devices/CECAudioSystem.h
+@@ -44,6 +44,7 @@ namespace CEC
+     virtual ~CCECAudioSystem(void) {};
+ 
+     bool SetAudioStatus(uint8_t status);
++    bool SetOwnAudioStatus(uint8_t status);
+     bool SetSystemAudioModeStatus(const cec_system_audio_status mode);
+     bool TransmitAudioStatus(cec_logical_address dest, bool bIsReply);
+     bool TransmitSetSystemAudioMode(cec_logical_address dest, bool bIsReply);

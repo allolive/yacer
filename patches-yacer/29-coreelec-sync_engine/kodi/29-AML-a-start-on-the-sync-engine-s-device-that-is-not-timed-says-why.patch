@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 -0500
+Subject: [PATCH] AML: a start on the sync engine's device that is not timed says why
+
+On the box (overnight test 12-09, Virtual Sound on) 925 of the starts
+went the first-sample way and the log did not say why a timed start was
+not asked. 29_27 found the main cause (760 of them); the AML side now
+says its own reasons where it decides them, so the next test counts
+them: no stream open on the engine's device, no answer file from the
+engine, the player page not open (no answer was said already).
+
+Only AMLSyncEngine.cpp: the player's own reasons are not logged, which
+would take log lines and an accessor in shared code for a diagnostic.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
+index 438807d..eb60e47 100644
+--- a/xbmc/utils/AMLSyncEngine.cpp
++++ b/xbmc/utils/AMLSyncEngine.cpp
+@@ -842,12 +842,24 @@ std::optional<double> TimedStart(int64_t gridNs,
+   timedStartArmed.store(false);
+   selfTimedArmed.store(false);
+   if (!EngineStreamOpen())
++  {
++    CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: no stream open on the engine's device");
+     return std::nullopt;
++  }
+   const auto wait = StartAnswerWaitNs(startPath);
+   if (!wait)
++  {
++    CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: the engine has written no answer file ({})",
++              startPath);
+     return std::nullopt;
++  }
+   const uint32_t seq = CPageWriter::GetInstance().RequestStart(START_SPOT, 0, gridNs, periodNs,
+                                                                std::max<int64_t>(offsetNs, 0));
++  if (!seq)
++  {
++    CLog::Log(LOGDEBUG, "AMLSyncEngine: no timed start: the player page is not open");
++    return std::nullopt;
++  }
+   const auto a = WaitStartAnswer(seq, RawNowNs() + *wait, startPath);
+   if (!a)
+   {

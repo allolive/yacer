@@ -127,7 +127,10 @@ TEST(AMLGlassesBoost, SdrWhiteIsItsHundredNitsTimesTheGain)
   EXPECT_EQ(sdr->white, 1018U);
   EXPECT_EQ(sdr->shares[0], 1000U);
   EXPECT_EQ(sdr->shares[2], 1000U);
-  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000");
+  // the graphics: the driver's own gain times the same multiplier, under the same cap
+  EXPECT_EQ(sdr->gfxGain, 10180U);
+  EXPECT_EQ(sdr->capNits, 1739U);
+  EXPECT_EQ(SdrHdrLine(sdr), "1018 1000 1000 1000 10180 1739");
   EXPECT_EQ(SdrHdrLine(std::nullopt), "0");
 }
 
@@ -164,6 +167,25 @@ TEST(AMLGlassesBoost, SdrIsLeftAloneWithoutTheSwitchAGainOrAPeak)
   EXPECT_FALSE(SdrHdr(1.0, 2485.0, {1.0, 1.0, 1.0}).has_value());
   EXPECT_FALSE(SdrHdr(10.0, 0.0, {1.0, 1.0, 1.0}).has_value());
   EXPECT_FALSE(SdrHdr(10.0, 120.0, {1.0, 1.0, 1.0}).has_value());
+}
+
+TEST(AMLGlassesBoost, TheGraphicsAreBrightenedByTheSameFactorUnderTheSameCap)
+{
+  // the factor itself, in thousandths of the driver's own gain, with the film's cap
+  const auto low = SdrHdr(1.5, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(low.has_value());
+  EXPECT_EQ(low->gfxGain, 1500U);
+  EXPECT_EQ(SdrHdrLine(low), "150 1000 1000 1000 1500 1739");
+  // a large gain: the factor the film's white is held to by the cap
+  const auto high = SdrHdr(30.0, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(high.has_value());
+  EXPECT_EQ(high->gfxGain, 17395U);
+  EXPECT_EQ(high->capNits, 1739U);
+  // a factor that rounds to the driver's own gain asks nothing
+  const auto flat = SdrHdr(1.0004, 2485.0, {1.0, 1.0, 1.0});
+  ASSERT_TRUE(flat.has_value());
+  EXPECT_EQ(flat->gfxGain, 1000U);
+  EXPECT_EQ(SdrHdrLine(flat), "100 1000 1000 1000");
 }
 
 TEST(AMLGlassesBoost, TheHdrStaticMetadataStatesAPeak)

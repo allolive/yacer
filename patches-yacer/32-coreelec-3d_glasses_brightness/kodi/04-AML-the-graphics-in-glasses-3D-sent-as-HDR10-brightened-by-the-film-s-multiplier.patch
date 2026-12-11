@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Tue, 9 Dec 2026 02:00:00 -0500
+Subject: [PATCH] AML: the graphics in glasses 3D sent as HDR10 brightened by the
+ film's multiplier
+
+SDR in glasses 3D goes out as HDR10 with its white at 100 nits times the
+boost, but the menus and the subtitles were converted at the video driver's
+own gain for them, and looked dimmer than the film once it was brightened
+more than about three times, though the glasses darken them just as much.
+
+The graphics now go to the driver with the film's multiplier, in
+thousandths, and the same cap (70 % of the sink's peak), as the last two
+values of fs3d_sdr_hdr ("white r g b graphics cap"); the driver scales its
+own gain for the graphics by it, under the cap, so Kodi copies nothing of
+the driver's conversion. Left out where the multiplier rounds to 1000
+thousandths (the driver's own gain). The driver side is in this group's
+common_drivers patch 01.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+index 8a12172..794512d 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLGlassesBoostMath.h
+@@ -143,6 +143,11 @@ struct SdrAsHdr
+   unsigned int white;
+   std::array<unsigned int, 3> shares;
+   double multiplier;
++  //! the graphics' gain, in thousandths of the video driver's own for them: the same multiplier
++  //! (the driver scales its own gain, under capNits); 1000 leaves menus and subtitles unchanged
++  unsigned int gfxGain;
++  //! the nits no channel of the graphics goes past: the same share of the sink's peak
++  unsigned int capNits;
+ };
+ 
+ //! SDR's own white, and the share of the sink's peak no channel of SDR sent as
+@@ -176,6 +181,10 @@ inline std::optional<SdrAsHdr> SdrHdr(double gain, double peakNits,
+   for (int i = 0; i < 3; ++i)
+     out.shares[i] = static_cast<unsigned int>(std::lround(1000.0 * balance[i] / strongest));
+   out.multiplier = multiplier;
++  // the menus and subtitles are seen through the glasses as the film is: brightened by the same
++  // factor, under the same share of the sink's peak
++  out.gfxGain = static_cast<unsigned int>(std::lround(1000.0 * multiplier));
++  out.capNits = static_cast<unsigned int>(SdrCapNits(peakNits));
+   return out;
+ }
+ 
+@@ -184,8 +193,11 @@ inline std::string SdrHdrLine(const std::optional<SdrAsHdr>& sdr)
+ {
+   if (!sdr)
+     return "0";
+-  return std::to_string(sdr->white) + " " + std::to_string(sdr->shares[0]) + " " +
+-         std::to_string(sdr->shares[1]) + " " + std::to_string(sdr->shares[2]);
++  std::string line = std::to_string(sdr->white) + " " + std::to_string(sdr->shares[0]) + " " +
++                     std::to_string(sdr->shares[1]) + " " + std::to_string(sdr->shares[2]);
++  if (sdr->gfxGain > 1000)
++    line += " " + std::to_string(sdr->gfxGain) + " " + std::to_string(sdr->capNits);
++  return line;
+ }
+ 
+ //! What the lenses' colour is made up with, as the glasses add-on writes it:

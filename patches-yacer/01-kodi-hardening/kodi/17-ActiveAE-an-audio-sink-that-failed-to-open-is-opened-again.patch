@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:00:00 -0500
+Subject: [PATCH] ActiveAE: a sink that failed to open is opened again at the
+ next configuration
+
+Configure only opens the sink when the request differs from both the
+format the sink is in and the request made before. A request is recorded
+before the sink is asked to open, and a failed opening changes neither, so
+the next configuration asking for the same format again finds it equal to
+the previous request, skips the sink and builds the streams on the format
+of the sink opened before the failure.
+
+Seen with a sink thread that stopped answering: an AC3 passthrough opening
+had left the sink format at two raw channels (S16, IEC packed); a PCM
+stream then failed to open the sink twice (no answer within 5 s), the
+error-state retry asked for the same PCM format, skipped the sink and
+reported the engine configured. The next stream was converted to the
+passthrough sink's raw layout, which has no ffmpeg channels: swresample
+refused it ("ochl channel layout \"\" is invalid") and Kodi crashed on the
+resampler it had not made.
+
+A failed opening now forgets the device, as UnconfigureSink already does
+so that the next configure opens the sink: the next configuration opens it
+again, and fails again before touching any stream while the sink does not
+answer.
+
+A sink thread that stopped answering still has the configuration it did
+not answer queued, or is still opening the device for it. Another sent
+then would wait behind it and open the device once more as soon as the
+first was done, and each of the engine's retries would queue one more.
+The sink now counts every CONFIGURE it answers, accepted or refused, and
+the engine sends none while one it sent is unanswered: that configuration
+fails as the last did, and the engine's retry asks again later.
+
+Shared ActiveAE code: the failure and the fix are not Amlogic-specific.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+index 6b4d419..e750011 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
+@@ -1960,7 +1960,21 @@ bool CActiveAE::InitSink()
+   m_sink.m_controlPort.SendOutMessage(CSinkControlProtocol::SETSILENCETIMEOUT,
+                                       &m_settings.silenceTimeoutMinutes, sizeof(int));
+ 
++  // A sink thread that has not answered the last configuration (the wait for it timed out) has it
++  // still queued, or is still opening the device for it. Another sent now would wait behind it and
++  // open the device again as soon as that one is done: none is sent until the sink has answered,
++  // and this configuration fails as the last did - the engine's retry asks again later.
++  if (m_sink.ConfiguresAnswered() != m_sinkConfiguresSent)
++  {
++    CLog::Log(LOGERROR, "ActiveAE::{} - the sink has not answered its last configuration yet",
++              __FUNCTION__);
++    m_extError = true;
++    m_currDevice = "";
++    return false;
++  }
++
+   Message *reply;
++  ++m_sinkConfiguresSent;
+   if (m_sink.m_controlPort.SendOutMessageSync(CSinkControlProtocol::CONFIGURE, &reply, 5s, &config,
+                                               sizeof(config)))
+   {
+@@ -1970,6 +1984,12 @@ bool CActiveAE::InitSink()
+       reply->Release();
+       CLog::Log(LOGERROR, "ActiveAE::{} - returned error", __FUNCTION__);
+       m_extError = true;
++      // Nothing is open for the request, and nothing has changed the format the sink was opened
++      // in before. Left as they are, the next configuration asking for the same request takes the
++      // sink as opened for it and builds the streams on that older format - one a passthrough
++      // opening leaves with raw channels no PCM stream can be converted to. Open it again then,
++      // as after an unconfigure.
++      m_currDevice = "";
+       return false;
+     }
+     SinkReply *data;
+@@ -2000,6 +2020,8 @@ bool CActiveAE::InitSink()
+     invalidFormat.m_dataFormat = AE_FMT_INVALID;
+     m_stats.SetCurrentSinkFormat(invalidFormat);
+     m_extError = true;
++    // nothing is open for the request either: as above
++    m_currDevice = "";
+     return false;
+   }
+ 
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+index 42a854b..597d833 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
+@@ -381,6 +381,8 @@ protected:
+   CEngineStats m_stats;
+   IAEEncoder *m_encoder;
+   std::string m_currDevice;
++  //! the CONFIGURE messages sent to the sink, against its ConfiguresAnswered()
++  unsigned int m_sinkConfiguresSent{0};
+   std::string m_openedDevice;
+   std::string m_openedDriver;
+   bool m_currentDeviceFollowsDefault{false};
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+index 71d739d..717edcb 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
+@@ -285,11 +285,13 @@ void CActiveAESink::StateMachine(int signal, Protocol *port, Message *msg)
+             m_state = S_TOP_CONFIGURED_IDLE;
+             m_extTimeout = 10s;
+             m_sinkLatency = (int64_t)(reply.latency * 1000);
++            ++m_configuresAnswered;
+             msg->Reply(CSinkControlProtocol::ACC, &reply, sizeof(SinkReply));
+           }
+           else
+           {
+             m_state = S_TOP_UNCONFIGURED;
++            ++m_configuresAnswered;
+             msg->Reply(CSinkControlProtocol::ERR);
+           }
+           return;
+diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+index 69d5a4b..9fd8437 100644
+--- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
++++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
+@@ -19,6 +19,7 @@
+ #include "utils/AMLUtils.h"
+ #include "utils/StringUtils.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <utility>
+ 
+@@ -109,6 +110,9 @@ public:
+   bool SupportsFormat(const std::string &device, AEAudioFormat &format);
+   bool DeviceExist(std::string driver, const std::string& device);
+   bool NeedIecPack() const { return m_needIecPack; }
++  //! how many CONFIGURE messages the sink thread has answered, read by the engine: a CONFIGURE it
++  //! gave up waiting for is answered only when this has counted it
++  unsigned int ConfiguresAnswered() const { return m_configuresAnswered.load(); }
+   CSinkControlProtocol m_controlPort;
+   CSinkDataProtocol m_dataPort;
+ 
+@@ -133,6 +137,7 @@ protected:
+   CEvent m_outMsgEvent;
+   CEvent *m_inMsgEvent;
+   int m_state;
++  std::atomic<unsigned int> m_configuresAnswered{0};
+   bool m_bStateMachineSelfTrigger;
+   std::chrono::milliseconds m_extTimeout;
+   std::chrono::minutes m_silenceTimeOut{std::chrono::minutes::zero()};

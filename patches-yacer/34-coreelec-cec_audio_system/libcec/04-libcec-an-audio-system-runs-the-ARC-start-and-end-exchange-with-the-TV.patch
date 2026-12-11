@@ -1,0 +1,415 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:00:00 -0500
+Subject: [PATCH] libcec: an audio system runs the ARC start and end exchange with the TV
+
+A TV that sends its sound to an audio system asks it to start the audio return
+channel (Request ARC Initiation). libCEC refused that as an unknown opcode, so
+the TV gave up after a few seconds, went back to its own speakers and asked
+again every fourteen seconds, each time restarting the audio path of the
+playing source.
+
+For a device libCEC runs as an audio system:
+
+ - Request ARC Initiation is answered with Initiate ARC and Request ARC
+   Termination with Terminate ARC. Initiate ARC and Terminate ARC go from the
+   audio system to the TV, so an audio system that receives them refuses them;
+   Report ARC Initiated / Terminated from the TV is what sets the audio
+   system's ARC state;
+ - the audio system opens and ends the channel itself, as an audio system does,
+   through two new ICECAdapter calls: AudioSystemStartArc() when it comes up
+   ends whatever the TV believes from before and opens the channel once, and
+   AudioSystemEndArc() when it goes down ends the channel if it is open. Client
+   close (reboot, shutdown, Kodi stopping) ends it too, before the link is torn
+   down. Each waits one second at most for the TV's report, on a condition the
+   report signals. No retry, never from the processor thread, which is what
+   receives the answer. A TV that does not answer leaves an open that was not
+   reported not open, and after an end the state is inactive whether or not
+   the TV reported. Both return false for a client that is not an audio
+   system.
+
+The two calls are declared last in ICECAdapter, after every existing virtual
+function, so the order of the interface's virtual table for the existing
+members is unchanged and clients built against earlier headers keep working.
+SetActiveSource and SetInactiveView keep their meaning.
+
+This is the exchange the Linux CEC follower implements for an audio system.
+Any other device type still refuses these opcodes as before.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/include/cec.h b/include/cec.h
+index 680c058..b431b08 100644
+--- a/include/cec.h
++++ b/include/cec.h
+@@ -501,6 +501,27 @@ namespace CEC
+      * @return True when the command was acked, false otherwise.
+      */
+     virtual bool SendPlay(cec_logical_address iDestination, cec_play_mode mode) = 0;
++
++    /*!
++     * @brief Start the audio return channel with the TV, for a client running as an audio system: ends
++     *        whatever the TV believes from before, then sends Initiate ARC and waits up to a second for
++     *        the TV's Report ARC Initiated. Call it when the audio system comes up (start, wake).
++     *        Declared after every earlier virtual function, so the virtual table order of the
++     *        existing members, and with it the binary interface of existing clients, is unchanged.
++     * @return True when the TV reported the channel started, false otherwise, and always false for a
++     *         client that is not running as an audio system.
++     */
++    virtual bool AudioSystemStartArc(void) = 0;
++
++    /*!
++     * @brief End the audio return channel with the TV, for a client running as an audio system: sends
++     *        Terminate ARC if the channel is open and waits up to a second for the TV's Report ARC
++     *        Terminated. Call it when the audio system goes down (standby). The channel counts as
++     *        ended afterwards whether or not the TV reported.
++     * @return True when the channel was not open or the TV reported it ended, false otherwise, and
++     *         always false for a client that is not running as an audio system.
++     */
++    virtual bool AudioSystemEndArc(void) = 0;
+   };
+ };
+ 
+diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
+index a31b0dd..40b140c 100644
+--- a/src/libcec/CECClient.cpp
++++ b/src/libcec/CECClient.cpp
+@@ -110,6 +110,26 @@ void CCECClient::SetRegistered(bool bSetTo)
+   m_bRegistered = bSetTo;
+ }
+ 
++CCECAudioSystem *CCECClient::GetOwnAudioSystem(void)
++{
++  CCECBusDevice *primary = GetPrimaryDevice();
++  return primary && primary->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM ?
++      CCECBusDevice::AsAudioSystem(primary) :
++      NULL;
++}
++
++void CCECClient::OnUnregister(void)
++{
++  /* an audio system going away (reboot, shutdown, Kodi stopping) ends the audio return channel it opened,
++     while the processor and the link are still up: the TV is not left believing in a channel nobody is on */
++  CCECAudioSystem *audio = GetOwnAudioSystem();
++  if (audio && m_processor->CECInitialised())
++    audio->TerminateArc();
++  SetRegistered(false);
++  SetInitialised(false);
++  ResetKeypressState();
++}
++
+ bool CCECClient::OnRegister(void)
+ {
+   // return false if already initialised
+@@ -945,6 +965,19 @@ bool CCECClient::SendPlay(const cec_logical_address iDestination, const cec_play
+       false;
+ }
+ 
++bool CCECClient::AudioSystemStartArc(void)
++{
++  /* coming up: end whatever the TV believes from before, then open the channel once */
++  CCECAudioSystem *audio = GetOwnAudioSystem();
++  return audio && m_processor->CECInitialised() && audio->RestartArc();
++}
++
++bool CCECClient::AudioSystemEndArc(void)
++{
++  CCECAudioSystem *audio = GetOwnAudioSystem();
++  return audio && m_processor->CECInitialised() && audio->TerminateArc();
++}
++
+ bool CCECClient::GetCurrentConfiguration(libcec_configuration &configuration)
+ {
+   CLockObject lock(m_mutex);
+diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
+index e995e81..028d9a9 100644
+--- a/src/libcec/CECClient.h
++++ b/src/libcec/CECClient.h
+@@ -45,6 +45,7 @@ namespace CEC
+   class CCECProcessor;
+   class CCECBusDevice;
+   class CCECPlaybackDevice;
++  class CCECAudioSystem;
+   class CCECClient;
+ 
+   typedef std::shared_ptr<CCECClient> CECClientPtr;
+@@ -323,6 +324,8 @@ namespace CEC
+     virtual bool                  SendKeypress(const cec_logical_address iDestination, const cec_user_control_code key, bool bWait = true);
+     virtual bool                  SendKeyRelease(const cec_logical_address iDestination, bool bWait = true);
+     virtual bool                  SendPlay(const cec_logical_address iDestination, const cec_play_mode mode);
++    virtual bool                  AudioSystemStartArc(void);
++    virtual bool                  AudioSystemEndArc(void);
+     virtual std::string           GetDeviceOSDName(const cec_logical_address iAddress);
+     virtual cec_logical_address   GetActiveSource(void);
+     virtual bool                  IsActiveSource(const cec_logical_address iAddress);
+@@ -372,7 +375,12 @@ namespace CEC
+     /*!
+      * @brief Called by the processor when this client is unregistered
+      */
+-    virtual void OnUnregister(void) { SetRegistered(false); SetInitialised(false); ResetKeypressState(); }
++    virtual void OnUnregister(void);
++
++    /*!
++     * @return The audio system this client runs as, or NULL when its primary device is not one.
++     */
++    CCECAudioSystem *GetOwnAudioSystem(void);
+ 
+     /*!
+      * @brief Set the registered state of this client.
+diff --git a/src/libcec/LibCEC.cpp b/src/libcec/LibCEC.cpp
+index f5114cb..93a777f 100644
+--- a/src/libcec/LibCEC.cpp
++++ b/src/libcec/LibCEC.cpp
+@@ -387,6 +387,16 @@ bool CLibCEC::SendPlay(cec_logical_address iDestination, cec_play_mode mode)
+   return m_client ? m_client->SendPlay(iDestination, mode) : false;
+ }
+ 
++bool CLibCEC::AudioSystemStartArc(void)
++{
++  return m_client ? m_client->AudioSystemStartArc() : false;
++}
++
++bool CLibCEC::AudioSystemEndArc(void)
++{
++  return m_client ? m_client->AudioSystemEndArc() : false;
++}
++
+ std::string CLibCEC::GetDeviceOSDName(cec_logical_address iAddress)
+ {
+   return !!m_client ?
+diff --git a/src/libcec/LibCEC.h b/src/libcec/LibCEC.h
+index 9c5f81d..c55b77b 100644
+--- a/src/libcec/LibCEC.h
++++ b/src/libcec/LibCEC.h
+@@ -105,6 +105,8 @@ namespace CEC
+       bool SendKeypress(cec_logical_address iDestination, cec_user_control_code key, bool bWait = true);
+       bool SendKeyRelease(cec_logical_address iDestination, bool bWait = true);
+       bool SendPlay(cec_logical_address iDestination, cec_play_mode mode);
++      bool AudioSystemStartArc(void);
++      bool AudioSystemEndArc(void);
+       std::string GetDeviceOSDName(cec_logical_address iAddress);
+       cec_logical_address GetActiveSource(void);
+       bool IsActiveSource(cec_logical_address iAddress);
+diff --git a/src/libcec/devices/CECAudioSystem.cpp b/src/libcec/devices/CECAudioSystem.cpp
+index a96b997..b300e88 100644
+--- a/src/libcec/devices/CECAudioSystem.cpp
++++ b/src/libcec/devices/CECAudioSystem.cpp
+@@ -49,7 +49,9 @@ CCECAudioSystem::CCECAudioSystem(CCECProcessor *processor, cec_logical_address a
+     CCECBusDevice(processor, address, iPhysicalAddress),
+     m_iLastAudioStatusUpdate(0),
+     m_systemAudioModeStatus(CEC_SYSTEM_AUDIO_STATUS_UNKNOWN),
+-    m_audioStatus(CEC_AUDIO_VOLUME_STATUS_UNKNOWN)
++    m_audioStatus(CEC_AUDIO_VOLUME_STATUS_UNKNOWN),
++    m_arcActive(false),
++    m_arcReports(0)
+ {
+   m_type = CEC_DEVICE_TYPE_AUDIO_SYSTEM;
+ }
+@@ -127,6 +129,76 @@ bool CCECAudioSystem::StartSystemAudioMode(void)
+   return true;
+ }
+ 
++/* called where the TV's Report ARC Initiated / Terminated is processed: it wakes a TransmitArc
++   waiting for that report */
++void CCECAudioSystem::SetArcActive(bool bActive)
++{
++  CLockObject lock(m_mutex);
++  m_arcActive = bActive;
++  ++m_arcReports;
++  m_arcCondition.Broadcast();
++}
++
++bool CCECAudioSystem::IsArcActive(void)
++{
++  CLockObject lock(m_mutex);
++  return m_arcActive;
++}
++
++/* The audio system tells the TV (Initiate ARC / Terminate ARC) and the TV reports (Report ARC Initiated /
++   Terminated), as in the CEC audio return channel exchange of an audio system. A TV that never answers
++   leaves the state as it was: no retry, one second at most. The wait is for a report that arrives after
++   the count was taken, just before the command went out, so it needs no state set beforehand that the
++   TV has not confirmed. The wait is CEC's own response time: a follower answers a message that asks
++   for a response within 1 second (HDMI 1.4b CEC, 9.2 Message Time Constraints). */
++#define CEC_ARC_REPLY_WAIT_MS 1000
++bool CCECAudioSystem::TransmitArc(cec_opcode opcode, bool bExpectActive)
++{
++  uint32_t iSince;
++  {
++    CLockObject lock(m_mutex);
++    iSince = m_arcReports;
++  }
++
++  if (!m_handler->TransmitArcCommand(m_iLogicalAddress, CECDEVICE_TV, opcode))
++    return false;
++
++  /* SetArcActive signals the condition when the report comes in; the deadline is the same with or
++     without spurious wake-ups */
++  CLockObject lock(m_mutex);
++  ArcReportSince report(m_arcReports, iSince);
++  if (!m_arcCondition.Wait(lock, report, CEC_ARC_REPLY_WAIT_MS))
++    return false;
++  return m_arcActive == bExpectActive;
++}
++
++bool CCECAudioSystem::InitiateArc(void)
++{
++  SetArcActive(false);
++  return TransmitArc(CEC_OPCODE_START_ARC, true);
++}
++
++bool CCECAudioSystem::TerminateArc(bool bForce /* = false */)
++{
++  /* when this process has not told the TV, nothing to end - unless the TV may still hold the state of
++     a previous run (bForce), and no second is wasted on a TV that does not answer */
++  if (!bForce && !IsArcActive())
++    return true;
++  const bool bEnded = TransmitArc(CEC_OPCODE_END_ARC, false);
++  /* the channel is ended from this side whether or not the TV answered: the state never stays "active"
++     after a terminate, and a TV that did not answer is not waited for again */
++  SetArcActive(false);
++  return bEnded;
++}
++
++/* Coming up (start, wake): whatever the TV believes from before is ended, then the channel is opened
++   again, once. */
++bool CCECAudioSystem::RestartArc(void)
++{
++  TerminateArc(true);
++  return InitiateArc();
++}
++
+ bool CCECAudioSystem::TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply)
+ {
+   cec_system_audio_status state;
+diff --git a/src/libcec/devices/CECAudioSystem.h b/src/libcec/devices/CECAudioSystem.h
+index 48171dc..67b1f77 100644
+--- a/src/libcec/devices/CECAudioSystem.h
++++ b/src/libcec/devices/CECAudioSystem.h
+@@ -48,6 +48,15 @@ namespace CEC
+     bool TransmitAudioStatus(cec_logical_address dest, bool bIsReply);
+     bool TransmitSetSystemAudioMode(cec_logical_address dest, bool bIsReply);
+     bool StartSystemAudioMode(void);
++
++    /*! Tell the TV the audio return channel is on / off, and wait up to a second for its report, as an
++        audio system does when it comes up and goes down. Never call these from the processor thread:
++        it is the thread that receives the answer. */
++    bool InitiateArc(void);
++    bool TerminateArc(bool bForce = false);
++    bool RestartArc(void);
++    void SetArcActive(bool bActive);
++    bool IsArcActive(void);
+     bool TransmitSystemAudioModeStatus(cec_logical_address dest, bool bIsReply);
+ 
+     uint8_t VolumeUp(const cec_logical_address source, bool bSendRelease = true);
+@@ -66,5 +75,19 @@ namespace CEC
+     int64_t                 m_iLastAudioStatusUpdate;
+     uint8_t                 m_systemAudioModeStatus;
+     uint8_t                 m_audioStatus;
++    bool                    m_arcActive;
++    uint32_t                m_arcReports; /* counts every SetArcActive, to tell a report from none */
++
++    /* the wait predicate of TransmitArc: a report came in since the count it started from */
++    struct ArcReportSince
++    {
++      ArcReportSince(const uint32_t &iReports, uint32_t iSince) : m_iReports(iReports), m_iSince(iSince) {}
++      explicit operator bool() const { return m_iReports != m_iSince; }
++      const uint32_t &m_iReports;
++      const uint32_t  m_iSince;
++    };
++    CCondition<ArcReportSince> m_arcCondition;
++
++    bool TransmitArc(cec_opcode opcode, bool bExpectActive);
+   };
+ }
+diff --git a/src/libcec/implementations/CECCommandHandler.cpp b/src/libcec/implementations/CECCommandHandler.cpp
+index e3a0a61..00b1ef5 100644
+--- a/src/libcec/implementations/CECCommandHandler.cpp
++++ b/src/libcec/implementations/CECCommandHandler.cpp
+@@ -126,6 +126,16 @@ bool CCECCommandHandler::HandleCommand(const cec_command &command)
+   case CEC_OPCODE_REQUEST_SHORT_AUDIO_DESCRIPTORS:
+     iHandled = HandleRequestShortAudioDescriptors(command);
+     break;
++  case CEC_OPCODE_REQUEST_ARC_START:
++    iHandled = HandleRequestArcStart(command);
++    break;
++  case CEC_OPCODE_REQUEST_ARC_END:
++    iHandled = HandleRequestArcEnd(command);
++    break;
++  case CEC_OPCODE_REPORT_ARC_STARTED:
++  case CEC_OPCODE_REPORT_ARC_ENDED:
++    iHandled = HandleReportArc(command);
++    break;
+   case CEC_OPCODE_USER_CONTROL_PRESSED:
+     iHandled = HandleUserControlPressed(command);
+     break;
+@@ -422,6 +432,46 @@ int CCECCommandHandler::HandleRequestShortAudioDescriptors(const cec_command &co
+   return COMMAND_HANDLED;
+ }
+ 
++/* audio return channel: the TV asks, the audio system starts it, the TV reports it started */
++bool CCECCommandHandler::TransmitArcCommand(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_opcode opcode)
++{
++  cec_command command;
++  cec_command::Format(command, iInitiator, iDestination, opcode);
++  return Transmit(command, true, false);
++}
++
++int CCECCommandHandler::HandleRequestArcStart(const cec_command &command)
++{
++  if (!IsOurAudioSystem(m_processor, GetDevice(command.destination), command.destination))
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++
++  cec_command response;
++  cec_command::Format(response, command.destination, command.initiator, CEC_OPCODE_START_ARC);
++  Transmit(response, false, true);
++  return COMMAND_HANDLED;
++}
++
++int CCECCommandHandler::HandleRequestArcEnd(const cec_command &command)
++{
++  if (!IsOurAudioSystem(m_processor, GetDevice(command.destination), command.destination))
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++
++  cec_command response;
++  cec_command::Format(response, command.destination, command.initiator, CEC_OPCODE_END_ARC);
++  Transmit(response, false, true);
++  return COMMAND_HANDLED;
++}
++
++int CCECCommandHandler::HandleReportArc(const cec_command &command)
++{
++  /* the TV's answer to our Initiate ARC / Terminate ARC; only the TV can report it */
++  CCECAudioSystem *audio = CCECBusDevice::AsAudioSystem(GetDevice(command.destination));
++  if (!IsOurAudioSystem(m_processor, audio, command.destination) || command.initiator != CECDEVICE_TV)
++    return CEC_ABORT_REASON_UNRECOGNIZED_OPCODE;
++  audio->SetArcActive(command.opcode == CEC_OPCODE_REPORT_ARC_STARTED);
++  return COMMAND_HANDLED;
++}
++
+ int CCECCommandHandler::HandleGiveDeviceVendorId(const cec_command &command)
+ {
+   if (m_processor->CECInitialised() && m_processor->IsHandledByLibCEC(command.destination))
+diff --git a/src/libcec/implementations/CECCommandHandler.h b/src/libcec/implementations/CECCommandHandler.h
+index 6c90c18..5bc3aeb 100644
+--- a/src/libcec/implementations/CECCommandHandler.h
++++ b/src/libcec/implementations/CECCommandHandler.h
+@@ -90,6 +90,8 @@ namespace CEC
+     virtual bool TransmitPowerState(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_power_status state, bool bIsReply);
+     virtual bool TransmitVendorID(const cec_logical_address iInitiator, const cec_logical_address iDestination, uint64_t iVendorId, bool bIsReply);
+     virtual bool TransmitAudioStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, uint8_t state, bool bIsReply);
++    /*! Audio return channel command from an audio system to the TV; no wait for an answer here. */
++    virtual bool TransmitArcCommand(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_opcode opcode);
+     virtual bool TransmitSetSystemAudioMode(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_system_audio_status state, bool bIsReply);
+     virtual bool TransmitSystemAudioModeStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_system_audio_status state, bool bIsReply);
+     virtual bool TransmitDeckStatus(const cec_logical_address iInitiator, const cec_logical_address iDestination, cec_deck_info state, bool bIsReply);
+@@ -124,6 +126,9 @@ namespace CEC
+     virtual int HandleGiveDeckStatus(const cec_command &command);
+     virtual int HandleGiveDevicePowerStatus(const cec_command &command);
+     virtual int HandleRequestShortAudioDescriptors(const cec_command &command);
++    virtual int HandleRequestArcStart(const cec_command &command);
++    virtual int HandleRequestArcEnd(const cec_command &command);
++    virtual int HandleReportArc(const cec_command &command);
+     virtual int HandleGiveDeviceVendorId(const cec_command &command);
+     virtual int HandleGiveOSDName(const cec_command &command);
+     virtual int HandleGivePhysicalAddress(const cec_command &command);

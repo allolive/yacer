@@ -1,0 +1,35 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: earc: the receiver offers 8-channel LPCM to the TV
+
+The capabilities the receiver hands to the TV (and, in ARC mode, the short audio
+descriptors libcec answers from the same control) listed LPCM as 2 channels. A TV sends no
+more channels than the sink lists, so a source decoded to 5.1 or 7.1 reached the box as
+stereo. Measured on the AM9 Pro with a 7.1.4 channel-tone source decoded to PCM: the capture
+was 48 kHz, 2 channels, while the same source as a Dolby TrueHD bitstream arrived with all
+8 channels.
+
+The LPCM descriptor now lists 8 channels at 32 to 192 kHz, 16, 20 and 24 bit. The descriptor
+keeps its 3 bytes, so the block lengths are unchanged. The speaker allocation block already
+lists the 7.1 layout.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+---
+--- a/sound/soc/amlogic/auge/earc.c
++++ b/sound/soc/amlogic/auge/earc.c
+@@ -69,10 +69,11 @@
+ 	 * Length of following data block payload(in bytes) bit 0-4 = 0xc
+ 	 */
+ 	0x2c,
+-	/* L-PCM: 32k, 44.1k, 48k, 8 channel, 16 20 24 bit */
+-	/* 0x0f, 0x07, 0x07,*/
+-	/* L-PCM: 32k, 44.1k, 48k, 88.2k, 96k, 176.4k, 192k, 2 channel, 16 20 24 bit */
+-	0x09, 0x7f, 0x07,/* not support multi pcm */
++	/* L-PCM: 32k, 44.1k, 48k, 88.2k, 96k, 176.4k, 192k, 8 channel, 16 20 24 bit.
++	 * The TV sends the number of channels listed here and no more: with 2 here a
++	 * source decoded to 5.1 or 7.1 reached the box downmixed to stereo.
++	 */
++	0x0f, 0x7f, 0x07,
+ 	0x67, 0x04, 0x03,/* MAT */
+ 	0x57, 0x04, 0x01,/* EAC3 */
+ 	0x15, 0x07, 0x50,/* AC3 */

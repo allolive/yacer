@@ -22,6 +22,16 @@ the results.
   patch goes, the guarantee does not, and a suite deleted with its patch cannot
   catch the change that later regresses it.
 
+## libCEC
+
+`prepare-tree.py` also unpacks the pinned libCEC and applies its stack the way
+the build does - upstream's patches, then ours at zero fuzz - into
+`<tree>/.yacer-libcec`. A suite compiles its translation units with
+`LIBCEC_SOURCES`; the two headers libCEC's cmake would generate are generated
+by `tests/CMakeLists.txt`, with no hardware backend. The suite supplies the
+adapter itself, as `34-coreelec-cec_audio_system/libcec_tests/FakeAdapter.h`
+does: a CEC bus with a TV on it, in place of the hardware.
+
 ## Dependencies a suite may need
 
 FFmpeg's and fmt's headers, and libavutil's `crc.c`, are staged from the

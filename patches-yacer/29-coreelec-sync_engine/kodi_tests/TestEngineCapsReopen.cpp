@@ -212,6 +212,53 @@ TEST(EngineCapsReopen, TheWatcherAsksForACapsChange)
   EXPECT_NE(run.find("AMLSyncEngine::WriteCapsLine(line);"), std::string::npos);
 }
 
+// 29_31: a reopen under a paused film has the player put its stream back on the film's time
+// before "reopened" is written; the player alone makes the seek, as an audio stream switch does,
+// and says it made at the streams' sync. No sink open of any other cause asks anything.
+TEST(EngineCapsReopen, AReopenUnderAPausedFilmRestoresItsStreamFirst)
+{
+  const std::string alsa = Read(ALSA);
+  const std::string run = Body(alsa, "  void Run()");
+  ASSERT_FALSE(run.empty());
+  const size_t reopened = run.find("follower.TakeReopened() && paused && appPlayer->CanSeek()");
+  const size_t ask = run.find("restoring = AMLSyncEngine::AskRestoreSeek();");
+  const size_t hold = run.find("follower.HoldReopened(true);");
+  const size_t made = run.find("AMLSyncEngine::IsRestoreSeekMade(*restoring)");
+  const size_t release = run.find("follower.HoldReopened(false);");
+  const size_t write = run.find("AMLSyncEngine::WriteCapsLine(line);");
+  for (size_t at : {reopened, ask, hold, made, release, write})
+    ASSERT_NE(at, std::string::npos);
+  EXPECT_LT(reopened, ask);
+  EXPECT_LT(ask, hold);
+  EXPECT_LT(hold, made);
+  EXPECT_LT(made, release);
+  EXPECT_LT(release, write);
+  EXPECT_EQ(Read("xbmc/utils/AMLSyncEngine.h").find("SinkOpenListener"), std::string::npos);
+
+  // the player takes the ask ahead of its messages, each pass (what it does with it: RestoreSeek)
+  const std::string player = Read("xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  const std::string process = Body(player, "void CVideoPlayer::Process()");
+  ASSERT_FALSE(process.empty());
+  const size_t take = process.find("ProcessRestoreSeek();");
+  const size_t messages = process.find("HandleMessages();", take);
+  ASSERT_NE(take, std::string::npos);
+  ASSERT_NE(messages, std::string::npos);
+  const std::string restore = Body(player, "void CVideoPlayer::ProcessRestoreSeek()");
+  ASSERT_FALSE(restore.empty());
+  EXPECT_EQ(restore.find("OnPlayBackSeek"), std::string::npos);
+  // said there only
+  const auto count = [](const std::string& text)
+  {
+    int n = 0;
+    for (size_t at = text.find("SetRestoreSeekMade"); at != std::string::npos;
+         at = text.find("SetRestoreSeekMade", at + 1))
+      ++n;
+    return n;
+  };
+  EXPECT_GT(count(restore), 0);
+  EXPECT_EQ(count(player), count(restore));
+}
+
 // ActiveAE lists the devices again and decides before anything is unconfigured;
 // a reopen that is needed waits while a player plays; a sink with no stream
 // reopens as before. Every way out answers the ask.

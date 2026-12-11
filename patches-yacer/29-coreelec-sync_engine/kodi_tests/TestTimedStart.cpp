@@ -303,11 +303,11 @@ TEST(TimedStartSeam, ThePlayerRestartsTheClockOnTheAnswer)
       "const bool unpause = m_playSpeed == DVD_PLAYSPEED_PAUSE && speed == DVD_PLAYSPEED_NORMAL;",
       handler);
   const size_t assigned = src.find("m_playSpeed = speed;", handler);
-  const size_t stopped = src.find("const double stoppedAt = m_clock.GetClock();", handler);
-  const size_t asked = src.find("unpause ? m_processInfo->GetTimedResume() : std::nullopt;", handler);
+  const size_t stopped = src.find("double resumeAt = m_clock.GetClock();", handler);
+  const size_t asked = src.find("resumeIn = m_processInfo->GetTimedResume();", handler);
   const size_t restart = src.find("m_clock.SetSpeed(speed);", handler);
   const size_t anchor =
-      src.find("m_clock.Discontinuity(stoppedAt, m_clock.GetAbsoluteClock() + *resumeIn);", handler);
+      src.find("m_clock.Discontinuity(resumeAt, m_clock.GetAbsoluteClock() + *resumeIn);", handler);
   const size_t audio = src.find("m_VideoPlayerAudio->SetSpeed(speed);", handler);
   for (size_t at : {unpause, assigned, stopped, asked, restart, anchor, audio})
     ASSERT_NE(at, std::string::npos);

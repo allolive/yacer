@@ -390,6 +390,107 @@ def kodi_archive(pin, download=True):
     return archive
 
 
+LIBCEC = CORELEC / "packages/devel/libcec"
+PROJECT = CORELEC / "projects/Amlogic-ce"
+# What build-ugoos-am6b-plus.sh builds: PROJECT=Amlogic-ce DEVICE=Amlogic-no ARCH=aarch64.
+DEVICE = "Amlogic-no"
+PATCH_ARCH = "aarch64"
+
+
+def package_patches(package, version):
+    """A package's patches in scripts/unpack's order, ours (patches-yacer) last.
+
+    The directory list is scripts/unpack's, with tree-patches/0002's
+    patches-yacer/<package> appended; ours are flattened the way
+    scripts/yacer-patches.sh names them. Returns (path, yacer) pairs.
+    """
+    name = package.name
+    if re.search(r'^PKG_PATCH_DIRS=', (package / "package.mk").read_text(), re.MULTILINE):
+        raise RuntimeError(f"{name} sets PKG_PATCH_DIRS, which this order does not follow")
+    directories = (package / "patches", package / "patches" / PATCH_ARCH,
+                   package / "patches" / version, package / "patches" / version / PATCH_ARCH,
+                   PROJECT / "patches" / name, PROJECT / "patches" / name / PATCH_ARCH,
+                   PROJECT / "patches" / name / version,
+                   PROJECT / "devices" / DEVICE / "patches" / name)
+    result = [(path, False) for directory in directories
+              for path in sorted(directory.glob("*.patch"))]
+    # Same check as check_patches_accounted(): a patch on disk that the order
+    # misses (a new subdirectory, say) would be in the build and not in the
+    # tests. Other devices' directories are not built for this one.
+    known = {path.resolve() for path, _ in result}
+    roots = (package / "patches", PROJECT / "patches" / name,
+             PROJECT / "devices" / DEVICE / "patches" / name)
+    stray = sorted(path for root in roots if root.is_dir()
+                   for path in root.rglob("*.patch") if path.resolve() not in known)
+    if stray:
+        listed = "\n".join(f"  {path}" for path in stray)
+        raise RuntimeError(f"these {name} patches are on disk but not in the order the tests "
+                           f"apply, so the build would use them and the tests would not:\n{listed}")
+    ours = (REPO / "patches-yacer").glob(f"*/{name}/*.patch")
+    flattened = [(f"{path.parent.parent.name.split('-', 1)[0]}_{path.name}", path)
+                 for path in ours]
+    if len({flat for flat, _ in flattened}) != len(flattened):
+        raise RuntimeError(f"duplicate flattened {name} patch name")
+    result.extend((path, True) for _, path in sorted(flattened))
+    return result
+
+
+def apply_patches(destination, ordered):
+    """Apply (path, yacer) pairs the way scripts/unpack does; ours at zero fuzz.
+
+    Returns (path, yacer, fuzz lines). Never -s: it hides the fuzz line.
+    """
+    applied = []
+    for path, yacer in ordered:
+        text = path.read_text()
+        if re.search(r"^(GIT binary patch|rename from|rename to)", text, re.MULTILINE):
+            command = ["git", "apply", "-p1", "--whitespace=nowarn"]
+        else:
+            command = ["patch", "-p1", "--batch", "--forward", "--no-backup-if-mismatch"]
+            if yacer:
+                command.append("--fuzz=0")
+        result = subprocess.run(command, input=text, text=True, cwd=destination,
+                                capture_output=True, timeout=120)
+        if result.returncode:
+            raise RuntimeError(f"{path.name} did not apply:\n{result.stdout}{result.stderr}")
+        fuzz = [line for line in result.stdout.splitlines() if "with fuzz" in line]
+        applied.append((path, yacer, fuzz))
+    return applied
+
+
+def prepare_libcec(destination, download=True):
+    """Unpack the pinned libCEC and apply its patch stack, as the build does.
+
+    The libcec suites compile the patched sources from here. Nothing is
+    configured or built: the suites generate the two headers libCEC's cmake
+    would (env.h, version.h) and compile only the translation units they need.
+    """
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    if any(destination.iterdir()):
+        raise ValueError("libcec tree directory must be empty")
+    archive_path, version = pinned_archive(LIBCEC, ".tar.gz", download)
+    with tarfile.open(archive_path, "r:gz") as archive:
+        members = []
+        for member in archive:
+            member.name = member.name.partition("/")[2]
+            if member.name:
+                members.append(member)
+        archive.extractall(destination, members=members, filter="data")
+    applied = apply_patches(destination, package_patches(LIBCEC, version))
+    manifest = {
+        "version": version,
+        "archive_sha256": file_sha256(archive_path),
+        "patches": [{"path": str(path.relative_to(WORKSPACE)),
+                     "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                     "yacer": yacer} for path, yacer, _ in applied],
+    }
+    (destination / "libcec-tree.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"Applied {len(applied)} ordered libcec patches to {destination} (libcec {version})",
+          flush=True)
+    return applied
+
+
 def prepare_tree(destination, download=True):
     """Unpack the pinned Kodi and apply every ordered patch to the whole tree.
 
@@ -441,7 +542,9 @@ def prepare_tree(destination, download=True):
     # beside the tree keeps the whole compile hermetic.
     staged_headers(destination / ".yacer-include", download)
     staged_sources(destination / ".yacer-src", download)
+    # The libcec suites' tree, beside Kodi's so one prepared tree serves every suite.
+    libcec = prepare_libcec(destination / ".yacer-libcec", download)
     # Written last: its absence means the tree is half-built.
     (destination / "yacer-tree.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Applied {len(applied)} ordered Kodi patches to {destination} (pin {pin})", flush=True)
-    return applied
+    return applied + libcec

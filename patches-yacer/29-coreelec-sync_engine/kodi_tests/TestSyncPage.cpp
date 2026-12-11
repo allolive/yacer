@@ -45,7 +45,7 @@ protected:
 // yse_shm.h struct yse_kpage, as the engine's test/yse_layout prints it
 TEST(SyncPageLayout, IsTheEnginesKPage)
 {
-  EXPECT_EQ(sizeof(Page), 144u);
+  EXPECT_EQ(sizeof(Page), 152u);
   EXPECT_EQ(offsetof(Page, seq), 8u);
   EXPECT_EQ(offsetof(Page, flush_gen), 12u);
   EXPECT_EQ(offsetof(Page, gen), 16u);
@@ -67,8 +67,9 @@ TEST(SyncPageLayout, IsTheEnginesKPage)
   EXPECT_EQ(offsetof(Page, start_frame), 120u);
   EXPECT_EQ(offsetof(Page, start_grid_ns), 128u);
   EXPECT_EQ(offsetof(Page, start_period_ns), 136u);
+  EXPECT_EQ(offsetof(Page, start_offset_ns), 144u);
   EXPECT_EQ(PAGE_MAGIC, 0x31475059u);
-  EXPECT_EQ(PROTO, 3u);
+  EXPECT_EQ(PROTO, 4u);
   EXPECT_STREQ(PAGE_PATH, "/run/yse/page");
 }
 

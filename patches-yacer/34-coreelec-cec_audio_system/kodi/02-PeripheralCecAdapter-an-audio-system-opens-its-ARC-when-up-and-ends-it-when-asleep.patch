@@ -1,0 +1,191 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] PeripheralCecAdapter: an audio system opens its ARC when it is up and ends it when it sleeps
+
+Kodi only tells the TV about the active source, and an audio system never is one, so
+nothing told the TV that this device had come up or gone to sleep: after a suspend or
+a reboot the TV kept an audio return channel open to a device that no longer took it.
+A client that is an audio system now opens that channel through libCEC's own call for
+it (AudioSystemStartArc, the libcec patches of this group) once Kodi's CEC client is
+up and on wake, and ends it on sleep (AudioSystemEndArc). The opening runs on the
+adapter's own thread, the start and the wake only asking for it, under the adapter's
+lock as its other pending work: the exchange takes up to a second a step, which the
+announcement thread does not wait for. The end stays on the sleep announcement: the
+box sleeps once Kodi's own sleep jobs are done, which wait for neither thread, and
+the announcement runs from their start while the adapter's thread may be inside an
+exchange of its own; it goes out before UnregisterDevice's standby, sent from there
+too. A start and an end never overlap (a start in progress ends first, one asked and
+not made is dropped): libCEC's start ends what the TV holds and then waits for its
+report, so an end in between found nothing open and the start's report left the
+channel open in sleep. Reboot and shutdown end it from libCEC's own client close.
+
+An audio system is never made the active source: Kodi's activation at the client's
+start and its queued one (on wake, at playback) are not made for one.
+
+Shared Kodi code is touched because the sleep and wake announcements and the client
+start are handled in the CEC plugin; the Amlogic CEC code has no hook for them. Calls
+guarded by the box being the audio system, nothing for any other device type.
+
+Each of these steps is taken where libCEC holds the audio system's address
+for the box (HoldsAudioSystemAddress), not where the configured type says
+audio system: libCEC registers as a recording device where another device
+holds address 5 (libcec/08), and Kodi's configuration keeps asking for an
+audio system.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+index 9db147e..ee0db9d 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -36,6 +36,7 @@
+ #include <algorithm>
+ #include <cstdlib>
+ #include <mutex>
++#include <utility>
+ 
+ #include <libcec/cec.h>
+ 
+@@ -204,6 +205,7 @@ void CPeripheralCecAdapter::ResetMembers(void)
+   m_bIsRunning = false;
+   m_bDeviceRemoved = false;
+   m_bActiveSourcePending = false;
++  m_bArcStartPending = false;
+   m_bStandbyPending = false;
+   m_bActiveSourceBeforeStandby = false;
+   m_bOnPlayReceived = false;
+@@ -279,6 +281,14 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+       std::unique_lock lock(m_critSection);
+       m_bGoingToStandby = true;
+     }
++    // ... and going to sleep ends it, so the TV does not keep a channel nobody is on. Ended
++    // here, not queued for the adapter's thread like the start: the box sleeps once Kodi's own
++    // sleep jobs are done, which wait for neither thread; this announcement runs from their
++    // start, while the adapter's thread may be in an exchange of its own (a start takes up to
++    // two seconds). It also goes out before UnregisterDevice's standby and inactive source,
++    // which are sent from here too.
++    if (HoldsAudioSystemAddress())
++      EndAudioSystemArc();
+     UnregisterDevice();
+   }
+   else if (flag == ANNOUNCEMENT::System && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+@@ -295,6 +305,10 @@ void CPeripheralCecAdapter::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+       }
+       if (bActivate)
+         ActivateSource();
++      // ... and waking opens it again, on the adapter's own thread (ProcessArcStart): the
++      // exchange with the TV takes up to a second a step, not this announcement's time
++      if (HoldsAudioSystemAddress())
++        m_bArcStartPending = true;
+     }
+   }
+   else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
+@@ -469,12 +483,16 @@ void CPeripheralCecAdapter::Process(void)
+   if (!OpenConnection())
+     return;
+ 
++  // asked of libCEC before Kodi's lock is taken
++  const bool audioSystem = HoldsAudioSystemAddress();
+   {
+     std::unique_lock lock(m_critSection);
+     m_iExitCode = EXITCODE_QUIT;
+     m_bGoingToStandby = false;
+     m_bIsRunning = true;
+     m_bActiveSourceBeforeStandby = false;
++    // an audio system opens its audio return channel with the TV once it is up (ProcessArcStart)
++    m_bArcStartPending = audioSystem;
+     /* keys pressed while CEC was disabled are not sent late. learn the amp's level and mute state
+        again */
+     for (; !m_volumeChangeQueue.empty(); m_volumeChangeQueue.pop())
+@@ -498,6 +516,9 @@ void CPeripheralCecAdapter::Process(void)
+     if (!m_bStop)
+       ProcessAudioStatus();
+ 
++    if (!m_bStop)
++      ProcessArcStart();
++
+     if (!m_bStop)
+       ProcessActivateSource();
+ 
+@@ -2209,8 +2230,10 @@ void CPeripheralCecAdapterUpdateThread::UpdateAudioSystemStatus(void)
+ 
+ bool CPeripheralCecAdapterUpdateThread::SetInitialConfiguration(void)
+ {
+-  // the option to make XBMC the active source is set
+-  if (m_configuration.bActivateSource == 1)
++  // the option to make XBMC the active source is set (an audio system is no source: it opens its
++  // audio return channel instead, CPeripheralCecAdapter::Process)
++  if (m_configuration.bActivateSource == 1 &&
++      !m_adapter->HoldsAudioSystemAddress())
+     m_adapter->m_cecAdapter->SetActiveSource();
+ 
+   // devices to wake are set
+@@ -2369,10 +2392,43 @@ void CPeripheralCecAdapter::ProcessActivateSource(void)
+     m_bActiveSourcePending = false;
+   }
+ 
+-  if (bActivate)
++  // an audio system is never the active source: it keeps its audio return channel instead
++  if (bActivate && !HoldsAudioSystemAddress())
+     m_cecAdapter->SetActiveSource();
+ }
+ 
++// An audio system's channel, opened on the adapter's thread when asked (start, wake). A start and
++// an end never overlap (m_arcExchange): libCEC's start first ends what the TV holds and then
++// waits for its report, so an end made meanwhile would find nothing open and the start's report
++// would leave the channel open after it.
++void CPeripheralCecAdapter::ProcessArcStart(void)
++{
++  std::unique_lock exchange(m_arcExchange);
++  {
++    std::unique_lock lock(m_critSection);
++    if (!std::exchange(m_bArcStartPending, false))
++      return;
++  }
++  m_cecAdapter->AudioSystemStartArc();
++}
++
++// Ends an audio system's channel, after a start being made; a start asked and not made is not
++// made any more.
++bool CPeripheralCecAdapter::HoldsAudioSystemAddress(void)
++{
++  return m_cecAdapter && m_cecAdapter->GetLogicalAddresses().IsSet(CECDEVICE_AUDIOSYSTEM);
++}
++
++void CPeripheralCecAdapter::EndAudioSystemArc(void)
++{
++  std::unique_lock exchange(m_arcExchange);
++  {
++    std::unique_lock lock(m_critSection);
++    m_bArcStartPending = false;
++  }
++  m_cecAdapter->AudioSystemEndArc();
++}
++
+ void CPeripheralCecAdapter::UnregisterDevice(void)
+ {
+   if ( m_iExitCode == EXITCODE_RESTARTAPP
+diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+index f344e66..b62afda 100644
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -166,6 +166,11 @@ private:
+                              const std::string& strAdvancedSettingName);
+ 
+   void ProcessActivateSource(void);
++  void ProcessArcStart(void);
++  void EndAudioSystemArc(void);
++  //! the box is the audio system on the bus: libCEC holds address 5 for it. The configured type
++  //! is not the test: libCEC registers as a recording device when another device holds 5
++  bool HoldsAudioSystemAddress(void);
+   void ProcessStandbyDevices(void);
+   void ProcessVolumeChange(void);
+   /*!
+@@ -323,6 +328,8 @@ private:
+   mutable CCriticalSection m_critSection;
+   CEC::libcec_configuration m_configuration;
+   bool m_bActiveSourcePending;
++  bool m_bArcStartPending; //!< an audio system's channel to open on the adapter's thread
++  CCriticalSection m_arcExchange; //!< held through a start or an end of that channel
+   bool m_bStandbyPending;
+   CDateTime m_preventActivateSourceOnPlay;
+   bool m_bActiveSourceBeforeStandby;

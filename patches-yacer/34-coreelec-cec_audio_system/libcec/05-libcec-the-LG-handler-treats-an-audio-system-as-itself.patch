@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 20:00:00 -0500
+Subject: [PATCH] libcec: the LG handler treats an audio system as itself
+
+On an LG TV libCEC uses its SimpLink handler, which was written for playback
+devices. For a device libCEC runs as an audio system it was wrong twice:
+
+ - it made the audio system pretend to be an LG device. An LG TV runs its
+   proprietary SimpLink handshake with anything that says it is LG, and a sound
+   system of another make is not expected to know it (the commands were
+   refused, and the TV never moved on). As itself it gets the standard
+   exchange, as any other sound system;
+ - it answered Give Device Power Status "standby" (it reports every device the
+   TV is not showing as standby, which is right for a playback device and wrong
+   for the sound system), and its vendor power commands (SimpLink init, power
+   on, power status) standby or "in transition", as for a source the TV is
+   switching to. An audio system is not one of the sources the TV picks
+   between: it answers "on" to all of them, as the generic handler does.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+diff --git a/src/libcec/implementations/SLCommandHandler.cpp b/src/libcec/implementations/SLCommandHandler.cpp
+index 9cd57ab..05f5376 100644
+--- a/src/libcec/implementations/SLCommandHandler.cpp
++++ b/src/libcec/implementations/SLCommandHandler.cpp
+@@ -101,8 +101,11 @@ bool CSLCommandHandler::InitHandler(void)
+   CCECBusDevice *primary = m_processor->GetPrimaryDevice();
+   if (primary && primary->GetLogicalAddress() != CECDEVICE_UNREGISTERED)
+   {
+-    /* imitate LG devices */
+-    if (m_busDevice->GetLogicalAddress() != primary->GetLogicalAddress())
++    /* imitate LG devices - but not as an audio system: an LG TV runs its proprietary SimpLink handshake
++       with anything that says it is LG, and a sound system that is not an LG product is not expected
++       to know it. as itself it gets the standard CEC exchange, as any other make of sound system does */
++    if (primary->GetType() != CEC_DEVICE_TYPE_AUDIO_SYSTEM &&
++        m_busDevice->GetLogicalAddress() != primary->GetLogicalAddress())
+     {
+       primary->SetVendorId(CEC_VENDOR_LG);
+       primary->ReplaceHandler(false);
+@@ -159,7 +162,12 @@ void CSLCommandHandler::HandleVendorCommandSLInit(const cec_command &command)
+   CCECBusDevice* dev = m_processor->GetDevice(command.destination);
+   if (dev && dev->IsHandledByLibCEC())
+   {
+-    if (!dev->IsActiveSource())
++    if (dev->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++    {
++      dev->SetPowerStatus(CEC_POWER_STATUS_ON);
++      dev->TransmitPowerState(command.initiator, true);
++    }
++    else if (!dev->IsActiveSource())
+     {
+       dev->SetPowerStatus(CEC_POWER_STATUS_STANDBY);
+       dev->TransmitPowerState(command.initiator, true);
+@@ -189,6 +197,13 @@ void CSLCommandHandler::HandleVendorCommandPowerOn(const cec_command &command, b
+   IgnoreTvRoutingChanges();
+ 
+   CCECBusDevice *device = m_processor->GetPrimaryDevice();
++  if (device && device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++  {
++    /* the TV is picking a source, which an audio system is not */
++    device->SetPowerStatus(CEC_POWER_STATUS_ON);
++    device->TransmitPowerState(command.initiator, true);
++    return;
++  }
+   if (device)
+   {
+     bool wasActive = device->IsActiveSource();
+@@ -215,7 +230,13 @@ void CSLCommandHandler::HandleVendorCommandPowerOnStatus(const cec_command &comm
+   if (command.destination != CECDEVICE_BROADCAST)
+   {
+     CCECBusDevice *device = m_processor->GetPrimaryDevice();
+-    if (device)
++    if (device && device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++    {
++      /* an audio system that answers is on; 'in transition' is for a source the TV is switching to */
++      device->SetPowerStatus(CEC_POWER_STATUS_ON);
++      device->TransmitPowerState(command.initiator, true);
++    }
++    else if (device)
+     {
+       device->SetPowerStatus(CEC_POWER_STATUS_IN_TRANSITION_STANDBY_TO_ON);
+       device->TransmitPowerState(command.initiator, true);
+@@ -294,6 +315,15 @@ int CSLCommandHandler::HandleGiveDevicePowerStatus(const cec_command &command)
+   if (!device)
+     return CEC_ABORT_REASON_NOT_IN_CORRECT_MODE_TO_RESPOND;
+ 
++  /* an audio system is not one of the sources the TV picks between: it is on while it answers.
++     reporting it as standby makes the TV drop it as its sound system */
++  if (device->GetType() == CEC_DEVICE_TYPE_AUDIO_SYSTEM)
++  {
++    device->SetPowerStatus(CEC_POWER_STATUS_ON);
++    device->TransmitPowerState(command.initiator, true);
++    return COMMAND_HANDLED;
++  }
++
+   /* the TV picks the source it wants with the vendor 'power on' command, and gets confused
+      when a device that it isn't showing also claims to be powered on */
+   if (!device->IsActiveSource())

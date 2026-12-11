@@ -1,0 +1,29 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: earc: the hdmitx_5v GPIO is optional
+
+Boards without it logged an invalid GPIO.
+
+It is asked for as GPIOD_OUT_HIGH. gpiod_get() takes enum gpiod_flags; the
+legacy GPIOF_OUT_INIT_HIGH (2) passed there is GPIOD_FLAGS_BIT_DIR_OUT
+without GPIOD_FLAGS_BIT_DIR_SET, so the request set no direction, and the
+gpiod_direction_output() after it, given the same constant as its value,
+did. GPIOD_OUT_HIGH makes the line an output driven high at the request,
+so that second call goes.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
+index c63ba4b..f5ae038 100644
+--- a/sound/soc/amlogic/auge/earc.c
++++ b/sound/soc/amlogic/auge/earc.c
+@@ -3416,8 +3416,8 @@ static int earc_platform_probe(struct platform_device *pdev)
+ 			}
+ 		}
+ 
+-		p_earc->hdmitx_5v_desc = gpiod_get(dev, "hdmitx_5v", GPIOF_OUT_INIT_HIGH);
+-		gpiod_direction_output(p_earc->hdmitx_5v_desc, GPIOF_OUT_INIT_HIGH);
++		p_earc->hdmitx_5v_desc = gpiod_get_optional(dev, "hdmitx_5v",
++							  GPIOD_OUT_HIGH);
+ 
+ 		p_earc->irq_earc_rx =
+ 			platform_get_irq_byname(pdev, "earc_rx");

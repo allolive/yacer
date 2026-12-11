@@ -35,11 +35,51 @@ TEST(Fs3dSdrHdr, TakesAWhiteWithItsSharesOrOff)
     EXPECT_FALSE(fs3d_sdr_hdr_parse(text, &v)) << text;
 }
 
+TEST(Fs3dSdrHdr, TakesAMultiplierAndACapForTheGraphicsToo)
+{
+  fs3d_sdr_hdr v{};
+  ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000 5567 1740\n", &v));
+  EXPECT_EQ(v.white, 1018U);
+  EXPECT_EQ(v.gfx, 5567U);
+  EXPECT_EQ(v.cap, 1740U);
+  // left out, they keep the conversion's own gain
+  ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000\n", &v));
+  EXPECT_EQ(v.gfx, 0U);
+  // no upper limit on the multiplier: the cap bounds what it gives
+  ASSERT_TRUE(fs3d_sdr_hdr_parse("1018 965 878 1000 4000000000 1740\n", &v));
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(16, &v), 89U);
+  for (const char* text : {"1018 965 878 1000 5567", "1018 965 878 1000 999 1740",
+                           "1018 965 878 1000 5567 99",
+                           "1018 965 878 1000 5567 10001", "1018 965 878 1000 5567 1740 7"})
+    EXPECT_FALSE(fs3d_sdr_hdr_parse(text, &v)) << text;
+}
+
+TEST(Fs3dSdrHdr, TheGraphicsGainIsTheirOwnTimesTheMultiplierUnderTheCap)
+{
+  fs3d_sdr_hdr v{1018, {1000, 1000, 1000}, 0, 0};
+  // none asked: the conversion's own gain, whatever it is
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(16, &v), 16U);
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(40, &v), 40U);
+  // the multiplier scales each entry of the conversion's own (its flat 16: 312.5 nits)
+  v.gfx = 2500;
+  v.cap = 10000;
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(16, &v), 40U);
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(20, &v), 50U);
+  // under the cap, the whole step below it: 1740 nits is 89.1 of 512
+  v.gfx = 10000;
+  v.cap = 1740;
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(16, &v), 89U);
+  EXPECT_LE(89U * 10000U, 1740U * FS3D_SDR_HDR_OOTF_ONE);
+  // a cap under the conversion's own never darkens the graphics
+  v.cap = 200;
+  EXPECT_EQ(fs3d_sdr_hdr_gfx_gain(16, &v), 16U);
+}
+
 TEST(Fs3dSdrHdr, GivesTheAskedWhiteExactly)
 {
   for (const u32 white : {100U, 312U, 1018U, 1739U, 10000U})
   {
-    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}};
+    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}, 0, 0};
     for (int row = 0; row < 3; ++row)
       EXPECT_NEAR(Nits(v, row), white, white * 0.003 + 1.0) << white << " " << row;
   }
@@ -51,7 +91,7 @@ TEST(Fs3dSdrHdr, TheOotfStepIsNeverBelowTheWhiteAndItsMatrixNeverGrows)
   {
     EXPECT_GE(fs3d_sdr_hdr_ootf(white) * 10000U, white * FS3D_SDR_HDR_OOTF_ONE);
     EXPECT_LE(fs3d_sdr_hdr_ootf(white), 4095U);
-    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}};
+    const fs3d_sdr_hdr v{white, {1000, 1000, 1000}, 0, 0};
     int m[9];
     fs3d_sdr_hdr_matrix(&v, TO2020, m);
     for (int i = 0; i < 9; ++i)
@@ -61,7 +101,7 @@ TEST(Fs3dSdrHdr, TheOotfStepIsNeverBelowTheWhiteAndItsMatrixNeverGrows)
 
 TEST(Fs3dSdrHdr, SharesScaleTheBt2020Rows)
 {
-  const fs3d_sdr_hdr v{1018, {950, 870, 1000}};
+  const fs3d_sdr_hdr v{1018, {950, 870, 1000}, 0, 0};
   EXPECT_NEAR(Nits(v, 0), 1018 * 0.95, 4.0);
   EXPECT_NEAR(Nits(v, 1), 1018 * 0.87, 4.0);
   EXPECT_NEAR(Nits(v, 2), 1018, 4.0);

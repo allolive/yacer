@@ -1,0 +1,51 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] dtb.xml: offer the eARC input on the Ugoos AM9 Pro
+
+The AM9 Pro's HDMI port can take audio from a TV over eARC through the
+receiver and its sound card link, which the device tree now ships enabled.
+This option turns both off, or on again, at install time, like the other
+dtb.xml options. Default on: without an eARC partner the receiver's
+discovery times out and nothing else happens, and with a TV set to eARC the
+box then takes its audio.
+
+On a fresh install the default is what the box gets: with no
+/flash/dtb.xml, the settings add-on's first read runs dtb-xml -m, which
+copies the default dtb.xml and sets each option to the one the dtb.img
+matches; the dtb ships both nodes "okay", so that is "on" (if the first
+shutdown comes first, dtb-xml -e copies the default as it is, "on" too).
+Shipped disabled, as before, the migration saved "off" and the receiver
+stayed off. An update adds the node with status "on" to an existing
+dtb.xml.
+
+The node is named earc_receiver. The earlier earc_input node of these test
+builds may hold an "off" the migration saved, and a node's version bump keeps
+a saved status whose option still exists (update_dtb_xml), so the new name is
+what resets it: update_dtb_xml drops the old node, which the default no
+longer has, and adds the new one at its default.
+
+diff --git a/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml b/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml
+--- a/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml
++++ b/projects/Amlogic-ce/devices/Amlogic-no/bootloader/dtb.xml
+@@ -225,4 +225,22 @@
+     </initrd_high>
+   </logo_addr>
+ 
++  <earc_receiver status="on" dt_id="s6_s905x5_ugoos_am9_pro" version="1">
++    <earc_receiver_on name="on">
++      <cmd path="/soc/bus@fe333000/earc@0 status" type="s">
++        <value>okay</value>
++      </cmd>
++      <cmd path="/auge_sound/aml-audio-card,dai-link@7 status" type="s">
++        <value>okay</value>
++      </cmd>
++    </earc_receiver_on>
++    <earc_receiver_off name="off">
++      <cmd path="/soc/bus@fe333000/earc@0 status" type="s">
++        <value>disabled</value>
++      </cmd>
++      <cmd path="/auge_sound/aml-audio-card,dai-link@7 status" type="s">
++        <value>disabled</value>
++      </cmd>
++    </earc_receiver_off>
++  </earc_receiver>
+ </dtb-settings>

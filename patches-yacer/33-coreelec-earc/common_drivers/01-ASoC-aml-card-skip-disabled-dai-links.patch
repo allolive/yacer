@@ -1,0 +1,28 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] ASoC: aml-card: skip disabled dai links
+
+A link node with status "disabled" was still parsed, so a link to a disabled
+DAI took the whole sound card down.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+--- a/sound/soc/amlogic/auge/card.c
++++ b/sound/soc/amlogic/auge/card.c
+@@ -1234,7 +1234,7 @@
+ 		struct device_node *np = NULL;
+ 		int i = 0;
+ 
+-		for_each_child_of_node(node, np) {
++		for_each_available_child_of_node(node, np) {
+ 			dev_dbg(dev, "\tlink %d:\n", i);
+ 			ret = aml_card_dai_link_of(np, priv,
+ 							   i, false);
+@@ -1467,7 +1467,7 @@
+ 
+ 	/* Get the number of DAI links */
+ 	if (np && of_get_child_by_name(np, PREFIX "dai-link"))
+-		num = of_get_child_count(np);
++		num = of_get_available_child_count(np);
+ 	else
+ 		num = 1;
+ 
