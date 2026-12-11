@@ -17,9 +17,11 @@ chose is kept, and Recording, Playback, Tuner and Audio System stay in the
 list for a manual choice.
 
 The Amlogic side is one helper in AMLUtils: the sound card lists the eARC
-receiver's capture device ("EARC/ARC", capture) only where the input is on; a
-device bound to the eARC driver is not the test, as it also binds on chips with
-only an eARC output. Shared Kodi code is touched because the
+receiver's capture device only where the input is on, under the DAI link the
+board's device tree gives it (the eARC DAI, "EARC/ARC", on the link whose
+suffix is "alsaPORT-earc") with a capture stream; another device naming EARC,
+or the eARC DAI on another link, is not it. A device bound to the eARC driver
+is not the test, as it also binds on chips with only an eARC output. Shared Kodi code is touched because the
 device type setting and its list live in the CEC plugin; the plugin gets one
 case and one guarded call, no other behaviour changes.
 
@@ -68,7 +70,7 @@ index c5033de..25cf1a9 100644
  
      <setting key="device_name" type="string" value="CoreELEC" order="20" label="36059" />
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index 9d2c05c..2fa29f2 100644
+index 890eb83..95ead20 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 @@ -32,6 +32,9 @@
@@ -81,7 +83,7 @@ index 9d2c05c..2fa29f2 100644
  
  #include <algorithm>
  #include <cmath>
-@@ -117,6 +120,7 @@ using namespace XBMCAddon;
+@@ -118,6 +121,7 @@ using namespace XBMCAddon;
  #define LOCALISED_ID_PLAYBACK_DEVICE 36052
  #define LOCALISED_ID_TUNER_DEVICE 36053
  #define LOCALISED_ID_AUDIO_SYSTEM 36063
@@ -89,7 +91,7 @@ index 9d2c05c..2fa29f2 100644
  #define LOCALISED_ID_ALWAYS 36055
  #define LOCALISED_ID_UNLESS_PLAYING 36056
  #define LOCALISED_ID_VOLUME_ALWAYS 20422
-@@ -1918,6 +1922,15 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+@@ -1928,6 +1932,15 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
    // device name 'XBMC'
    snprintf(m_configuration.strDeviceName, 13, "%s", GetSettingString("device_name").c_str());
  
@@ -105,7 +107,7 @@ index 9d2c05c..2fa29f2 100644
    // set the primary device type
    m_configuration.deviceTypes.Clear();
    switch (GetSettingInt("device_type"))
-@@ -1931,6 +1944,18 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
+@@ -1941,6 +1954,18 @@ void CPeripheralCecAdapter::SetConfigurationFromSettings(void)
      case LOCALISED_ID_AUDIO_SYSTEM:
        m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
        break;
@@ -125,7 +127,7 @@ index 9d2c05c..2fa29f2 100644
      default:
        m_configuration.deviceTypes.Add(CEC_DEVICE_TYPE_RECORDING_DEVICE);
 diff --git a/xbmc/utils/AMLUtils.cpp b/xbmc/utils/AMLUtils.cpp
-index 3a2a046..780cb07 100644
+index 3a2a046..51a4adc 100644
 --- a/xbmc/utils/AMLUtils.cpp
 +++ b/xbmc/utils/AMLUtils.cpp
 @@ -7,6 +7,7 @@
@@ -136,19 +138,36 @@ index 3a2a046..780cb07 100644
  #include <regex>
  #include <string.h>
  #include <sys/ioctl.h>
-@@ -291,6 +292,19 @@ bool aml_support_dolby_vision()
+@@ -291,6 +292,36 @@ bool aml_support_dolby_vision()
    return (support_dv == 1);
  }
  
 +bool aml_earc_input_present()
 +{
 +  // The eARC receiver's capture device exists only where the board's eARC input is switched
-+  // on: the sound card lists it as "EARC/ARC" with a capture stream. The driver's own device
-+  // is not the test: it also binds on chips with only an eARC output.
++  // on. The driver's own device is not the test: it also binds on chips with only an eARC
++  // output. The card names the receiver's DAI link from the eARC DAI ("EARC/ARC"), its codec and
++  // the link's suffix ("alsaPORT-earc"), and /proc/asound/pcm lists each device as
++  // "CC-DD: <link> <codec DAI> : <name>[ : playback N][ : capture N]": the receiver is the device
++  // whose link is that one and which captures.
 +  std::ifstream pcms("/proc/asound/pcm");
 +  for (std::string line; std::getline(pcms, line);)
-+    if (line.find("EARC") != std::string::npos && line.find("capture") != std::string::npos)
++  {
++    const size_t idAt = line.find(": ");
++    if (idAt == std::string::npos)
++      continue;
++    const size_t idEnd = line.find(" : ", idAt + 2);
++    if (idEnd == std::string::npos)
++      continue;
++    const std::string id = line.substr(idAt + 2, idEnd - idAt - 2);
++    const std::string link = id.substr(0, id.find(' '));
++    const std::string head = "EARC/ARC-";
++    const std::string tail = "-alsaPORT-earc";
++    if (link.size() > head.size() + tail.size() && link.compare(0, head.size(), head) == 0 &&
++        link.compare(link.size() - tail.size(), tail.size(), tail) == 0 &&
++        line.find(" : capture ", idEnd) != std::string::npos)
 +      return true;
++  }
 +
 +  return false;
 +}

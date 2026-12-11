@@ -81,6 +81,23 @@ TEST_F(AMLEarcInput, AnEarcDeviceThatOnlyPlaysIsTheOutputNotTheInput)
   EXPECT_FALSE(aml_earc_input_present());
 }
 
+// Only the receiver's own link: another device that names EARC and captures is not it, nor is a
+// device of the eARC DAI on another link, nor "capture" in a device's name.
+TEST_F(AMLEarcInput, OnlyTheReceiversOwnCaptureDeviceIsTheInput)
+{
+  Write(std::string(kWithoutEarc) + "00-05: TDM-A-EARC-dummy soc:dummy-5 :  : capture 1\n" +
+        kHdmiLine);
+  EXPECT_FALSE(aml_earc_input_present());
+  Write(std::string(kWithoutEarc) +
+        "00-04: EARC/ARC-dummy-alsaPORT-spdif soc:dummy-4 :  : capture 1\n" + kHdmiLine);
+  EXPECT_FALSE(aml_earc_input_present());
+  Write(std::string(kWithoutEarc) + "01-00: HDMI : EARC/ARC capture : playback 1\n");
+  EXPECT_FALSE(aml_earc_input_present());
+  Write(std::string(kWithoutEarc) +
+        "00-04: EARC/ARC-dummy-alsaPORT-earc soc:dummy-4 : EARC capture : playback 1\n");
+  EXPECT_FALSE(aml_earc_input_present());
+}
+
 TEST_F(AMLEarcInput, AMissingFileHasNoInput)
 {
   std::remove(m_path.c_str());
