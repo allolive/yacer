@@ -405,6 +405,34 @@ TEST(EngineCapsFollower, AReopenUnderAPausedFilmIsSaidOnceItsStreamIsBack)
   EXPECT_TRUE(f.TakeReopened());
 }
 
+// 29_31: a move told while a reopen is held is said with its own generation, and held with the
+// reopen: "asked" (still to wait for) until the restore seek is made, then its own answer. Never
+// the newer generation with the word the earlier one said before its reopen.
+TEST(EngineCapsFollower, AMoveDuringAHeldReopenIsSaidWithItsOwnGeneration)
+{
+  using AMLSyncEngine::CapsAnswer;
+  for (const CapsAnswer answer : {CapsAnswer::KEPT, CapsAnswer::REOPENED})
+  {
+    const std::string word = answer == CapsAnswer::KEPT ? "kept" : "reopened";
+    CCapsFollower f;
+    f.Due(1, false);
+    auto ask = f.Due(2, true);
+    f.Answered(ask.number, CapsAnswer::WAITS);
+    ask = f.Due(2, false);
+    f.Answered(ask.number, CapsAnswer::REOPENED);
+    ASSERT_TRUE(f.TakeReopened());
+    f.HoldReopened(true);
+    ASSERT_EQ(f.Line(), "2 waits");
+    ask = f.Due(3, false);
+    ASSERT_TRUE(ask.due);
+    EXPECT_EQ(f.Line(), "3 asked") << word;
+    f.Answered(ask.number, answer);
+    EXPECT_EQ(f.Line(), "3 asked") << word << ": the restore seek is not made yet";
+    f.HoldReopened(false);
+    EXPECT_EQ(f.Line(), "3 " + word);
+  }
+}
+
 // The player's restore seek, reached through the codec: none to ask without one, and nothing to
 // wait for once it has gone
 TEST(EngineCapsFollower, TheRestoreSeekIsAskedOfThePlayerWhileACodecHoldsIt)

@@ -205,7 +205,11 @@ only what the engine cannot learn from the stream itself:
   it is made, so the add-on's un-pause is 24's SPOT; nothing filled, nothing
   skipped. A stream that cannot be sought, or a live one, is not sought, and
   a lost display (no sync can come) ends the wait at once, the seek made
-  when the display is back.
+  when the display is back. A stream that never syncs with the display there
+  is waited for as long as the film stays paused: Kodi does not bound that
+  wait, Virtual Sound's add-on does (it un-pauses after 10 s without
+  "reopened"). A move told during the wait is held with it, said with its own
+  generation as "asked" until the seek is made.
   Shared code: CProcessInfo's numbered ask and answer, and the seek in
   VideoPlayer, which alone can make it.
 

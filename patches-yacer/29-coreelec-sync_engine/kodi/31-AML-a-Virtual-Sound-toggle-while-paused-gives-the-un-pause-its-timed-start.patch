@@ -34,11 +34,15 @@ unsaid while the film stays paused. While the display is lost no sync can
 come (the stream players are paused, and the player's loop handles no
 message until the display is back): the wait ends there, said made at
 once, and the seek stays queued, made when the display is back. A stream
-that has not synced with the display there is waited for while the film
-stays paused; Virtual Sound's add-on waits for "reopened" 10 s at most
-(REOPEN_S) and then un-pauses, which ends the wait. Nothing else moves: a
-sink opened for any other reason (an idle sink reopened, a GUI sound) asks
-nothing.
+that never syncs with the display there is waited for while the film
+stays paused, and nothing in Kodi bounds that wait: the bound is the
+add-on's, which waits for "reopened" 10 s at most (REOPEN_S) and then
+un-pauses; the film no longer paused ends the wait. A move told while
+a reopen is held is held with it: the line says its own generation and
+"asked" until the seek is made, then its own answer, never the newer
+generation with the word the earlier one said before its reopen. Nothing
+else moves: a sink opened for any other reason (an idle sink reopened, a
+GUI sound) asks nothing.
 
 Shared code, the only place it can be done: CVideoPlayer alone can make
 that seek (its message queue is private, and the public SeekTime
@@ -259,10 +263,19 @@ index a6f9911..9491636 100644
    bool m_srcUnderrunResuming{false};
    //! buffering stopped the running clock mid-film: it restarts on the display's grid
 diff --git a/xbmc/utils/AMLSyncEngine.cpp b/xbmc/utils/AMLSyncEngine.cpp
-index 69df243..34ae03d 100644
+index 69df243..e2443e0 100644
 --- a/xbmc/utils/AMLSyncEngine.cpp
 +++ b/xbmc/utils/AMLSyncEngine.cpp
-@@ -315,6 +315,7 @@ void CCapsFollower::Answered(unsigned int ask, CapsAnswer answer)
+@@ -300,6 +300,8 @@ CCapsFollower::Ask CCapsFollower::Due(unsigned int generation, bool playing)
+     m_asked = true;
+     m_waits = false;
+     m_said = "asked";
++    // a reopen held meanwhile holds this move too: its own generation, still to wait for
++    m_saidBeforeReopen = m_said;
+     return {true, !playing, ++m_asks};
+   }
+   if (m_waits && !m_asked && !playing)
+@@ -315,6 +317,7 @@ void CCapsFollower::Answered(unsigned int ask, CapsAnswer answer)
  {
    if (ask != m_asks)
      return;
@@ -270,7 +283,7 @@ index 69df243..34ae03d 100644
    switch (answer)
    {
      case CapsAnswer::NONE:
-@@ -327,15 +328,23 @@ void CCapsFollower::Answered(unsigned int ask, CapsAnswer answer)
+@@ -327,15 +330,23 @@ void CCapsFollower::Answered(unsigned int ask, CapsAnswer answer)
        break;
      case CapsAnswer::REOPENED:
        m_said = "reopened";
@@ -295,7 +308,7 @@ index 69df243..34ae03d 100644
  }
  
  bool CRendererState::Decodes(Codec codec)
-@@ -781,6 +790,8 @@ std::atomic<bool> restartAsked{false};
+@@ -781,6 +792,8 @@ std::atomic<bool> restartAsked{false};
  std::atomic<bool> clockStopped{false};
  std::mutex placerLock;
  ClockPlacer clockPlacer;
@@ -304,7 +317,7 @@ index 69df243..34ae03d 100644
  } // namespace
  
  std::optional<StartAnswer> WaitStartAnswer(uint32_t seq, int64_t deadlineRawNs,
-@@ -922,6 +933,26 @@ bool PlaceClock(double errorMs)
+@@ -922,6 +935,26 @@ bool PlaceClock(double errorMs)
    return clockPlacer && clockPlacer(errorMs);
  }
  
@@ -332,10 +345,10 @@ index 69df243..34ae03d 100644
  {
    timedStartArmed.store(false);
 diff --git a/xbmc/utils/AMLSyncEngine.h b/xbmc/utils/AMLSyncEngine.h
-index e0b3127..cb0f312 100644
+index e0b3127..f9fb783 100644
 --- a/xbmc/utils/AMLSyncEngine.h
 +++ b/xbmc/utils/AMLSyncEngine.h
-@@ -298,6 +298,11 @@ public:
+@@ -298,6 +298,13 @@ public:
    //! \brief What ActiveAE answered ask number `ask` (an answer to an earlier ask than the last is
    //! not the answer to the last).
    void Answered(unsigned int ask, CapsAnswer answer);
@@ -343,11 +356,13 @@ index e0b3127..cb0f312 100644
 +  bool TakeReopened();
 +  //! \brief While held, the line still says what it said before the reopen: the player is
 +  //! putting its paused stream back on the film's time, and the add-on plays on at "reopened".
++  //! A move told meanwhile is said with its generation as "asked" until the hold ends, whatever
++  //! its answer: the seek is still to be made.
 +  void HoldReopened(bool hold) { m_holdReopened = hold; }
    //! \brief The line for CAPS_ANSWER_PATH.
    std::string Line() const;
  
-@@ -308,6 +313,9 @@ private:
+@@ -308,6 +315,9 @@ private:
    bool m_asked = false; //!< asked, no answer yet
    bool m_waits = false; //!< a reopen waits for the player to stop playing
    const char* m_said = "listed";
@@ -357,7 +372,7 @@ index e0b3127..cb0f312 100644
  };
  Take RendererTakes(const std::string& device, CAEStreamInfo::DataType type);
  
-@@ -508,6 +516,20 @@ using ClockPlacer = std::function<bool(double errorMs)>;
+@@ -508,6 +518,20 @@ using ClockPlacer = std::function<bool(double errorMs)>;
  void SetClockPlacer(ClockPlacer placer);
  bool PlaceClock(double errorMs);
  
