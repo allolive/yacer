@@ -48,7 +48,7 @@ index 9b40fe1..c59b92f 100644
  						 attr, sequence_id);
  
 diff --git a/drivers/media/enhancement/amvecm/amcsc.c b/drivers/media/enhancement/amvecm/amcsc.c
-index f75f73a..8215296 100644
+index f75f73a..93bdd04 100644
 --- a/drivers/media/enhancement/amvecm/amcsc.c
 +++ b/drivers/media/enhancement/amvecm/amcsc.c
 @@ -56,6 +56,9 @@
@@ -61,16 +61,17 @@ index f75f73a..8215296 100644
  #include "hdr/am_hdr10_plus.h"
  #include "hdr/am_hdr10_plus_ootf.h"
  #include "hdr/gamut_convert.h"
-@@ -635,6 +638,90 @@ int get_primary_policy(void)
+@@ -635,6 +638,91 @@ int get_primary_policy(void)
  }
  EXPORT_SYMBOL(get_primary_policy);
  
 +/*
 + * SDR in frame-sequential 3D sent as HDR10: asked for through fs3d_sdr_hdr
-+ * ("white red green blue", or "0"). In force only for the emulation it was
-+ * asked in, while the picture is SDR and Dolby Vision is off, so a value left
-+ * behind changes nothing anywhere else and never reaches a later 3D. While in
-+ * force the output is forced to HDR10, MVC included.
++ * ("white red green blue [graphics cap]", or "0"; the optional pair brightens
++ * the graphics too, see fs3d_sdr_hdr_gfx_gain()). In force only for the
++ * emulation it was asked in, while the picture is SDR and Dolby Vision is off,
++ * so a value left behind changes nothing anywhere else and never reaches a
++ * later 3D. While in force the output is forced to HDR10, MVC included.
 + */
 +static struct fs3d_sdr_hdr fs3d_sdr_asked;
 +static u32 fs3d_sdr_session;	/* the emulation it was asked in */
@@ -152,7 +153,7 @@ index f75f73a..8215296 100644
  int get_hdr_policy(void)
  {
  #ifdef CONFIG_AMLOGIC_MEDIA_ENHANCEMENT_DOLBYVISION
-@@ -655,6 +742,8 @@ int get_hdr_policy(void)
+@@ -655,6 +743,8 @@ int get_hdr_policy(void)
  	}
  #endif
  #endif
@@ -161,7 +162,7 @@ index f75f73a..8215296 100644
  	return hdr_policy;
  }
  EXPORT_SYMBOL(get_hdr_policy);
-@@ -682,6 +771,8 @@ EXPORT_SYMBOL(set_cur_hdr_policy);
+@@ -682,6 +772,8 @@ EXPORT_SYMBOL(set_cur_hdr_policy);
  #ifndef CONFIG_AMLOGIC_ZAPPER_CUT
  enum output_format_e get_force_output(void)
  {
@@ -170,7 +171,7 @@ index f75f73a..8215296 100644
  	return force_output;
  }
  EXPORT_SYMBOL(get_force_output);
-@@ -3824,6 +3915,11 @@ static uint cur_signal_type[VD_PATH_MAX] = {
+@@ -3824,6 +3916,11 @@ static uint cur_signal_type[VD_PATH_MAX] = {
  module_param_array(cur_signal_type, uint, &vd_path_max, 0664);
  MODULE_PARM_DESC(cur_signal_type, "\n cur_signal_type\n");
  
@@ -182,7 +183,7 @@ index f75f73a..8215296 100644
  static struct vframe_master_display_colour_s
  cur_master_display_colour[VD_PATH_MAX] = {
  	{
-@@ -9131,6 +9227,14 @@ int amvecm_matrix_process(struct vframe_s *vf,
+@@ -9131,6 +9228,14 @@ int amvecm_matrix_process(struct vframe_s *vf,
  	struct vframe_master_display_colour_s *pa;
  	static bool amdv_enable;
  	int s5_silce_mode = get_s5_slice_mode();
@@ -198,7 +199,7 @@ index f75f73a..8215296 100644
  	if (vpp_index == VPP_TOP1)
  		vinfo = get_current_vinfo2();
 diff --git a/drivers/media/enhancement/amvecm/amcsc_pip.c b/drivers/media/enhancement/amvecm/amcsc_pip.c
-index 966a81d..94f590d 100644
+index 966a81d..4a647ea 100644
 --- a/drivers/media/enhancement/amvecm/amcsc_pip.c
 +++ b/drivers/media/enhancement/amvecm/amcsc_pip.c
 @@ -31,6 +31,7 @@
@@ -225,13 +226,15 @@ index 966a81d..94f590d 100644
  			hdr_data->luminance[0] = hdr_data->luminance[0] / 10000;
  			hdr_data->present_flag = 1;
  		}
-@@ -3077,6 +3087,13 @@ void video_post_process(struct vframe_s *vf,
+@@ -3077,6 +3087,15 @@ void video_post_process(struct vframe_s *vf,
  				hdr_proc(vf, OSD2_HDR, HDR_BYPASS, vinfo, NULL, vpp_index);
  				hdr_proc(vf, OSD3_HDR, HDR_BYPASS, vinfo, NULL, vpp_index);
  			} else {
 +				/*
 +				 * in 3D forced to HDR10 the graphics are still drawn
-+				 * as SDR: convert them too, at the standard white
++				 * as SDR: convert them too, at the conversion's own
++				 * gain or, asked for, at that gain times the
++				 * multiplier under the cap (hdr_func())
 +				 */
 +				enum hdr_process_sel osd =
 +					fs3d_sdr_hdr_active(NULL) ? SDR_HDR : HDR_BYPASS;
@@ -239,7 +242,7 @@ index 966a81d..94f590d 100644
  				if (vd_path == VD1_PATH)
  					hdr_proc_multi_slices(vf, VD1_HDR, SDR_HDR,
  						vinfo, NULL, s5_silce_mode, vpp_index);
-@@ -3084,9 +3101,9 @@ void video_post_process(struct vframe_s *vf,
+@@ -3084,9 +3103,9 @@ void video_post_process(struct vframe_s *vf,
  					hdr_proc(vf, VD2_HDR, SDR_HDR, vinfo, NULL, vpp_index);
  				else if (vd_path == VD3_PATH)
  					hdr_proc(vf, VD3_HDR, SDR_HDR, vinfo, NULL, vpp_index);
@@ -253,7 +256,7 @@ index 966a81d..94f590d 100644
  		} else if (sdr_process_mode[vd_path] == PROC_SDR_TO_HLG) {
  			if (vd_path == VD1_PATH)
 diff --git a/drivers/media/enhancement/amvecm/set_hdr2_v0.c b/drivers/media/enhancement/amvecm/set_hdr2_v0.c
-index 26ff903..e289824 100644
+index 26ff903..c9cf398 100644
 --- a/drivers/media/enhancement/amvecm/set_hdr2_v0.c
 +++ b/drivers/media/enhancement/amvecm/set_hdr2_v0.c
 @@ -42,6 +42,7 @@
@@ -270,7 +273,7 @@ index 26ff903..e289824 100644
  		}
 +		/*
 +		 * frame-sequential 3D: the video's white brightened and balanced
-+		 * by one flat gain; the graphics keep the standard conversion
++		 * by one flat gain (the graphics: below)
 +		 */
 +		if (module_sel == VD1_HDR && (hdr_process_select & SDR_HDR) &&
 +		    chip_cls_id != TV_CHIP && !gmt_mtx) {

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: allolive <160342668+allolive@users.noreply.github.com>
 Date: Tue, 9 Dec 2026 02:00:00 -0500
-Subject: [PATCH] AML: the graphics in glasses 3D sent as HDR10 as bright as the
- film
+Subject: [PATCH] AML: the graphics in glasses 3D sent as HDR10 brightened by the
+ film's multiplier
 
 SDR in glasses 3D goes out as HDR10 with its white at 100 nits times the
 boost, but the menus and the subtitles were converted at the video driver's

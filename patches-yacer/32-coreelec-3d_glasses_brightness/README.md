@@ -21,10 +21,14 @@ its white at 100 nits times the boost, with the tint, and never
 above 70 % of the display's peak (the Dolby VSVDB's, else the HDR10 static
 metadata's; a display stating neither is left alone). The video is decoded with
 BT.1886's 2.4. The video driver converts it only in the 3D it was asked in, and
-not where SBTM supplies the matrix. With the brightening off, SDR stays SDR. The menus and the subtitles are brightened by the
-same factor, as the glasses darken them as much: the driver's own gain for them
-times the film's multiplier, under the same 70 % of the display's peak (the last
-two values of the driver's fs3d_sdr_hdr, the multiplier in thousandths and the cap
-in nits; none where the multiplier rounds to 1). They are not tinted. A change made while paused is taken up on resume; between two films in a
+not where SBTM supplies the matrix. With the brightening off, SDR stays SDR. The menus and the subtitles are brightened too, as
+the glasses darken them as much: the driver's own gain for them (their white at
+312.5 nits) times the film's multiplier, no higher than the film's limit, 70 % of
+the display's peak (the last two values of the driver's fs3d_sdr_hdr, the
+multiplier in thousandths and that limit in nits; none where the multiplier rounds
+to 1). Starting from a brighter white than the film's 100 nits, they reach that
+limit at a smaller multiplier, and from there on are brightened less than the film;
+on a display whose 70 % is below their own white they keep their own, never
+dimmed. They are not tinted. A change made while paused is taken up on resume; between two films in a
 held 3D the picture is SDR until the next one asks. HDR10 and HLG films go out
 as they came.
