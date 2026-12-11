@@ -50,7 +50,7 @@ ALSA sink's AML block.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index dad9d72..c39afbf 100644
+index a2fedcf..f7230c1 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 @@ -23,6 +23,7 @@
@@ -61,7 +61,7 @@ index dad9d72..c39afbf 100644
  #include "utils/StringUtils.h"
  #include "utils/log.h"
  #include "windowing/WinSystem.h"
-@@ -538,6 +539,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -545,6 +546,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
            case CActiveAEControlProtocol::DEVICECHANGE:
            case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
            case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
@@ -69,7 +69,7 @@ index dad9d72..c39afbf 100644
              LoadSettings();
              if (!m_settings.device.empty() && CAESinkFactory::HasSinks())
              {
-@@ -559,6 +561,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -566,6 +568,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
            case CActiveAEControlProtocol::DEVICECHANGE:
            case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
            case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
@@ -77,7 +77,7 @@ index dad9d72..c39afbf 100644
              if (m_extTimeout != 0ms)
              {
                m_sink.EnumerateSinkList(true, "");
-@@ -759,6 +762,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -768,6 +771,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
          case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
            HandleDeviceCountChange(reinterpret_cast<const char*>(msg->data), false);
            return;
@@ -87,7 +87,7 @@ index dad9d72..c39afbf 100644
          case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
            HandleDeviceCountChange("", true);
            return;
-@@ -987,6 +993,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -996,6 +1002,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
              m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECHANGE);
              m_controlPort.PurgeOut(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
              m_controlPort.PurgeOut(CActiveAEControlProtocol::DEVICECOUNTCHANGE);
@@ -95,7 +95,7 @@ index dad9d72..c39afbf 100644
              m_sink.EnumerateSinkList(true, "");
              LoadSettings();
              ValidateOutputDevices(false);
-@@ -1026,6 +1033,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+@@ -1035,6 +1042,7 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
          case CActiveAEControlProtocol::DEVICECHANGE:
          case CActiveAEControlProtocol::DEFAULTDEVICECHANGE:
          case CActiveAEControlProtocol::DEVICECOUNTCHANGE:
@@ -103,7 +103,7 @@ index dad9d72..c39afbf 100644
            return;
          default:
            break;
-@@ -1521,6 +1529,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1531,6 +1539,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
        {
          resampleRatio = (*it)->m_processingBuffers->GetRR();
          (*it)->m_processingBuffers->Flush();
@@ -116,7 +116,7 @@ index dad9d72..c39afbf 100644
          m_discardBufferPools.push_back((*it)->m_processingBuffers->GetResampleBuffers());
          m_discardBufferPools.push_back((*it)->m_processingBuffers->GetAtempoBuffers());
          (*it)->m_processingBuffers.reset();
-@@ -3182,6 +3196,49 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
+@@ -3244,6 +3258,49 @@ void CActiveAE::HandleDeviceCountChange(const std::string& driver, bool defaultD
    }
  }
  
@@ -166,7 +166,7 @@ index dad9d72..c39afbf 100644
  void CActiveAE::Start()
  {
    Create();
-@@ -3494,6 +3551,11 @@ void CActiveAE::DeviceChange()
+@@ -3556,6 +3613,11 @@ void CActiveAE::DeviceChange()
    m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEVICECHANGE);
  }
  
@@ -179,7 +179,7 @@ index dad9d72..c39afbf 100644
  {
    m_controlPort.SendOutMessage(CActiveAEControlProtocol::DEFAULTDEVICECHANGE);
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
-index 5ade6bc..f33c025 100644
+index 1d6e4ca..65d598d 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.h
 @@ -82,6 +82,7 @@ public:
@@ -207,7 +207,7 @@ index 5ade6bc..f33c025 100644
    bool NeedReconfigureSink();
    void ApplySettingsToFormat(AEAudioFormat& format,
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
-index 3c9f048..72e16e5 100644
+index 8ab6575..91bab9d 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.cpp
 @@ -98,6 +98,25 @@ bool CActiveAESink::HasPassthroughDevice()
@@ -237,10 +237,10 @@ index 3c9f048..72e16e5 100644
  {
    const AESinkDevice dev = CAESinkFactory::ParseDevice(device);
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
-index f82805c..c983c9f 100644
+index 6097d0f..e5bc75e 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAESink.h
-@@ -108,6 +108,8 @@ public:
+@@ -109,6 +109,8 @@ public:
    AEDeviceType GetDeviceType(const std::string &device);
    bool HasPassthroughDevice();
    bool SupportsFormat(const std::string &device, AEAudioFormat &format);
@@ -248,7 +248,7 @@ index f82805c..c983c9f 100644
 +  bool DeviceInfo(const std::string& device, CAEDeviceInfo& info) const;
    bool DeviceExist(std::string driver, const std::string& device);
    bool NeedIecPack() const { return m_needIecPack; }
-   CSinkControlProtocol m_controlPort;
+   //! how many CONFIGURE messages the sink thread has answered, read by the engine: a CONFIGURE it
 diff --git a/xbmc/cores/AudioEngine/Interfaces/AE.h b/xbmc/cores/AudioEngine/Interfaces/AE.h
 index a90ff4a..6ec4b04 100644
 --- a/xbmc/cores/AudioEngine/Interfaces/AE.h
@@ -267,7 +267,7 @@ index a90ff4a..6ec4b04 100644
     * \brief Notify AE that the system default output device changed
     */
 diff --git a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
-index b2e0f9a..62d97e3 100644
+index a720405..bf0710f 100644
 --- a/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
 +++ b/xbmc/cores/AudioEngine/Sinks/AESinkALSA.cpp
 @@ -228,8 +228,9 @@ private:

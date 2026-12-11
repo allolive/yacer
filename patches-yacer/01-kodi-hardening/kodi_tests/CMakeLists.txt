@@ -65,3 +65,16 @@ yacer_add_test(
   SOURCES TestDemuxDtsContinuity.cpp
   INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}/continuity
 )
+
+# A resampler that cannot be set up mid-stream (01_18): ActiveAEBuffer.cpp itself against a
+# stand-in resampler, sample memory and format helpers the test defines; the engine's reaction
+# and the sink's answered CONFIGUREs (01_17), read from the patched tree.
+yacer_add_test(
+  NAME ResampleFailure
+  STANDARD 20
+  SOURCES TestResampleFailure.cpp
+  KODI_SOURCES xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
+               xbmc/cores/AudioEngine/Utils/AEChannelInfo.cpp
+  INCLUDES ${YACER_SHIMS} ${KODI_SOURCE}/xbmc/platform/posix
+  DEFINES KODI_SOURCE_DIR="${KODI_SOURCE}"
+)

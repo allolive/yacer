@@ -18,15 +18,35 @@ Create reports the failure. Configure treats it as a failed configuration
 or sink's conversion again at the next configuration, instead of keeping a
 pool that can never convert.
 
+A running conversion makes its resampler again after a resample error,
+for a new centre mix level and at a flush. An Init failing there is the
+same failure, and the stream went silent with nothing said: the pool
+converted nothing from then on and the engine never knew. The engine now
+checks after every pass of its stages, for the sink's conversion and each
+stream's, and takes a pool that failed as a failed configuration at once
+(m_extError, the same retry); a reconfigure does not wait for such a pool
+to drain, as it never does.
+
 Shared ActiveAE code: the failure and the fix are not Amlogic-specific.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index 4e33a8d..78f4845 100644
+index e750011..98eff5d 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-@@ -1442,7 +1442,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -631,7 +631,9 @@ void CActiveAE::StateMachine(int signal, Protocol *port, Message *msg)
+             m_extTimeout = 0ms;
+             return;
+           }
+-          if (!m_sinkBuffers->m_inputSamples.empty() || !m_sinkBuffers->m_outputSamples.empty())
++          // a conversion that failed (RunStages) never drains: configured again at once
++          if (!m_extError &&
++              (!m_sinkBuffers->m_inputSamples.empty() || !m_sinkBuffers->m_outputSamples.empty()))
+           {
+             m_extTimeout = 100ms;
+             return;
+@@ -1442,7 +1444,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
          (*it)->InitRemapper();
        }
        double resampleRatio = 1.0;
@@ -36,7 +56,7 @@ index 4e33a8d..78f4845 100644
        {
          resampleRatio = (*it)->m_processingBuffers->GetRR();
          (*it)->m_processingBuffers->Flush();
-@@ -1456,8 +1457,16 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1456,8 +1459,16 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
              (*it)->m_inputBuffers->m_format, outputFormat, m_settings.resampleQuality);
          (*it)->m_processingBuffers->ForceResampler((*it)->m_forceResampler);
  
@@ -55,7 +75,7 @@ index 4e33a8d..78f4845 100644
  
          // A stream only sends its resample ratio when it changes, so keep it
          // across a sink change
-@@ -1513,7 +1522,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1513,7 +1524,8 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
    if (m_sinkBuffers &&
       (!CompareFormat(m_sinkBuffers->m_format,m_sinkFormat) ||
        !CompareFormat(m_sinkBuffers->m_inputFormat, sinkInputFormat) ||
@@ -65,7 +85,7 @@ index 4e33a8d..78f4845 100644
    {
      m_discardBufferPools.push_back(std::move(m_sinkBuffers));
    }
-@@ -1521,7 +1531,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
+@@ -1521,7 +1533,12 @@ void CActiveAE::Configure(AEAudioFormat *desiredFmt)
    {
      m_sinkBuffers = std::make_unique<CActiveAEBufferPoolResample>(sinkInputFormat, m_sinkFormat,
                                                                    m_settings.resampleQuality);
@@ -79,6 +99,29 @@ index 4e33a8d..78f4845 100644
    }
  
    ConfigureLowLatency();
+@@ -2560,6 +2577,22 @@ bool CActiveAE::RunStages()
+     busy = true;
+   }
+ 
++  // A conversion whose resampler could not be set up again mid-stream (after a resample error, a
++  // change of its settings, a flush) converts nothing from then on, and its stream would go silent
++  // with nothing said. It is a failed configuration, as when the conversion is created (Configure):
++  // the engine retries, and the retry sets the conversion up again.
++  if (!m_extError)
++  {
++    bool failed = m_sinkBuffers->ResampleFailed();
++    for (const CActiveAEStream* stream : m_streams)
++      failed |= stream->m_processingBuffers && stream->m_processingBuffers->ResampleFailed();
++    if (failed)
++    {
++      CLog::Log(LOGERROR, "ActiveAE::{} - a conversion could not be set up again", __FUNCTION__);
++      m_extError = true;
++    }
++  }
++
+   return busy;
+ }
+ 
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
 index c4bc3ec..3600d35 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAEBuffer.cpp
