@@ -10,6 +10,11 @@
  *  send Active Source, so the activation was retried every second, and every retry sent Image
  *  View On (50:04): the TV came back on after each standby.
  *
+ *  The same scenarios run against a TV whose vendor has no handler of its own in libCEC (Vizio:
+ *  the base CCECCommandHandler). There every retry of a source's activation sends Image View On
+ *  (10:04) before Active Source, so a source - not only the audio system - powered the TV back
+ *  on after its standby; with LG's handler a recording device's retries send Active Source only.
+ *
  *  libCEC retries a pending activation every CEC_ACTIVE_SOURCE_SWITCH_RETRY_TIME_MS (1 s), so
  *  each quiet period below spans more than two retries: a retry that should not happen has two
  *  chances to show up in every window.
@@ -50,11 +55,13 @@ bool WaitFor(const std::function<bool()>& condition)
   return true;
 }
 
-class LibcecTvStandby : public ::testing::Test
+// the TV's vendor, and so its command handler in libCEC: LG's SimpLink, or the base handler
+class LibcecTvStandby : public ::testing::TestWithParam<cec_vendor_id>
 {
 protected:
   void Open(cec_device_type type)
   {
+    CFakeBus::TvVendor() = GetParam();
     m_callbacks.Clear();
     m_callbacks.logMessage = &Log;
     libcec_configuration config;
@@ -74,9 +81,9 @@ protected:
     m_bus = CFakeBus::Current();
     m_processor = static_cast<CLibCEC*>(m_adapter)->m_cec;
     m_me = m_adapter->GetLogicalAddresses().primary;
-    // the TV's handler is LG's (SimpLink) once its vendor id is known, as on the box
+    // the TV's handler is its vendor's once its vendor id is known (LG's SimpLink on the box)
     ASSERT_TRUE(WaitFor([this] {
-      return m_processor->GetDevice(CECDEVICE_TV)->GetCurrentVendorId() == CEC_VENDOR_LG;
+      return m_processor->GetDevice(CECDEVICE_TV)->GetCurrentVendorId() == GetParam();
     }));
   }
 
@@ -148,7 +155,7 @@ protected:
 // The box as the TV's sound system (Kodi's CEC device type Audio System, or Automatic with the
 // eARC input on): the TV routing to the box never makes libCEC power the TV on, before or after
 // the standby, and nothing is left to retry.
-TEST_F(LibcecTvStandby, AnAudioSystemNeverPowersTheTvOn)
+TEST_P(LibcecTvStandby, AnAudioSystemNeverPowersTheTvOn)
 {
   ASSERT_NO_FATAL_FAILURE(Open(CEC_DEVICE_TYPE_AUDIO_SYSTEM));
   ASSERT_EQ(m_me, CECDEVICE_AUDIOSYSTEM);
@@ -166,8 +173,8 @@ TEST_F(LibcecTvStandby, AnAudioSystemNeverPowersTheTvOn)
       << "the audio system sent Image View On";
   EXPECT_FALSE(ActivationPending()) << "an activation is still pending after the TV's standby";
 
-  // The TV's standby leaves the box's own power status 'in transition' (the LG handler's state
-  // reset). The one place it reaches the bus is the answer to the TV's power question, which
+  // On an LG TV the standby leaves the box's own power status 'in transition' (the LG handler's
+  // state reset). The one place it reaches the bus is the answer to the TV's power question, which
   // must still be 'on': a TV told its sound system is not on drops it.
   m_bus->Receive(Frame({0x05, 0x8f}));
   ASSERT_TRUE(WaitFor([&] { return !SentByMe(CEC_OPCODE_REPORT_POWER_STATUS, standby).empty(); }));
@@ -176,7 +183,7 @@ TEST_F(LibcecTvStandby, AnAudioSystemNeverPowersTheTvOn)
 
 // Any source: an activation the bus refused is retried, each retry powering the TV on. The TV's
 // standby ends it.
-TEST_F(LibcecTvStandby, TheTvsStandbyEndsAPendingActivation)
+TEST_P(LibcecTvStandby, TheTvsStandbyEndsAPendingActivation)
 {
   ASSERT_NO_FATAL_FAILURE(Open(CEC_DEVICE_TYPE_RECORDING_DEVICE));
   ASSERT_EQ(m_me, CECDEVICE_RECORDINGDEVICE1);
@@ -195,3 +202,53 @@ TEST_F(LibcecTvStandby, TheTvsStandbyEndsAPendingActivation)
       << "Active Source retried after the TV's standby";
   EXPECT_FALSE(ActivationPending()) << "an activation is still pending after the TV's standby";
 }
+
+// Any source: an activation that fails while the TV is in standby arms no retry. This closes a
+// race the TV's standby leaves open: Kodi's own activation (the CEC adapter's SetActiveSource, on
+// Kodi's thread) sends Image View On and Active Source, the TV's standby is handled on libCEC's
+// thread, and its cancellation of pending activations can run before the failed activation arms
+// its retry - which then outlives the standby, each retry powering the TV back on.
+//
+// The bus cannot force that order (the cancellation waits for the frame in flight, then races
+// the arming). What closes it is the TV's power status, which the standby sets before it cancels
+// and which the arming reads under the lock the cancellation takes. The test puts the TV in
+// standby while the activation's Active Source is in flight - by the TV's report of its power
+// status, which cancels nothing - so only that check stands between the failure and a retry.
+class LibcecTvStandbyRace : public LibcecTvStandby
+{
+};
+
+TEST_P(LibcecTvStandbyRace, AnActivationFailingWithTheTvInStandbyIsNotRetried)
+{
+  ASSERT_NO_FATAL_FAILURE(Open(CEC_DEVICE_TYPE_RECORDING_DEVICE));
+  ASSERT_EQ(m_me, CECDEVICE_RECORDINGDEVICE1);
+
+  m_bus->RefuseActiveSource(true);
+  bool tvInStandby = false;
+  m_bus->OnActiveSource([&] {
+    m_bus->OnActiveSource(nullptr);
+    m_bus->Receive(Frame({static_cast<uint8_t>(m_me), 0x90, 0x01})); // TV: power status standby
+    tvInStandby = WaitFor([this] {
+      return m_processor->GetDevice(CECDEVICE_TV)->GetCurrentPowerStatus() ==
+             CEC_POWER_STATUS_STANDBY;
+    });
+  });
+  EXPECT_FALSE(m_adapter->SetActiveSource()) << "the bus refused the Active Source";
+  ASSERT_TRUE(tvInStandby) << "the TV's report was not handled while Active Source was sent";
+  const size_t failed = m_bus->Sent().size();
+  std::this_thread::sleep_for(kQuiet);
+
+  EXPECT_EQ(SentByMe(CEC_OPCODE_IMAGE_VIEW_ON, failed), std::vector<std::string>{})
+      << "Image View On retried with the TV in standby";
+  EXPECT_EQ(SentByMe(CEC_OPCODE_ACTIVE_SOURCE, failed), std::vector<std::string>{})
+      << "Active Source retried with the TV in standby";
+  EXPECT_FALSE(ActivationPending()) << "an activation is pending with the TV in standby";
+}
+
+std::string TvName(const ::testing::TestParamInfo<cec_vendor_id>& info)
+{
+  return info.param == CEC_VENDOR_LG ? "Lg" : "Generic";
+}
+
+INSTANTIATE_TEST_SUITE_P(Tv, LibcecTvStandby, ::testing::Values(CEC_VENDOR_LG, CEC_VENDOR_VIZIO), TvName);
+INSTANTIATE_TEST_SUITE_P(Tv, LibcecTvStandbyRace, ::testing::Values(CEC_VENDOR_LG, CEC_VENDOR_VIZIO), TvName);

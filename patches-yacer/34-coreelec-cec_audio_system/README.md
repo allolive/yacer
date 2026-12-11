@@ -22,8 +22,11 @@ An audio system is never made the active source, by Kodi or by libCEC. When the 
 box's address, libCEC made the audio system active. It cannot send Active Source, so the activation
 was retried every second, and each retry powered the TV on, which then could not be turned off. The
 libcec patch refuses that activation: nothing is sent and nothing is left pending. A standby from
-the TV also ends any activation still waiting for its retry, whatever the device type, so libCEC
-never turns back on a TV the user has just turned off.
+the TV also ends any activation still waiting for its retry, whatever the device type, and an
+activation that fails while the TV is in standby arms no retry (Kodi's own activation failing just
+after the standby), so libCEC never turns back on a TV the user has just turned off: on a TV using
+libCEC's base handler every retry of a source's activation sent Image View On, as the audio
+system's did on the LG.
 
 An audio system also reports its own volume and mute: Kodi's level goes to libCEC (a new
 SetAudioSystemStatus), which answers a source's or the TV's Give Audio Status with it and reports a

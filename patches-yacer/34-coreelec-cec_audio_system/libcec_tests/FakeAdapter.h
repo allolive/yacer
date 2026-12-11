@@ -9,10 +9,11 @@
  *  instead of a device. Everything above the adapter - processor, client, devices, command
  *  handlers - is the shipped code.
  *
- *  The bus holds one other device, an LG TV (vendor 00e091) at 0.0.0.0 and logical address 0,
- *  and the box at physical address 2.0.0.0. The TV acks what is sent to it and answers what
- *  libCEC asks it on registration (vendor id, power status, physical address, CEC version, OSD
- *  name); every other address nacks, so libCEC claims the first address of its device type.
+ *  The bus holds one other device, a TV at 0.0.0.0 and logical address 0, and the box at physical
+ *  address 2.0.0.0. The TV is an LG (vendor 00e091, libCEC's SimpLink handler) unless the test
+ *  names another vendor before opening (TvVendor()). The TV acks what is sent to it and answers
+ *  what libCEC asks it on registration (vendor id, power status, physical address, CEC version,
+ *  OSD name); every other address nacks, so libCEC claims the first address of its device type.
  *  Every frame libCEC transmits is recorded, in order. A test plays the TV's side with Receive().
  */
 
@@ -24,6 +25,7 @@
 #include "adapter/AdapterFactory.h"
 
 #include <cstdio>
+#include <functional>
 #include <initializer_list>
 #include <mutex>
 #include <string>
@@ -82,6 +84,13 @@ public:
     return bus;
   }
 
+  // the vendor the TV reports, read when libCEC asks it: set before the bus is opened
+  static cec_vendor_id& TvVendor()
+  {
+    static cec_vendor_id vendor = CEC_VENDOR_LG;
+    return vendor;
+  }
+
   // the TV sends a frame; libCEC's processor thread handles it
   void Receive(const cec_command& c) { m_callback->OnCommandReceived(c); }
 
@@ -91,6 +100,14 @@ public:
   {
     std::lock_guard<std::mutex> lock(m_lock);
     m_refuseActiveSource = refuse;
+  }
+
+  // called on the transmitting thread for every Active Source the box sends, before the bus
+  // answers it: lets a test put a frame from the TV between the send and its outcome
+  void OnActiveSource(std::function<void()> hook)
+  {
+    std::lock_guard<std::mutex> lock(m_lock);
+    m_onActiveSource = std::move(hook);
   }
 
   std::vector<cec_command> Sent()
@@ -103,11 +120,16 @@ public:
   {
     bRetry = false;
     bool refuseActiveSource;
+    std::function<void()> onActiveSource;
     {
       std::lock_guard<std::mutex> lock(m_lock);
       m_sent.push_back(data);
       refuseActiveSource = m_refuseActiveSource;
+      if (data.opcode_set && data.opcode == CEC_OPCODE_ACTIVE_SOURCE)
+        onActiveSource = m_onActiveSource;
     }
+    if (onActiveSource)
+      onActiveSource();
     if (!data.opcode_set) // a poll: only the TV is there
       return data.destination == CECDEVICE_TV ? ADAPTER_MESSAGE_STATE_SENT_ACKED
                                               : ADAPTER_MESSAGE_STATE_SENT_NOT_ACKED;
@@ -122,7 +144,11 @@ public:
     switch (data.opcode)
     {
       case CEC_OPCODE_GIVE_DEVICE_VENDOR_ID:
-        Receive(Frame({0x0f, 0x87, 0x00, 0xe0, 0x91}));
+      {
+        const uint32_t vendor = TvVendor();
+        Receive(Frame({0x0f, 0x87, static_cast<uint8_t>(vendor >> 16),
+                       static_cast<uint8_t>(vendor >> 8), static_cast<uint8_t>(vendor)}));
+      }
         break;
       case CEC_OPCODE_GIVE_DEVICE_POWER_STATUS:
         Receive(Frame({reply, 0x90, 0x00}));
@@ -177,6 +203,7 @@ private:
   std::mutex m_lock;
   std::vector<cec_command> m_sent;
   bool m_refuseActiveSource = false;
+  std::function<void()> m_onActiveSource;
   bool m_open = false;
   cec_logical_addresses m_addresses;
 };
