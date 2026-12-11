@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allolive <160342668+allolive@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:30:00 -0500
+Subject: [PATCH] PeripheralCecAdapter: one volume step for each volume key
+ event of the TV
+
+With the box as the TV's audio system (an eARC or ARC sound device) the
+TV sends it every volume key event as a <User Control Pressed>, three to
+four a second while the key is held. libCEC passes a held key on once
+(button_repeat_rate_ms is 0: the setting that makes it repeat would repeat
+every key, menu navigation included), and Kodi repeats it itself at about
+twice a second, so a held volume key moved the volume about 2 % a second
+whatever the TV sent.
+
+Take the volume keys from the events themselves: each <User Control
+Pressed> volume up or down from the TV to the audio system is one key
+press, with no hold time, so Kodi acts once on it and does not repeat it.
+The volume keys libCEC passes on are skipped while the adapter is the audio
+system, so no event counts twice. With another device as the audio system
+the TV sends it the keys, not this adapter, and nothing changes.
+
+Shared Kodi code, by necessity: the events reach Kodi only in the CEC
+command callback of the peripheral, and the key queue it feeds is private
+to the adapter.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+---
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -1234,6 +1234,20 @@
+         if (command->initiator == CECDEVICE_AUDIOSYSTEM && command->parameters.size == 1)
+           adapter->SetAmpAudioStatus(command->parameters[0]);
+         break;
++      case CEC_OPCODE_USER_CONTROL_PRESSED:
++        /* the TV sends its audio system a <User Control Pressed> for every volume key event, three
++           or four a second while the key is held, and libCEC passes a held key on once (its
++           repeats only when button_repeat_rate_ms is set, which repeats every key, menus
++           included): the volume keys are taken from the events themselves, one key press each */
++        if (command->initiator == CECDEVICE_TV && command->destination == CECDEVICE_AUDIOSYSTEM &&
++            command->parameters.size >= 1)
++        {
++          if (command->parameters[0] == CEC_USER_CONTROL_CODE_VOLUME_UP)
++            adapter->PushVolumeEvent(XINPUT_IR_REMOTE_VOLUME_PLUS);
++          else if (command->parameters[0] == CEC_USER_CONTROL_CODE_VOLUME_DOWN)
++            adapter->PushVolumeEvent(XINPUT_IR_REMOTE_VOLUME_MINUS);
++        }
++        break;
+       default:
+         break;
+     }
+@@ -1367,6 +1381,23 @@
+   m_buttonQueue.push_back(key);
+ }
+ 
++/* the TV sends the volume keys to us when we are its audio system */
++bool CPeripheralCecAdapter::TakesVolumeEvents()
++{
++  return m_cecAdapter && m_cecAdapter->GetLogicalAddresses().IsSet(CECDEVICE_AUDIOSYSTEM);
++}
++
++/* one key press for a volume key event of the TV (`CecCommand`): a press with no hold time, so
++   Kodi acts on it once and does not repeat it itself */
++void CPeripheralCecAdapter::PushVolumeEvent(int iButton)
++{
++  CLog::Log(LOGDEBUG, "{} - volume key event {:2x}", __FUNCTION__, iButton);
++  CecButtonPress press;
++  press.iButton = iButton;
++  press.iDuration = 0;
++  PushCecKeypress(press);
++}
++
+ void CPeripheralCecAdapter::PushCecKeypress(const cec_keypress& key)
+ {
+   CecButtonPress xbmcKey;
+@@ -1473,12 +1504,18 @@
+       PushCecKeypress(xbmcKey);
+       break;
+     case CEC_USER_CONTROL_CODE_VOLUME_UP:
+-      xbmcKey.iButton = XINPUT_IR_REMOTE_VOLUME_PLUS;
+-      PushCecKeypress(xbmcKey);
++      if (!TakesVolumeEvents())
++      {
++        xbmcKey.iButton = XINPUT_IR_REMOTE_VOLUME_PLUS;
++        PushCecKeypress(xbmcKey);
++      }
+       break;
+     case CEC_USER_CONTROL_CODE_VOLUME_DOWN:
+-      xbmcKey.iButton = XINPUT_IR_REMOTE_VOLUME_MINUS;
+-      PushCecKeypress(xbmcKey);
++      if (!TakesVolumeEvents())
++      {
++        xbmcKey.iButton = XINPUT_IR_REMOTE_VOLUME_MINUS;
++        PushCecKeypress(xbmcKey);
++      }
+       break;
+     case CEC_USER_CONTROL_CODE_MUTE:
+     case CEC_USER_CONTROL_CODE_MUTE_FUNCTION:
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
+@@ -188,6 +188,8 @@
+ 
+   void PushCecKeypress(const CEC::cec_keypress& key);
+   void PushCecKeypress(const CecButtonPress& key);
++  void PushVolumeEvent(int iButton);
++  bool TakesVolumeEvents();
+   void GetNextKey(void);
+ 
+   /*!
