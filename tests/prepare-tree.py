@@ -4,7 +4,9 @@
 
 The result is the tree the build compiles, so the tests run against what
 ships rather than against a reconstruction. A patch that no longer applies,
-or one of ours that only applies with fuzz, stops this here.
+or one of ours that only applies with fuzz, stops this here. The pinned
+libCEC is unpacked and patched the same way, into <out>/.yacer-libcec, for
+the libcec suites.
 """
 
 import argparse

@@ -116,8 +116,18 @@ jobs:
           path: CoreELEC/sources/kodi
           key: kodi-source-v1-${{ steps.pin.outputs.pin }}
 
+      # libCEC's archive, for the libcec suites: small, but fetched from GitHub
+      # on every run otherwise. prepare-tree.py checks it against PKG_SHA256.
+      - name: Cache the pinned libCEC archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: CoreELEC/sources/libcec
+          key: libcec-source-v1-${{ hashFiles('CoreELEC/packages/devel/libcec/package.mk') }}
+
       # Also stages FFmpeg's declaration headers from the pinned tarball, which
-      # is why nothing here installs libav packages.
+      # is why nothing here installs libav packages, and the pinned libCEC with
+      # its patch stack (<tree>/.yacer-libcec), built by its suites without a
+      # hardware backend, which is why nothing here installs libudev.
       - name: Apply every patch to the pinned Kodi
         id: tree
         timeout-minutes: 10
