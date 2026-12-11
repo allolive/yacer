@@ -13,7 +13,9 @@
  *  address 2.0.0.0. The TV is an LG (vendor 00e091, libCEC's SimpLink handler) unless the test
  *  names another vendor before opening (TvVendor()). The TV acks what is sent to it and answers
  *  what libCEC asks it on registration (vendor id, power status, physical address, CEC version,
- *  OSD name); every other address nacks, so libCEC claims the first address of its device type.
+ *  OSD name); every other address nacks, so libCEC claims the first address of its device type,
+ *  unless the test puts another device on the bus before opening (OtherDevices(): it acks its
+ *  polls and what is sent to it, and answers nothing).
  *  Every frame libCEC transmits is recorded, in order. A test plays the TV's side with Receive().
  */
 
@@ -91,6 +93,21 @@ public:
     return vendor;
   }
 
+  // other devices on the bus, set before it is opened: an AVR at 5 holds the audio system address
+  static std::vector<cec_logical_address>& OtherDevices()
+  {
+    static std::vector<cec_logical_address> devices;
+    return devices;
+  }
+
+  static bool IsOtherDevice(cec_logical_address address)
+  {
+    for (cec_logical_address device : OtherDevices())
+      if (device == address)
+        return true;
+    return false;
+  }
+
   // the TV sends a frame; libCEC's processor thread handles it
   void Receive(const cec_command& c) { m_callback->OnCommandReceived(c); }
 
@@ -130,12 +147,13 @@ public:
     }
     if (onActiveSource)
       onActiveSource();
-    if (!data.opcode_set) // a poll: only the TV is there
-      return data.destination == CECDEVICE_TV ? ADAPTER_MESSAGE_STATE_SENT_ACKED
-                                              : ADAPTER_MESSAGE_STATE_SENT_NOT_ACKED;
+    if (!data.opcode_set) // a poll: the TV and the other devices are there
+      return data.destination == CECDEVICE_TV || IsOtherDevice(data.destination)
+                 ? ADAPTER_MESSAGE_STATE_SENT_ACKED
+                 : ADAPTER_MESSAGE_STATE_SENT_NOT_ACKED;
     if (refuseActiveSource && data.opcode == CEC_OPCODE_ACTIVE_SOURCE)
       return ADAPTER_MESSAGE_STATE_SENT_NOT_ACKED;
-    if (data.destination == CECDEVICE_BROADCAST)
+    if (data.destination == CECDEVICE_BROADCAST || IsOtherDevice(data.destination))
       return ADAPTER_MESSAGE_STATE_SENT_ACKED;
     if (data.destination != CECDEVICE_TV)
       return ADAPTER_MESSAGE_STATE_SENT_NOT_ACKED;

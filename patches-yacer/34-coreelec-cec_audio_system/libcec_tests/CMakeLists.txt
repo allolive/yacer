@@ -3,11 +3,7 @@
 # Every libCEC translation unit above the adapter is compiled from the patched tree
 # (prepare-tree.py stages it); the bus is FakeAdapter.h, which also defines the adapter
 # factory in place of adapter/AdapterFactory.cpp. No hardware backend and no udev are built.
-yacer_add_test(
-  NAME TvStandby
-  STANDARD 17
-  SOURCES TestTvStandby.cpp
-  LIBCEC_SOURCES
+set(YACER_LIBCEC_CORE
     src/libcec/CECClient.cpp
     src/libcec/CECProcessor.cpp
     src/libcec/LibCEC.cpp
@@ -29,4 +25,20 @@ yacer_add_test(
     src/libcec/implementations/VLCommandHandler.cpp
     # the EDID physical-address lookup LibCEC.cpp calls; reads nothing without a backend
     src/libcec/platform/posix/os-edid.cpp
+)
+
+yacer_add_test(
+  NAME TvStandby
+  STANDARD 17
+  SOURCES TestTvStandby.cpp
+  LIBCEC_SOURCES ${YACER_LIBCEC_CORE}
+)
+
+# Another device (an AVR) holds the audio system address: the box registers as a recording
+# device instead of not at all.
+yacer_add_test(
+  NAME AudioSystemTaken
+  STANDARD 17
+  SOURCES TestAudioSystemTaken.cpp
+  LIBCEC_SOURCES ${YACER_LIBCEC_CORE}
 )

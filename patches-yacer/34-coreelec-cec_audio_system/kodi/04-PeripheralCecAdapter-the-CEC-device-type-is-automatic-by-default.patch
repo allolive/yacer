@@ -14,7 +14,9 @@ board's eARC input is switched on, and it only works on an ARC port.
 The device type list gains Automatic, now the default: an audio system where
 the eARC input is on, a recording device elsewhere. A type the user already
 chose is kept, and Recording, Playback, Tuner and Audio System stay in the
-list for a manual choice.
+list for a manual choice. Where another device (an AVR) holds the audio
+system's address, libCEC registers the box as a recording device instead
+(libcec/08), and Kodi takes the type libCEC reports back.
 
 The Amlogic side is one helper in AMLUtils: the sound card lists the eARC
 receiver's capture device only where the input is on, under the DAI link the

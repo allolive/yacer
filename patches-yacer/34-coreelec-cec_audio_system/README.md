@@ -6,6 +6,19 @@ Recording, Playback and Tuner; this adds Audio System, so a box that takes the T
 eARC audio itself can present itself as the TV's sound system, as an AVR does.
 The device type default is Automatic: an audio system where the board's eARC input is on (it only works on the TV's ARC port, and nothing at boot says which port the cable is in), a recording device elsewhere. A type already chosen is kept.
 
+A bus has one audio system address (5). Where another device holds it (an AVR or a soundbar
+on the TV), the box is not the audio system: libCEC logs that and registers it as a recording
+device, with full CEC (libcec/08), where before it registered nothing and the box had no CEC.
+Kodi reads the type back and acts as a recording device (volume keys to the AVR, no ARC start).
+
+What the box can know of the link does not say more at start. The eARC receiver reports what
+it attends ("eARC_RX attended type": DISCONNECT, ARC or eARC): eARC means the cable is on the
+TV's eARC port with eARC running, but DISCONNECT does not mean another port. ARC is attended
+only once the TV has started ARC over CEC, which it does only with an audio system, and after
+the box starts with the TV on, the TV stays on CEC ARC until its own eARC engine restarts (33's
+known limitation). Choosing the audio system only with the link up would therefore leave the box
+a recording device on nearly every start, so Automatic does not wait for it.
+
 A TV that sends its sound to an audio system asks it over CEC whether it is on, which
 sound formats it takes, and to start the audio return channel. libCEC refused the last
 two as unknown, so the TV gave up and asked again every few seconds, restarting the
