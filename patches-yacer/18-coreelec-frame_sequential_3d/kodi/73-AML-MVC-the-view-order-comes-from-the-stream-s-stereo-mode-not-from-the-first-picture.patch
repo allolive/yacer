@@ -17,9 +17,11 @@ one playback to the next, while the graphics' halves (osd_eye_invert,
 which comes from the viewer's Invert setting alone) were not: the menus,
 the notices and the subtitles kept their eyes when the film's were swapped.
 
-The layout is now the player's copy when it has one and the stream's own
-(the hints, which are known from the open, with the viewer's Invert applied
-as GetPicture applies it) before that, and a change of it, the first
+The layout is now the stream's own (the hints, which are known from the
+open, with the viewer's Invert applied as GetPicture applies it), and the
+player's copy only for a stream that states none: that copy is empty
+before the first picture, and after a Play Next in the same player it still
+holds the previous file's until this file's first picture. A change of it, the first
 picture arriving after SetVideoRect first ran included, applies the view
 order again. The same layout feeds the halves of a side-by-side or
 top-and-bottom film and the frame-packed output chosen for one (the
@@ -37,7 +39,7 @@ checked from the log at every start.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 7c33b8d..4a0afa3 100644
+index 7c33b8d..9c0efd9 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -3761,11 +3761,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
@@ -53,17 +55,19 @@ index 7c33b8d..4a0afa3 100644
  
      return CDVDVideoCodec::VC_PICTURE;
    }
-@@ -3958,6 +3954,29 @@ void CAMLCodec::SetVideoSaturation(const int saturation)
+@@ -3958,6 +3954,31 @@ void CAMLCodec::SetVideoSaturation(const int saturation)
    CSysfsPath("/sys/class/video/saturation", saturation);
  }
  
 +std::string CAMLCodec::StereoLayout() const
 +{
-+  // The player's copy is set when the first picture reaches it; SetVideoRect can run before
-+  // that, and read nothing, which put the MVC views in the swapped order for the whole film
-+  // (the order was never worked out again). The stream's own mode is known from the open.
-+  const std::string mode = m_processInfo.GetVideoStereoMode();
-+  return mode.empty() ? StreamStereoMode() : mode;
++  // The stream's own mode, known from the open, first. The player's copy is set when the first
++  // picture reaches it: SetVideoRect can run before that, and read nothing (which put the MVC
++  // views in the swapped order for the whole film), and after a Play Next in the same player it
++  // still holds the previous file's until this file's first picture. It serves only a stream
++  // that states no mode of its own.
++  const std::string mode = StreamStereoMode();
++  return mode.empty() ? m_processInfo.GetVideoStereoMode() : mode;
 +}
 +
 +std::string CAMLCodec::StreamStereoMode() const
@@ -83,7 +87,7 @@ index 7c33b8d..4a0afa3 100644
  void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
  {
    // this routine gets called every video frame
-@@ -4031,10 +4050,20 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+@@ -4031,10 +4052,20 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
      m_stereoInvert = stereoInvert;
      update = true;
    }
@@ -105,7 +109,7 @@ index 7c33b8d..4a0afa3 100644
    const bool fpPending =
        amlDisplay->aml_display_3d_emulated() && !fpLayout.empty() && fpLayout != "mono" &&
        m_guiStereoMode == RenderStereoMode::OFF &&
-@@ -4206,7 +4235,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+@@ -4206,7 +4237,7 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
    {
      constexpr unsigned int AML_3D_LR = 0x4;
      constexpr unsigned int AML_3D_TB = 0x8;
@@ -114,7 +118,7 @@ index 7c33b8d..4a0afa3 100644
      unsigned int halves = 0;
      if (layout == "left_right" || layout == "right_left")
        halves = AML_3D_LR;
-@@ -4244,7 +4273,12 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+@@ -4244,7 +4275,12 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
      {
        case VFORMAT_H264MVC:
          {
@@ -128,7 +132,7 @@ index 7c33b8d..4a0afa3 100644
            switch (m_guiStereoMode)
            {
              case RenderStereoMode::HARDWAREBASED:
-@@ -4264,7 +4298,8 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+@@ -4264,7 +4300,8 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
          }
        default:
          {
