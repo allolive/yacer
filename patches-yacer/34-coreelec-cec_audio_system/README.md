@@ -16,8 +16,14 @@ The audio system also keeps the TV's picture of the audio return channel true, t
 libCEC calls of its own (AudioSystemStartArc, AudioSystemEndArc): it opens the channel when it
 is up (Kodi's CEC client start, and wake), ending first whatever the TV believed from before,
 and ends it when it goes down (sleep through Kodi, reboot / shutdown / Kodi stopping through
-libCEC's client close), as Android's audio system does, one second at most per step. An audio
-system is never made the active source.
+libCEC's client close), as Android's audio system does, one second at most per step.
+
+An audio system is never made the active source, by Kodi or by libCEC. When the TV routed to the
+box's address, libCEC made the audio system active. It cannot send Active Source, so the activation
+was retried every second, and each retry powered the TV on, which then could not be turned off. The
+libcec patch refuses that activation: nothing is sent and nothing is left pending. A standby from
+the TV also ends any activation still waiting for its retry, whatever the device type, so libCEC
+never turns back on a TV the user has just turned off.
 
 An audio system also reports its own volume and mute: Kodi's level goes to libCEC (a new
 SetAudioSystemStatus), which answers a source's or the TV's Give Audio Status with it and reports a
