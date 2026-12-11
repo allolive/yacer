@@ -337,6 +337,12 @@ TEST_F(ResampleFailure, ANewConversionConvertsAgain)
   EXPECT_GT(Output(), 0u);
 }
 
+// The two ResampleFailureEngine tests read the patched source rather than drive the engine:
+// CActiveAE's reaction (RunStages, InitSink, the RECONFIGURING drain) is private state of its
+// actor state machine, reached only through its protocol ports with a running sink thread, and
+// ActiveAE.cpp needs the settings component (18 calls through CServiceBroker), the window system,
+// the data cache, the FFmpeg encoder and ActiveAESound/Stream/DeviceChange to link. The buffers'
+// side, where the failure is detected, is driven for real above.
 // The engine: a conversion that failed mid-stream is a failed configuration at once, checked
 // after every pass of the stages, for the sink's conversion and every stream's; and a
 // reconfigure does not wait for a failed conversion to drain (it never does).
