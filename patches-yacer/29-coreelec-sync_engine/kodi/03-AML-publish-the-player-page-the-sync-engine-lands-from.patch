@@ -554,10 +554,15 @@ index a9ed761109..63f3dfaf37 100644
    return true;
  }
  
-@@ -586,6 +594,11 @@ void CWinSystemAmlogic::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
+@@ -586,6 +594,16 @@ void CWinSystemAmlogic::Announce(ANNOUNCEMENT::AnnouncementFlag flag,
                                   const std::string& message,
                                   const CVariant& data)
  {
++  // the picture slideshow's announcements are no player's session: it says OnPlay at every
++  // slide and OnStop only at its stop key, so Back out of it left the session open for good
++  if (flag == ANNOUNCEMENT::Player &&
++      data["player"]["playerid"] == static_cast<int>(PLAYLIST::Id::TYPE_PICTURE))
++    return;
 +  // the engine holds the output's carrier for as long as a player session lasts
 +  if (flag == ANNOUNCEMENT::Player && (message == "OnPlay" || message == "OnAVStart"))
 +    AMLSyncEngine::CPageWriter::GetInstance().SetSession(true);
@@ -566,7 +571,7 @@ index a9ed761109..63f3dfaf37 100644
    // a change of the 3D control made during the film
    if (flag == ANNOUNCEMENT::Player && message == "OnStop" && m_amlDisplay &&
        m_fs3dControlPending.exchange(false))
-@@ -622,6 +635,8 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
+@@ -622,6 +640,8 @@ bool CWinSystemAmlogic::CreateNewWindow(const std::string& name,
                                             m_force_mode_switch, m_hotplug_mode_switch)))
    {
      m_bWindowCreated = true;
