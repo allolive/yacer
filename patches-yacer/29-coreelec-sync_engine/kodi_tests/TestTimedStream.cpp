@@ -484,10 +484,11 @@ TEST(TimedStreamSeam, TheAmlCodecPlacesTheClock)
   const std::string codec = Read("xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp");
   const std::string placer = Between(codec, "AMLSyncEngine::SetClockPlacer(", "});");
   ASSERT_FALSE(placer.empty());
-  EXPECT_NE(placer.find("if (!clock || clock->IsPaused())"), std::string::npos);
-  EXPECT_NE(placer.find("const double now = clock->GetClock(absolute);"), std::string::npos);
-  EXPECT_NE(placer.find("clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);"),
+  // one call of the clock's: checked, read and moved under its lock (ClockHooks runs it)
+  EXPECT_NE(placer.find("return clock && clock->MoveRunning(errorMs * DVD_TIME_BASE / 1000.0);"),
             std::string::npos);
+  EXPECT_EQ(placer.find("IsPaused"), std::string::npos);
+  EXPECT_EQ(placer.find("Discontinuity"), std::string::npos);
   EXPECT_NE(codec.find("AMLSyncEngine::SetClockPlacer(nullptr);"), std::string::npos);
   const std::string ws = Read("xbmc/windowing/amlogic/WinSystemAmlogic.cpp");
   const std::string listener = Between(ws, "CProcessInfo::SetAudioFlushListener(", "});");
