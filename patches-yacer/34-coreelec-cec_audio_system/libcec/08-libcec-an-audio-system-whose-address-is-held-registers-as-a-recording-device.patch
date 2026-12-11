@@ -19,10 +19,19 @@ registered as, so Kodi, which reads the configuration back after opening,
 treats it as a recording device (no ARC start, volume keys to the AVR). A
 type list that already holds that type is left to fail as before.
 
+Kodi sends its configuration again after any CEC setting change, its device
+type still Audio System. SetConfiguration copied the types before comparing
+them, so it stored the audio system without registering again, and the
+client reported a type it did not hold. While the fallback stands
+(m_bAudioSystemHeldElsewhere), an audio system asked again keeps the type
+the client registered as: what it reports stays true, and nothing
+re-registers only to fail on 5 again. The fallback stands until the client
+is opened again (Kodi reopens CEC), even if address 5 frees meanwhile.
+
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/src/libcec/CECClient.cpp b/src/libcec/CECClient.cpp
-index 2ca3a48..2c3c8c8 100644
+index 2ca3a48..faf599c 100644
 --- a/src/libcec/CECClient.cpp
 +++ b/src/libcec/CECClient.cpp
 @@ -438,6 +438,24 @@ bool CCECClient::AllocateLogicalAddresses(void)
@@ -50,7 +59,7 @@ index 2ca3a48..2c3c8c8 100644
    // check each entry of the list
    for (uint8_t iPtr = 0; iPtr < 5; iPtr++)
    {
-@@ -445,17 +463,29 @@ bool CCECClient::AllocateLogicalAddresses(void)
+@@ -445,17 +463,32 @@ bool CCECClient::AllocateLogicalAddresses(void)
        continue;
  
      // find an LA for this type
@@ -85,9 +94,59 @@ index 2ca3a48..2c3c8c8 100644
 +        LIB_CEC->AddLog(CEC_LOG_NOTICE, "%s - not the audio system: another device holds logical address %X (%s); registering as a %s", __FUNCTION__, CECDEVICE_AUDIOSYSTEM, ToString(CECDEVICE_AUDIOSYSTEM), ToString(fallback));
 +        address = allocate(fallback);
 +        if (address != CECDEVICE_UNKNOWN)
++        {
 +          m_configuration.deviceTypes.types[iPtr] = fallback;
++          m_bAudioSystemHeldElsewhere = true;
++        }
 +      }
 +    }
  
      // display an error if no LA could be allocated
      if (address == CECDEVICE_UNKNOWN)
+@@ -1047,6 +1080,16 @@ bool CCECClient::SetConfiguration(const libcec_configuration &configuration)
+   // update the TV vendor override
+   SetTVVendorOverride((cec_vendor_id)configuration.tvVendor);
+ 
++  /* an audio system asked again while this client registered as the fallback (another device
++     held address 5): the type it registered as stays, so what it reports stays true and nothing
++     re-registers to fail on 5 again */
++  cec_device_type_list deviceTypes = configuration.deviceTypes;
++  {
++    CLockObject lock(m_mutex);
++    if (m_bAudioSystemHeldElsewhere && deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++      deviceTypes = m_configuration.deviceTypes;
++  }
++
+   {
+     CLockObject lock(m_mutex);
+     bool activeSourceChanged = (configuration.bActivateSource != m_configuration.bActivateSource);
+@@ -1062,7 +1105,7 @@ bool CCECClient::SetConfiguration(const libcec_configuration &configuration)
+     m_configuration.cecVersion                 = configuration.cecVersion;
+     m_configuration.adapterType                = configuration.adapterType;
+     m_configuration.iDoubleTapTimeoutMs        = configuration.iDoubleTapTimeoutMs;
+-    m_configuration.deviceTypes                = configuration.deviceTypes;
++    m_configuration.deviceTypes                = deviceTypes;
+     m_configuration.comboKey                   = configuration.comboKey;
+     m_configuration.iComboKeyTimeoutMs         = configuration.iComboKeyTimeoutMs;
+     m_configuration.iButtonRepeatRateMs        = configuration.iButtonRepeatRateMs;
+@@ -1105,7 +1148,7 @@ bool CCECClient::SetConfiguration(const libcec_configuration &configuration)
+ 
+   // device types
+   if (m_processor->CECInitialised() &&
+-    SetDeviceTypes(configuration.deviceTypes))
++    SetDeviceTypes(deviceTypes))
+   {
+     // the device type changed. just copy the rest, and re-register
+     {
+diff --git a/src/libcec/CECClient.h b/src/libcec/CECClient.h
+index 3077b87..8b75b81 100644
+--- a/src/libcec/CECClient.h
++++ b/src/libcec/CECClient.h
+@@ -523,6 +523,7 @@ namespace CEC
+     int32_t                                  m_pressedButtoncount;                /**< the number of times a button released message has been seen for this press. */
+     int32_t                                  m_releasedButtoncount;               /**< the number of times a button pressed message has been seen for this press. */
+     bool                                     m_bSeenButtonRelease;                /**< true once a real user control release has been seen from the device, meaning it releases its own keys. */
++    bool                                     m_bAudioSystemHeldElsewhere{false};  /**< true once another device held address 5 and this client registered as the fallback type instead of an audio system: an audio system asked again later (SetConfiguration) keeps the fallback, until the client is opened again. */
+     int64_t                                  m_iPreventForwardingPowerOffCommand; /**< prevent forwarding standby commands until this time */
+     int64_t                                  m_iLastKeypressTime;                 /**< the timestamp of the last key press forwarded to the client */
+     int64_t                                  m_iLastKeyreleaseTime;               /**< the timestamp of the last key release forwarded to the client, reset on each forwarded press, or 0 if none was forwarded since */

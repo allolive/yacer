@@ -13,7 +13,7 @@ the CEC plugin; the Amlogic CEC code has no hook for them.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-index f997a35..890eb83 100644
+index ee0db9d..a79eec5 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 @@ -34,6 +34,7 @@
@@ -40,7 +40,7 @@ index f997a35..890eb83 100644
 +           sender == CAnnouncementManager::ANNOUNCEMENT_SENDER && message == "OnVolumeChanged")
 +  {
 +    // an audio system's level is Kodi's: libCEC is told on the CEC thread, not on this one
-+    if (m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM))
++    if (HoldsAudioSystemAddress())
 +    {
 +      std::unique_lock lock(m_critSection);
 +      m_bAudioSystemStatusPending = true;
@@ -49,16 +49,16 @@ index f997a35..890eb83 100644
    else if (flag == ANNOUNCEMENT::Player && sender == CAnnouncementManager::ANNOUNCEMENT_SENDER &&
             message == "OnStop")
    {
-@@ -491,6 +503,8 @@ void CPeripheralCecAdapter::Process(void)
+@@ -493,6 +505,8 @@ void CPeripheralCecAdapter::Process(void)
      m_bActiveSourceBeforeStandby = false;
      // an audio system opens its audio return channel with the TV once it is up (ProcessArcStart)
-     m_bArcStartPending = m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
+     m_bArcStartPending = audioSystem;
 +    // ... and hands Kodi's level to libCEC (ProcessAudioSystemStatus)
-+    m_bAudioSystemStatusPending = m_configuration.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
++    m_bAudioSystemStatusPending = audioSystem;
      /* keys pressed while CEC was disabled are not sent late. learn the amp's level and mute state
         again */
      for (; !m_volumeChangeQueue.empty(); m_volumeChangeQueue.pop())
-@@ -501,7 +515,8 @@ void CPeripheralCecAdapter::Process(void)
+@@ -503,7 +517,8 @@ void CPeripheralCecAdapter::Process(void)
    }
  
    CServiceBroker::GetAnnouncementManager()->AddAnnouncer(
@@ -68,7 +68,7 @@ index f997a35..890eb83 100644
  
    m_queryThread = new CPeripheralCecAdapterUpdateThread(this, &m_configuration);
    m_queryThread->Create(false);
-@@ -517,6 +532,9 @@ void CPeripheralCecAdapter::Process(void)
+@@ -519,6 +534,9 @@ void CPeripheralCecAdapter::Process(void)
      if (!m_bStop)
        ProcessArcStart();
  
@@ -78,7 +78,7 @@ index f997a35..890eb83 100644
      if (!m_bStop)
        ProcessActivateSource();
  
-@@ -705,6 +723,22 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
+@@ -707,6 +725,22 @@ void CPeripheralCecAdapter::RequestAmpAudioStatus(void)
    m_audioStatusWanted = std::max(m_audioStatusWanted, std::chrono::steady_clock::now());
  }
  
@@ -102,10 +102,10 @@ index f997a35..890eb83 100644
  {
    const auto now = std::chrono::steady_clock::now();
 diff --git a/xbmc/peripherals/devices/PeripheralCecAdapter.h b/xbmc/peripherals/devices/PeripheralCecAdapter.h
-index 9ad13b8..c6acd74 100644
+index b62afda..1b7ea0c 100644
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.h
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.h
-@@ -187,6 +187,7 @@ private:
+@@ -190,6 +190,7 @@ private:
     */
    void CloseMutedVolumeBar(void);
    void ProcessAudioStatus(void);
@@ -113,7 +113,7 @@ index 9ad13b8..c6acd74 100644
  
    void PushCecKeypress(const CEC::cec_keypress& key);
    void PushCecKeypress(const CecButtonPress& key);
-@@ -327,6 +328,8 @@ private:
+@@ -330,6 +331,8 @@ private:
    bool m_bActiveSourcePending;
    bool m_bArcStartPending; //!< an audio system's channel to open on the adapter's thread
    CCriticalSection m_arcExchange; //!< held through a start or an end of that channel

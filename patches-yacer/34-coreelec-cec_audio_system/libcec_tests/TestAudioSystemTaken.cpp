@@ -132,6 +132,32 @@ TEST_F(LibcecAudioSystemTaken, TheBoxRegistersAsARecordingDeviceWithFullCec)
   EXPECT_EQ(Keys().front(), CEC_USER_CONTROL_CODE_UP);
 }
 
+// Kodi sends its configuration again after any CEC setting change, its type still Audio System:
+// the client keeps the type it registered as and its address, and reports them, rather than
+// storing an audio system it does not hold
+TEST_F(LibcecAudioSystemTaken, AnAudioSystemAskedAgainKeepsTheFallback)
+{
+  ASSERT_TRUE(Open(CEC_DEVICE_TYPE_AUDIO_SYSTEM));
+  ASSERT_EQ(m_adapter->GetLogicalAddresses().primary, CECDEVICE_RECORDINGDEVICE1);
+
+  libcec_configuration config;
+  config.Clear();
+  ASSERT_TRUE(m_adapter->GetCurrentConfiguration(&config));
+  config.deviceTypes.Clear();
+  config.deviceTypes.Add(CEC_DEVICE_TYPE_AUDIO_SYSTEM);
+  config.callbacks = &m_callbacks;
+  config.callbackParam = this;
+  ASSERT_TRUE(m_adapter->SetConfiguration(&config));
+
+  libcec_configuration now;
+  now.Clear();
+  ASSERT_TRUE(m_adapter->GetCurrentConfiguration(&now));
+  EXPECT_EQ(now.deviceTypes[0], CEC_DEVICE_TYPE_RECORDING_DEVICE);
+  EXPECT_FALSE(now.deviceTypes.IsSet(CEC_DEVICE_TYPE_AUDIO_SYSTEM));
+  EXPECT_EQ(m_adapter->GetLogicalAddresses().primary, CECDEVICE_RECORDINGDEVICE1);
+  EXPECT_FALSE(m_adapter->GetLogicalAddresses().IsSet(CECDEVICE_AUDIOSYSTEM));
+}
+
 // with address 5 free, the box is the audio system as before
 TEST_F(LibcecAudioSystemTaken, WithFiveFreeTheBoxIsTheAudioSystem)
 {

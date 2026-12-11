@@ -9,7 +9,12 @@ The device type default is Automatic: an audio system where the board's eARC inp
 A bus has one audio system address (5). Where another device holds it (an AVR or a soundbar
 on the TV), the box is not the audio system: libCEC logs that and registers it as a recording
 device, with full CEC (libcec/08), where before it registered nothing and the box had no CEC.
-Kodi reads the type back and acts as a recording device (volume keys to the AVR, no ARC start).
+Kodi acts as an audio system only where libCEC holds address 5 for it (the bus, not the
+configured type, is the test), so it then acts as a recording device: volume keys to the AVR, no
+ARC start, the active-source activations a source makes. Kodi sends its configuration again
+after any CEC setting change, the type still Audio System; libCEC keeps the type it registered
+as. The fallback lasts until Kodi opens CEC again (a restart, or CEC switched off and on), even
+if address 5 frees meanwhile: only a new registration asks for 5 again.
 
 What the box can know of the link does not say more at start. The eARC receiver reports what
 it attends ("eARC_RX attended type": DISCONNECT, ARC or eARC): eARC means the cable is on the
