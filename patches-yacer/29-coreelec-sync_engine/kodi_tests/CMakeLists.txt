@@ -180,7 +180,8 @@ yacer_add_test(
 # unchanged from the patched tree, against a stand-in message queue and process
 # info, through what can become of the seek it queues; the ask is said made
 # once the streams are on the clock again, or at once when nothing was flushed,
-# whatever the seek's fate, with nothing outside the player to end the wait.
+# whatever the seek's fate, with nothing outside the player to end the wait; and at once while the
+# display is lost, when no sync can come (the lost display's pass, read from the patched tree).
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/videoplayer_restore_seek_sections.py")
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/videoplayer_restore_seek_sections.py"
@@ -191,4 +192,25 @@ yacer_add_test(
   STANDARD 20
   SOURCES TestRestoreSeek.cpp
   INCLUDES ${YACER_SHIMS} ${CMAKE_CURRENT_BINARY_DIR}/restore_seek
+  DEFINES KODI_SOURCE_DIR="${KODI_SOURCE}"
+)
+
+# The player's clock with a change listener installed (29_30) and the one-step move of a
+# running clock (29_28): DVDClock.cpp itself, copied beside a stand-in reference clock (the real
+# one is a thread on the window system's vblanks) and included by the test. The audio player's
+# ErrorAdjust against the player's other changes of the clock, on two threads, the listener
+# reading the clock as the AML codec's does; no change told with the clock's lock held.
+set(dvdclock_dir "${CMAKE_CURRENT_BINARY_DIR}/dvdclock")
+configure_file("${KODI_SOURCE}/xbmc/cores/VideoPlayer/DVDClock.cpp" "${dvdclock_dir}/DVDClock.cpp"
+               COPYONLY)
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/VideoReferenceClockStandIn.h"
+               "${dvdclock_dir}/VideoReferenceClock.h" COPYONLY)
+yacer_add_test(
+  NAME ClockHooks
+  STANDARD 20
+  SOURCES TestClockHooks.cpp
+  KODI_SOURCES xbmc/platform/posix/threads/RecursiveMutex.cpp
+  INCLUDES ${dvdclock_dir} ${YACER_SHIMS} ${KODI_SOURCE}/xbmc/platform/posix
+           ${KODI_SOURCE}/xbmc/cores/VideoPlayer
+  LIBRARIES pthread
 )

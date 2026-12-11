@@ -34,7 +34,7 @@ place, and 29 applies after 11.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index a5c551b..80d1218 100644
+index 137872b..9d7972f 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -26,6 +26,7 @@
@@ -45,20 +45,21 @@ index a5c551b..80d1218 100644
  #include "utils/AMLSyncEngine.h"
  #include "utils/AMLUtils.h"
  #include "utils/log.h"
-@@ -2358,6 +2359,12 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2358,6 +2359,13 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
    am_private->vcodec.sub_handle         = -1;
    am_private->vcodec.audio_utils_handle = -1;
  
 +  // The hooks below are this codec's from here on: a predecessor still closing
-+  // leaves them in place. They are asked on the player's thread, which is making
-+  // this codec, so none is asked before they are put.
++  // clears none of them once this claim is made. Until each is put below, the
++  // predecessor's stays, and that codec is still open (the video thread closes it
++  // only when it takes this one over).
 +  AMLHookOwner::Claim(&m_processInfo, this);
 +  // a constructor that throws from here on leaves neither its claim nor its hooks
 +  AMLHookOwner::CClaimGuard claimed(&m_processInfo, this, [this] { ClearPlayerHooks(); });
    // The player sets the clock for a start before any frame reaches here, so it
    // asks for the phase through the process info rather than waiting for one.
    m_processInfo.SetPresentationPhase(
-@@ -2468,16 +2475,24 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2468,16 +2476,24 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
          AMLSyncEngine::CPageWriter::GetInstance().ClockChanged(std::llround(stoppedAt), restart,
                                                                 clock->GetClockSpeed());
        });

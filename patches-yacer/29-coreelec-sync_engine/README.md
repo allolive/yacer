@@ -158,7 +158,23 @@ only what the engine cannot learn from the stream itself:
   again. A flush, a start, a seek, the end or a stream closing ask
   nothing. Shared code: one CProcessInfo accessor, asked in SetCaching
   right before the player restarts the clock.
-
+- **24** a start on the engine's device is timed by the engine (page proto
+  4, the SPOT request): a film's start, a seek and a saved spot ask at the
+  streams' sync, the clock still stopped and nothing of the new audio
+  written; the engine answers the instant the clock reads its start value,
+  on 16's grid, the clock is put on it, and ActiveAE takes no correction:
+  nothing filled, nothing skipped. Paused at the sync, the un-pause is the
+  start. A saved spot starts its sound the configured lead-in ahead of the
+  spot (the demuxer seeks that much earlier, the pictures before the spot
+  decoded and not shown). Shared code: CProcessInfo accessors, the
+  player's request and clock, and the time of the first sample the audio
+  player gave the output, which only it knows.
+- **25** a buffering hold's end on the engine's device is timed by the
+  engine: 23's restart is asked as the timed un-pause (15, on 16's grid), so
+  a late core tick within the engine's release budget moves nothing. AML
+  code only.
+- **26** is free: the ActiveAE flush fix filed here first is
+  `01-kodi-hardening` 20, as it is not the engine's.
 - **27** a codec that goes leaves its successor's hooks in place: a film
   opened while another plays makes the new AML codec before the one playing
   closes, whose destructor cleared the new one's hooks (11_32's phase, 15,
@@ -167,8 +183,9 @@ only what the engine cannot learn from the stream itself:
   (utils/AMLHookOwner.h).
 - **28** a start the engine does not answer puts the clock on its first
   sample: ActiveAE measures the first sample's error as the output tells its
-  delay and the AML codec moves the running clock by it; nothing is filled or
-  skipped. A flush ends any arming.
+  delay and the AML codec moves the running clock by it, checked, read and
+  moved in one step of the clock's (CDVDClock::MoveRunning); nothing is filled
+  or skipped. A flush ends any arming.
 - **29** a start that is not timed says why (the AML side's reasons: no stream
   open on the engine's device, no answer file, no player page).
 - **30** every restart of the clock on the engine's device is timed by the
@@ -176,15 +193,19 @@ only what the engine cannot learn from the stream itself:
   stop (an un-pause request, unless the player asked for that restart already)
   and tells every stop, restart and setting to a listener that writes the
   clock to the page at once, a picture or not. The hooks are copied out and
-  called with no lock held, so a restart being timed blocks nothing else of
-  the clock. Shared code: two generic hooks in CDVDClock, the one place every
-  restart goes through.
+  called with no lock of the clock's held, on any path: a change made under
+  the clock's lock (ErrorAdjust, MoveRunning) is told once the lock is let
+  go, as the listener reads the clock. A restart being timed blocks nothing
+  else of the clock. Shared code: two generic hooks in CDVDClock, the one
+  place every restart goes through, and its lock knowing its holder.
 - **31** a Virtual Sound toggle while paused gives the un-pause its timed
   start: a reopen the caps watcher (21) asked for under a paused film has the
   player put its stream back on the time on screen first (the restore seek of
   an audio stream switch, no announcement), and "reopened" is said only once
   it is made, so the add-on's un-pause is 24's SPOT; nothing filled, nothing
-  skipped. A stream that cannot be sought, or a live one, is not sought.
+  skipped. A stream that cannot be sought, or a live one, is not sought, and
+  a lost display (no sync can come) ends the wait at once, the seek made
+  when the display is back.
   Shared code: CProcessInfo's numbered ask and answer, and the seek in
   VideoPlayer, which alone can make it.
 

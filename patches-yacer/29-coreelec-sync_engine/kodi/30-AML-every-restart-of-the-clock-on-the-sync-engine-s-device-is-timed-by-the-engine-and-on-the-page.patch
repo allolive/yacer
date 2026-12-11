@@ -36,12 +36,21 @@ player set going while the clock is still stopped (the caching of a film
 opened while another played) said speed 1 and the engine released its
 hold on a restart that had not happened.
 
-No lock is held while the platform is asked or told: the clock copies its
-hooks out (one shared pointer to both, under a lock of their own) and calls
-them with nothing held, so a restart the engine takes hundreds of
-milliseconds to time blocks no Discontinuity, no other change, no
-PlaceClock and no SetPlatformHooks. The change listener's calls are kept
-in order by a lock of their own, which only the listener's callers take.
+No lock of the clock's is held while the platform is asked or told, on
+any path: the clock copies its hooks out (one shared pointer to both,
+under a lock of their own) and calls them with nothing of its own held, so
+a restart the engine takes hundreds of milliseconds to time blocks no
+Discontinuity, no other change, no PlaceClock and no SetPlatformHooks. The
+change listener's calls are kept in order by a lock of their own, which
+only the listener's callers take, and the listener reads the clock (its
+lock) while holding it. A change made with the clock's lock already held
+(ErrorAdjust and MoveRunning call Discontinuity under it) would take the
+two the other way round: the audio player's ErrorAdjust against any other
+change of the clock deadlocked the player. The clock's lock therefore
+knows the thread holding it (CDVDClock::CClockSection): a change told
+while that thread holds it is told when it lets the last level go, so
+whichever call makes a change, the listener is never told with the lock
+held.
 CDVDClock::Pause asks the restart timer outside the clock's lock and then
 sets the un-pause and the speed it restarts at in one step, and a pause
 stops the clock and marks it paused in one step: no other thread sees a
@@ -58,10 +67,18 @@ with its other hooks (29_27).
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDClock.cpp b/xbmc/cores/VideoPlayer/DVDClock.cpp
-index 6495fef..2146f75 100644
+index 56da607..ce4e0f2 100644
 --- a/xbmc/cores/VideoPlayer/DVDClock.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDClock.cpp
-@@ -93,23 +93,41 @@ double CDVDClock::GetVsyncAdjust()
+@@ -18,6 +18,7 @@
+ #include <math.h>
+ #include <memory>
+ #include <mutex>
++#include <utility>
+ 
+ CDVDClock::CDVDClock()
+ {
+@@ -93,23 +94,41 @@ double CDVDClock::GetVsyncAdjust()
  
  void CDVDClock::Pause(bool pause)
  {
@@ -114,7 +131,7 @@ index 6495fef..2146f75 100644
  }
  
  bool CDVDClock::IsPaused() const
-@@ -129,6 +147,25 @@ void CDVDClock::Advance(double time)
+@@ -129,6 +148,25 @@ void CDVDClock::Advance(double time)
  }
  
  void CDVDClock::SetSpeed(int iSpeed)
@@ -140,7 +157,7 @@ index 6495fef..2146f75 100644
  {
    // this will sometimes be a little bit of due to rounding errors, ie clock might jump a bit when changing speed
    std::unique_lock lock(m_critSection);
-@@ -152,7 +189,12 @@ void CDVDClock::SetSpeed(int iSpeed)
+@@ -152,7 +190,12 @@ void CDVDClock::SetSpeed(int iSpeed)
    current = m_videoRefClock->GetTime();
    if (m_pauseClock)
    {
@@ -154,7 +171,7 @@ index 6495fef..2146f75 100644
      m_pauseClock = 0;
    }
  
-@@ -224,6 +266,44 @@ void CDVDClock::Discontinuity(double clock, double absolute)
+@@ -235,6 +278,65 @@ void CDVDClock::Discontinuity(double clock, double absolute)
    m_bReset = false;
    m_systemAdjust = 0;
    m_speedAdjust = 0;
@@ -188,8 +205,29 @@ index 6495fef..2146f75 100644
 +  return hooks->restartTimer();
 +}
 +
++void CDVDClock::CClockSection::unlock()
++{
++  bool tell = false;
++  if (--m_depth == 0)
++  {
++    m_owner.store(std::thread::id());
++    tell = std::exchange(m_tell, false);
++  }
++  CCriticalSection::unlock();
++  if (tell)
++    m_clock.Changed();
++}
++
 +void CDVDClock::Changed()
 +{
++  // A change made with the clock's lock held is told when that lock is let go: the listener
++  // reads the clock (its lock) while holding m_changeSection, so telling it here would take the
++  // two in the opposite order
++  if (m_critSection.HeldHere())
++  {
++    m_critSection.TellAtRelease();
++    return;
++  }
 +  const auto hooks = Hooks();
 +  if (!hooks || !hooks->changeListener)
 +    return;
@@ -200,20 +238,23 @@ index 6495fef..2146f75 100644
  
  void CDVDClock::SetMaxSpeedAdjust(double speed)
 diff --git a/xbmc/cores/VideoPlayer/DVDClock.h b/xbmc/cores/VideoPlayer/DVDClock.h
-index 773e2c3..92356d5 100644
+index 22fe50d..adb2169 100644
 --- a/xbmc/cores/VideoPlayer/DVDClock.h
 +++ b/xbmc/cores/VideoPlayer/DVDClock.h
-@@ -10,7 +10,9 @@
+@@ -10,8 +10,12 @@
  
  #include "threads/CriticalSection.h"
  
++#include <atomic>
 +#include <functional>
  #include <memory>
 +#include <optional>
  #include <stdint.h>
++#include <thread>
  
  class CVideoReferenceClock;
-@@ -57,7 +59,27 @@ public:
+ 
+@@ -61,12 +65,72 @@ public:
    bool IsPaused() const;
    void Advance(double time);
  
@@ -223,11 +264,51 @@ index 773e2c3..92356d5 100644
 +  //! call already made may still run after the hooks are replaced or cleared: they
 +  //! hold nothing that goes before the player does.
 +  using RestartTimer = std::function<std::optional<double>()>;
-+  //! Told after the clock stops, restarts or is set again, outside its lock.
++  //! Told after the clock stops, restarts or is set again, on the thread that changed it, never
++  //! with the clock's lock held on any path: the listener may read the clock (IsPaused, GetClock)
++  //! while another thread waits to tell it.
 +  using ChangeListener = std::function<void()>;
 +  void SetPlatformHooks(RestartTimer timer, ChangeListener listener);
 +
  protected:
++  //! The clock's lock, which knows the thread holding it. A change made under it (ErrorAdjust's
++  //! or MoveRunning's Discontinuity) is told to the listener only once the thread holding it has
++  //! let its last level go: no path tells the listener with the lock held, whichever call made
++  //! the change.
++  class CClockSection : public CCriticalSection
++  {
++  public:
++    explicit CClockSection(CDVDClock& clock) : m_clock(clock) {}
++    void lock()
++    {
++      CCriticalSection::lock();
++      Entered();
++    }
++    bool try_lock()
++    {
++      if (!CCriticalSection::try_lock())
++        return false;
++      Entered();
++      return true;
++    }
++    void unlock();
++    //! whether the calling thread holds it
++    bool HeldHere() const { return m_owner.load() == std::this_thread::get_id(); }
++    //! a change to tell when the holding thread lets the last level go (called holding it)
++    void TellAtRelease() { m_tell = true; }
++
++  private:
++    void Entered()
++    {
++      if (m_depth++ == 0)
++        m_owner.store(std::this_thread::get_id());
++    }
++    CDVDClock& m_clock;
++    std::atomic<std::thread::id> m_owner{};
++    unsigned int m_depth = 0; // the holding thread's levels
++    bool m_tell = false;
++  };
++
 +  struct PlatformHooks
 +  {
 +    RestartTimer restartTimer;
@@ -241,24 +322,31 @@ index 773e2c3..92356d5 100644
    double SystemToAbsolute(int64_t system) const;
    int64_t AbsoluteToSystem(double absolute) const;
    double SystemToPlaying(int64_t system);
-@@ -84,4 +106,10 @@ protected:
+ 
+-  mutable CCriticalSection m_critSection;
++  mutable CClockSection m_critSection{*this};
+   int64_t m_systemUsed;
+   int64_t m_startClock;
+   int64_t m_pauseClock;
+@@ -88,4 +152,11 @@ protected:
  
    double m_maxspeedadjust;
    CCriticalSection m_speedsection;
 +
 +  // the platform's hooks, copied out under m_hookSection and called with no lock
-+  // of the clock's held; m_changeSection keeps the listener's calls in order
++  // of the clock's held (Changed, CClockSection); m_changeSection keeps the
++  // listener's calls in order
 +  mutable CCriticalSection m_hookSection;
 +  std::shared_ptr<const PlatformHooks> m_hooks;
 +  CCriticalSection m_changeSection;
  };
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 6a8d4b9..f898c60 100644
+index 1a0c495..b46f74b 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2445,6 +2445,43 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
-         clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);
-         return true;
+@@ -2442,6 +2442,43 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         // another thread comes before it or after it, never between
+         return clock && clock->MoveRunning(errorMs * DVD_TIME_BASE / 1000.0);
        });
 +  // Every restart of the stopped clock on the engine's device is timed by the
 +  // engine: one the player asked for itself (an un-pause, a stream's start, a
@@ -300,7 +388,7 @@ index 6a8d4b9..f898c60 100644
    // and a start from a saved spot there begins its sound a lead-in ahead of it
    m_processInfo.SetResumeLeadIn(
        []
-@@ -2499,6 +2536,8 @@ void CAMLCodec::ClearPlayerHooks()
+@@ -2496,6 +2533,8 @@ void CAMLCodec::ClearPlayerHooks()
    m_processInfo.SetResumeLeadIn(nullptr);
    m_processInfo.SetGridResume(nullptr);
    AMLSyncEngine::SetClockPlacer(nullptr);
@@ -309,7 +397,7 @@ index 6a8d4b9..f898c60 100644
  }
  
  CAMLCodec::~CAMLCodec()
-@@ -4010,7 +4049,9 @@ void CAMLCodec::SetSpeed(int speed)
+@@ -4007,7 +4046,9 @@ void CAMLCodec::SetSpeed(int speed)
          std::llround(clockUs),
          std::llround((static_cast<double>(before) + static_cast<double>(after - before) / 2.0) *
                       nsPerTick),

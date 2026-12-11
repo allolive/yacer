@@ -30,19 +30,27 @@ player alone ends the wait: it says the seek made once no seek is queued
 and its streams are on the clock again, whatever became of the seek
 (made, replaced by another seek, given up, or handled with nothing to
 flush, which says it at once), so no fate of the seek leaves "reopened"
-unsaid while the film stays paused. Nothing else moves: a sink opened for any other reason (an idle sink reopened,
-a GUI sound) asks nothing.
+unsaid while the film stays paused. While the display is lost no sync can
+come (the stream players are paused, and the player's loop handles no
+message until the display is back): the wait ends there, said made at
+once, and the seek stays queued, made when the display is back. A stream
+that has not synced with the display there is waited for while the film
+stays paused; Virtual Sound's add-on waits for "reopened" 10 s at most
+(REOPEN_S) and then un-pauses, which ends the wait. Nothing else moves: a
+sink opened for any other reason (an idle sink reopened, a GUI sound) asks
+nothing.
 
 Shared code, the only place it can be done: CVideoPlayer alone can make
 that seek (its message queue is private, and the public SeekTime
 announces a seek). CProcessInfo carries the ask and its answer (generic,
 numbered, no AML logic), as 29_15's and 29_24's accessors; VideoPlayer
 takes the ask before its messages (ProcessRestoreSeek, the one place it
-is answered), queues the seek an audio stream switch makes, and says it
-made as above. The AML codec gives
-the watcher the player's process info (AMLSyncEngine::SetRestoreSeeker,
-cleared with its other hooks, 29_27); the watcher's decision and the
-withheld answer are in the ALSA sink's AML block and AMLSyncEngine.
+is answered, also on the lost display's pass of its loop), queues the
+seek an audio stream switch makes, and says it made as above. The AML
+codec gives the watcher the player's process info
+(AMLSyncEngine::SetRestoreSeeker, cleared with its other hooks, 29_27);
+the watcher's decision and the withheld answer are in the ALSA sink's AML
+block and AMLSyncEngine.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
@@ -95,12 +103,12 @@ index 12753d7..15a85b0 100644
        if (due.due)
        {
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index f898c60..0f3ea35 100644
+index b46f74b..0c71cbc 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2445,6 +2445,12 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
-         clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);
-         return true;
+@@ -2442,6 +2442,12 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+         // another thread comes before it or after it, never between
+         return clock && clock->MoveRunning(errorMs * DVD_TIME_BASE / 1000.0);
        });
 +  // the player's restore seek, for a reopen of the engine's device under a paused film
 +  // (AESinkALSA's caps watcher)
@@ -111,7 +119,7 @@ index f898c60..0f3ea35 100644
    // Every restart of the stopped clock on the engine's device is timed by the
    // engine: one the player asked for itself (an un-pause, a stream's start, a
    // buffering hold's end) asks nothing more; any other (a hold for the display, a
-@@ -2536,6 +2542,7 @@ void CAMLCodec::ClearPlayerHooks()
+@@ -2533,6 +2539,7 @@ void CAMLCodec::ClearPlayerHooks()
    m_processInfo.SetResumeLeadIn(nullptr);
    m_processInfo.SetGridResume(nullptr);
    AMLSyncEngine::SetClockPlacer(nullptr);
@@ -157,10 +165,19 @@ index 5c45de7..650dd10 100644
    PresentationPhase m_presentationPhase;
    mutable std::mutex m_timedResumeLock;
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 08dd9d3..171a3a5 100644
+index 08dd9d3..37e77cb 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-@@ -1829,6 +1829,9 @@ void CVideoPlayer::Process()
+@@ -1821,6 +1821,8 @@ void CVideoPlayer::Process()
+         emptySince.reset();
+         if (m_nextStream.Pending())
+           m_nextStream.Begin(); // the outage is no stall
++        // no sync comes while the display is lost: a restore seek's wait ends here
++        ProcessRestoreSeek();
+         CThread::Sleep(50ms);
+         continue;
+       }
+@@ -1829,6 +1831,9 @@ void CVideoPlayer::Process()
      // check if in an edit (cut or commercial break) that should be automatically skipped
      CheckAutoSceneSkip();
  
@@ -170,7 +187,7 @@ index 08dd9d3..171a3a5 100644
      // handle messages send to this thread, like seek or demuxer reset requests
      HandleMessages();
  
-@@ -3735,6 +3738,43 @@ void CVideoPlayer::OnExit()
+@@ -3735,6 +3740,47 @@ void CVideoPlayer::OnExit()
    });
  }
  
@@ -182,7 +199,9 @@ index 08dd9d3..171a3a5 100644
 +// (made, replaced by another seek, given up, made with no demuxer to flush), the streams it
 +// flushed are synced again, or it flushed none. A sync flush while paused takes both streams out
 +// of sync before the seek's handling ends (FlushBuffers), so the seek's own flush is never taken
-+// for its end.
++// for its end. While the display is lost no sync can come: the stream players are paused
++// (OnLostDisplay) and the loop handles no message until the display is back. The wait ends then,
++// said made at once; the seek stays queued and is made when the display is back.
 +void CVideoPlayer::ProcessRestoreSeek()
 +{
 +  if (const unsigned int ask = m_processInfo->RestoreSeekAsked(); ask != m_restoreSeekTaken)
@@ -204,10 +223,12 @@ index 08dd9d3..171a3a5 100644
 +      m_processInfo->SetRestoreSeekMade(ask);
 +  }
 +
-+  if (m_restoreSeekPending && m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
-+      m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) == 0 &&
-+      (m_CurrentAudio.id < 0 || m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC) &&
-+      (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC))
++  if (m_restoreSeekPending &&
++      (m_displayLost ||
++       (m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK) == 0 &&
++        m_messenger.GetPacketCount(CDVDMsg::PLAYER_SEEK_CHAPTER) == 0 &&
++        (m_CurrentAudio.id < 0 || m_CurrentAudio.syncState == IDVDStreamPlayer::SYNC_INSYNC) &&
++        (m_CurrentVideo.id < 0 || m_CurrentVideo.syncState == IDVDStreamPlayer::SYNC_INSYNC))))
 +    m_processInfo->SetRestoreSeekMade(std::exchange(m_restoreSeekPending, 0u));
 +}
 +

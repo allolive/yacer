@@ -22,23 +22,28 @@ while running, or the speed sent after the clock's in SetCaching). The
 picture starts on the moved clock; the display's phase is the genlock's
 to keep, as after any clock step.
 
-The AML codec moves the clock (AMLSyncEngine::SetClockPlacer: read and
-moved at one instant, refused while the clock is stopped, the start then
-correcting the sound as before). An arming, timed or not, ends at the
+The AML codec moves the clock (AMLSyncEngine::SetClockPlacer) with one
+call of the clock's, CDVDClock::MoveRunning: checked, read and moved in one
+step under the clock's lock, refused while the clock is stopped (the start
+then correcting the sound as before). A stop or a new setting of the clock
+from another thread lands before it or after it, never between the check
+and the move. An arming, timed or not, ends at the
 audio player's next flush (AMLSyncEngine::StartsFlushed, on the flush
 listener): a start asked before a flush is not the one after it.
 
 Shared code: one branch in ActiveAE's start, beside 29_13's and 29_24's
-(the start of a stream's sync is ActiveAE's); the clock is moved by AML
-code.
+(the start of a stream's sync is ActiveAE's); and CDVDClock::MoveRunning,
+generic, no AML logic: the clock's lock is CDVDClock's own, so the check,
+the read and the move can be one step only there. The AML codec decides
+when the clock moves.
 
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index c004526..8a67d38 100644
+index da1bf58..d912a7a 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-@@ -2832,6 +2832,25 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2864,6 +2864,25 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
          CLog::Log(LOGDEBUG, "ActiveAE - start sync of audio stream on the output's timed start, its "
                              "first sample measured at the clamp");
      }
@@ -64,11 +69,48 @@ index c004526..8a67d38 100644
      else if (exactDelay && StartError(stream, first))
      {
        stream->m_syncError.Correction(first);
+diff --git a/xbmc/cores/VideoPlayer/DVDClock.cpp b/xbmc/cores/VideoPlayer/DVDClock.cpp
+index 6495fef..56da607 100644
+--- a/xbmc/cores/VideoPlayer/DVDClock.cpp
++++ b/xbmc/cores/VideoPlayer/DVDClock.cpp
+@@ -214,6 +214,17 @@ double CDVDClock::ErrorAdjust(double error, const char* log)
+   return adjustment;
+ }
+ 
++bool CDVDClock::MoveRunning(double by)
++{
++  std::unique_lock lock(m_critSection);
++  if (m_pauseClock)
++    return false;
++  double absolute;
++  const double clock = GetClock(absolute);
++  Discontinuity(clock + by, absolute);
++  return true;
++}
++
+ void CDVDClock::Discontinuity(double clock, double absolute)
+ {
+   std::unique_lock lock(m_critSection);
+diff --git a/xbmc/cores/VideoPlayer/DVDClock.h b/xbmc/cores/VideoPlayer/DVDClock.h
+index 773e2c3..22fe50d 100644
+--- a/xbmc/cores/VideoPlayer/DVDClock.h
++++ b/xbmc/cores/VideoPlayer/DVDClock.h
+@@ -31,6 +31,10 @@ public:
+   {
+     Discontinuity(clock, GetAbsoluteClock());
+   }
++  //! Moves a running clock by \p by (DVD_TIME_BASE units): read and moved at one instant, in one
++  //! step under the clock's lock, as ErrorAdjust moves it. A stopped clock is left as it is.
++  //! Whether it moved.
++  bool MoveRunning(double by);
+ 
+   void Reset() { m_bReset = true; }
+   void SetSpeed(int iSpeed);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 80d1218..6a8d4b9 100644
+index 9d7972f..1a0c495 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-@@ -2432,6 +2432,19 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
+@@ -2433,6 +2433,15 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
          const int64_t offset = std::llround((audioPts - startClock) * 1000.0);
          return AMLSyncEngine::TimedStart(grid, period, offset);
        });
@@ -77,18 +119,14 @@ index 80d1218..6a8d4b9 100644
 +  AMLSyncEngine::SetClockPlacer(
 +      [clock = m_clock](double errorMs)
 +      {
-+        if (!clock || clock->IsPaused())
-+          return false;
-+        // read and moved at one instant: the clock and the sound run on together
-+        double absolute = 0;
-+        const double now = clock->GetClock(absolute);
-+        clock->Discontinuity(now + errorMs * DVD_TIME_BASE / 1000.0, absolute);
-+        return true;
++        // checked, read and moved in one step of the clock's: a stop or a new setting from
++        // another thread comes before it or after it, never between
++        return clock && clock->MoveRunning(errorMs * DVD_TIME_BASE / 1000.0);
 +      });
    // and a start from a saved spot there begins its sound a lead-in ahead of it
    m_processInfo.SetResumeLeadIn(
        []
-@@ -2485,6 +2498,7 @@ void CAMLCodec::ClearPlayerHooks()
+@@ -2486,6 +2495,7 @@ void CAMLCodec::ClearPlayerHooks()
    m_processInfo.SetTimedStart(nullptr);
    m_processInfo.SetResumeLeadIn(nullptr);
    m_processInfo.SetGridResume(nullptr);

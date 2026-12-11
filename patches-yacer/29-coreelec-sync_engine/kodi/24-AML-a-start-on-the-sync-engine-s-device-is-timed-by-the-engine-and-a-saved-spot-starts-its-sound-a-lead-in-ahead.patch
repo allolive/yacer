@@ -57,10 +57,10 @@ accessors and the player's own state:
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-index d3e8a29..1db46f8 100644
+index 8b55d70..da1bf58 100644
 --- a/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
 +++ b/xbmc/cores/AudioEngine/Engines/ActiveAE/ActiveAE.cpp
-@@ -2779,7 +2779,30 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
+@@ -2841,7 +2841,30 @@ CSampleBuffer* CActiveAE::SyncStream(CActiveAEStream *stream)
      stream->m_processingBuffers->SetRR(1.0, m_settings.atempoThreshold);
      stream->m_resampleIntegral = 0;
      double first = 0;
@@ -93,7 +93,7 @@ index d3e8a29..1db46f8 100644
        stream->m_syncError.Correction(first);
        stream->m_syncErrorRaw.Correction(first / stream->m_errorScale);
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index f39e591..abe7253 100644
+index 84171d0..b223b4b 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -2373,7 +2373,8 @@ CAMLCodec::CAMLCodec(CProcessInfo &processInfo, CDVDClock* clock)
@@ -239,7 +239,7 @@ index d6e09eb..5c45de7 100644
    GridResume m_gridResume;
    static std::mutex& AudioFlushLock()
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayer.cpp b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
-index 014214b..8341ed8 100644
+index 06da516..08dd9d3 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayer.cpp
 @@ -1741,6 +1741,22 @@ void CVideoPlayer::Prepare()
@@ -278,7 +278,7 @@ index 014214b..8341ed8 100644
  
      if (m_pSubtitleDemuxer)
      {
-@@ -2973,9 +2995,48 @@ void CVideoPlayer::HandlePlaySpeed()
+@@ -2960,9 +2982,48 @@ void CVideoPlayer::HandlePlaySpeed()
        // A film's start is already out of its buffering (the speed request Prepare queues): one
        // whose subtitle translation is waited for goes back into it, the stream players paused,
        // for SetCaching to hold.
@@ -327,7 +327,7 @@ index 014214b..8341ed8 100644
        m_clock.Discontinuity(clock);
        m_CurrentAudio.syncState = IDVDStreamPlayer::SYNC_INSYNC;
        m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_NONE;
-@@ -2987,6 +3048,9 @@ void CVideoPlayer::HandlePlaySpeed()
+@@ -2974,6 +3035,9 @@ void CVideoPlayer::HandlePlaySpeed()
        m_VideoPlayerVideo->SendMessage(
            std::make_shared<CDVDMsgDouble>(CDVDMsg::GENERAL_RESYNC, clock), 1);
        SetCaching(CACHESTATE_DONE);
@@ -337,7 +337,7 @@ index 014214b..8341ed8 100644
        UpdatePlayState(0);
  
        m_syncTimer.Set(3000ms);
-@@ -4241,18 +4305,30 @@ void CVideoPlayer::HandleMessages()
+@@ -4228,18 +4292,30 @@ void CVideoPlayer::HandleMessages()
  
        m_srcUnderrunHold = false;
        m_caching = CACHESTATE_DONE;
@@ -378,7 +378,7 @@ index 014214b..8341ed8 100644
        m_VideoPlayerAudio->SetSpeed(speed);
        m_VideoPlayerVideo->SetSpeed(speed);
        m_streamPlayerSpeed = speed;
-@@ -4278,6 +4354,7 @@ void CVideoPlayer::HandleMessages()
+@@ -4265,6 +4341,7 @@ void CVideoPlayer::HandleMessages()
          m_CurrentAudio.cachetime = msg.cachetime;
          m_CurrentAudio.cachetotal = msg.cachetotal;
          m_CurrentAudio.starttime = msg.timestamp;
@@ -386,7 +386,7 @@ index 014214b..8341ed8 100644
        }
        if (msg.player == VideoPlayer_VIDEO)
        {
-@@ -5625,6 +5702,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
+@@ -5612,6 +5689,7 @@ void CVideoPlayer::FlushBuffers(double pts, bool accurate, bool sync)
      m_CurrentAudio.inited = false;
      m_CurrentAudio.avsync = CCurrentStream::AV_SYNC_FORCE;
      m_CurrentAudio.starttime = DVD_NOPTS_VALUE;
@@ -425,7 +425,7 @@ index bea62e5..a6f9911 100644
    bool m_srcUnderrunResuming{false};
    //! buffering stopped the running clock mid-film: it restarts on the display's grid
 diff --git a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
-index db6097b..c8c665a 100644
+index db6097b..707a20f 100644
 --- a/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoPlayerAudio.cpp
 @@ -117,6 +117,7 @@ CVideoPlayerAudio::CVideoPlayerAudio(CDVDClock* pClock,
@@ -472,7 +472,7 @@ index db6097b..c8c665a 100644
  
        m_audioSink.Destroy(false);
  
-+m_startPts = DVD_NOPTS_VALUE; // a new stream: its first frame is the next one given
++      m_startPts = DVD_NOPTS_VALUE; // a new stream: its first frame is the next one given
        if (!m_audioSink.Create(audioframe, m_streaminfo.codec, m_synctype == SYNC_RESAMPLE))
          CLog::Log(LOGERROR, "{} - failed to create audio renderer", __FUNCTION__);
  

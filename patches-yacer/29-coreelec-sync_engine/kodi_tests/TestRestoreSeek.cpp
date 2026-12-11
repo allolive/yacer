@@ -9,12 +9,16 @@
 // messages; here against a stand-in message queue and process info, through everything that can
 // become of the seek it queues. The ask is said made once no seek is queued and the streams are on
 // the clock again, or at once when nothing was flushed: no fate of the seek leaves it unsaid while
-// the film stays paused, and nothing outside the player ends the wait.
+// the film stays paused, and nothing outside the player ends the wait. A lost display, during which
+// no sync can come, ends it at once.
 
 #include "cores/VideoPlayer/Interface/TimingConstants.h"
 
 #include <algorithm>
 #include <deque>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <memory>
 #include <utility>
 
@@ -138,6 +142,7 @@ public:
   Messenger m_messenger;
   unsigned int m_restoreSeekTaken = 0;
   unsigned int m_restoreSeekPending = 0;
+  bool m_displayLost = false;
 };
 
 #include "RestoreSeek_process.inc"
@@ -282,4 +287,59 @@ TEST(RestoreSeek, ALaterAskCoversAnEarlierOne)
   Pass(p, Ignore);
   EXPECT_EQ(p.info.made, second);
   EXPECT_GT(second, first);
+}
+
+// A stream that never syncs: the seek's streams are flushed and nothing puts them on the clock
+// again, as while the display is lost (OnLostDisplay pauses the stream players, and the player's
+// loop handles no message until the display is back; it runs the restore seek alone). Waited for
+// while the display is there; the wait ends at the loss, the seek kept for the display's return.
+TEST(RestoreSeek, AStreamThatNeverSyncsIsNotWaitedForOnceTheDisplayIsLost)
+{
+  Player p;
+  const unsigned int ask = p.info.AskRestoreSeek();
+  Pass(p, Seek);
+  for (int pass = 0; pass < 100; ++pass)
+  {
+    Pass(p, Ignore);
+    ASSERT_LT(p.info.made, ask);
+  }
+  p.m_displayLost = true;
+  p.ProcessRestoreSeek(); // the lost display's pass: no message handled
+  EXPECT_EQ(p.info.made, ask);
+  EXPECT_EQ(p.m_restoreSeekPending, 0u);
+}
+
+// An ask made while the display is lost: its seek is queued for the display's return, and the
+// ask is said made at once, with nothing left to wait for once the display is back.
+TEST(RestoreSeek, AnAskWhileTheDisplayIsLostIsSaidAtOnceItsSeekKept)
+{
+  Player p;
+  p.m_displayLost = true;
+  const unsigned int ask = p.info.AskRestoreSeek();
+  p.ProcessRestoreSeek();
+  EXPECT_EQ(p.info.made, ask);
+  ASSERT_EQ(p.m_messenger.queue.size(), 1u);
+  EXPECT_EQ(p.m_messenger.queue.front()->type, CDVDMsg::PLAYER_SEEK);
+  EXPECT_EQ(p.m_restoreSeekPending, 0u);
+
+  p.m_displayLost = false;
+  Pass(p, Seek); // the display back: the seek is made, its streams flushed
+  EXPECT_EQ(p.m_restoreSeekPending, 0u);
+  EXPECT_EQ(p.info.made, ask);
+}
+
+// The player's loop while the display is lost runs the restore seek, and nothing else of its
+// pass but its sleep: read from the patched tree.
+TEST(RestoreSeek, TheLostDisplaysPassRunsTheRestoreSeek)
+{
+  std::ifstream file(std::string(KODI_SOURCE_DIR) + "/xbmc/cores/VideoPlayer/VideoPlayer.cpp");
+  std::stringstream text;
+  text << file.rdbuf();
+  const std::string player = text.str();
+  const size_t lost = player.find("    if (m_displayLost)\n    {");
+  ASSERT_NE(lost, std::string::npos);
+  const size_t sleep = player.find("CThread::Sleep(50ms);\n        continue;", lost);
+  ASSERT_NE(sleep, std::string::npos);
+  const size_t seek = player.find("ProcessRestoreSeek();", lost);
+  EXPECT_LT(seek, sleep);
 }
