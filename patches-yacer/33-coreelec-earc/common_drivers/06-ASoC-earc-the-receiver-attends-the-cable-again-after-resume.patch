@@ -18,8 +18,8 @@ returned, so hdmitx's reading is the one after this resume, whatever order the t
 devices resume in. A cable that went away during the suspend is reported as gone.
 Boards with the pin keep the pulse. Once per resume, never from a timer or a CEC message.
 The resume marks it under earc_mutex, and .complete reads and clears the mark under it,
-then hands the state on through the hot-plug callback, which takes earc_mutex itself, so
-the receiver's init runs under it as from a real hot-plug; hdmitx's state is read with
+then hands the state on through the hot-plug callback, which queues the receiver's init
+under earc_mutex (rx_hpd_work, 05) as from a real hot-plug; hdmitx's state is read with
 no lock of this driver held.
 
 The driver's suspend and resume move from the legacy platform callbacks into dev_pm_ops,
@@ -44,19 +44,19 @@ index b2dd8a9..efe6908 100644
  void unregister_earctx_callback(void);
  
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index 201a25c..54eb563 100644
+index edfc005..b7f84b6 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
-@@ -290,6 +290,8 @@ struct earc {
- 	bool tx_reset_hpd;
- 	bool tx_mute;
- 	bool resumed;
+@@ -309,6 +309,8 @@ struct earc {
+ 	bool rx_hpd_low;
+ 	bool rx_hpd_pending;
+ 	struct work_struct rx_hpd_work;
 +	/* earc_platform_complete() reports the cable to the receiver */
 +	bool rx_hpd_after_resume;
  	/* stream ready to read the channel status and audio type */
  	bool stream_stable;
  	bool bch_err;
-@@ -2524,6 +2526,10 @@ static void earc_resume(struct earc *p_earc)
+@@ -2549,6 +2551,10 @@ static void earc_resume(struct earc *p_earc)
  	/* the held flags are earc_mutex's, as at every other enable */
  	mutex_lock(&earc_mutex);
  	earc_clock_enable(p_earc);
@@ -67,7 +67,7 @@ index 201a25c..54eb563 100644
  	mutex_unlock(&earc_mutex);
  
  	if (p_earc->chipinfo->rx_enable) {
-@@ -3818,9 +3824,9 @@ int earc_platform_remove(struct platform_device *pdev)
+@@ -3918,9 +3924,9 @@ int earc_platform_remove(struct platform_device *pdev)
  	return 0;
  }
  
@@ -79,7 +79,7 @@ index 201a25c..54eb563 100644
  
  	if (!p_earc->resumed)
  		earc_resume(p_earc);
-@@ -3828,10 +3834,39 @@ static int earc_platform_resume(struct platform_device *pdev)
+@@ -3929,10 +3935,39 @@ static int earc_platform_resume(struct platform_device *pdev)
  	return 0;
  }
  
@@ -109,9 +109,9 @@ index 201a25c..54eb563 100644
 +	 * hdmitx's own reading: hdmi_tx_ext.c asks tx20 or tx21, whichever is
 +	 * built, and is itself built into the media module whatever hdmitx is
 +	 * configured, as the earcrx callback registration this driver already
-+	 * calls; with no hdmitx started it reads as no cable. Read with no lock
-+	 * of this driver held; earc_hdmitx_hpdst() takes earc_mutex itself, so
-+	 * the receiver's init runs under it, as from the hot-plug callback.
++	 * calls; with no hdmitx started it reads as no cable. Told as hdmitx
++	 * tells it: earc_hdmitx_hpdst() records it and queues rx_hpd_work, which
++	 * sets the receiver up under earc_mutex.
 +	 */
 +	earc_hdmitx_hpdst(get_hpd_state());
 +}
@@ -119,10 +119,10 @@ index 201a25c..54eb563 100644
 +static int __maybe_unused earc_platform_suspend(struct device *dev)
 +{
 +	struct earc *p_earc = dev_get_drvdata(dev);
+ 	unsigned long flags;
  
- 	if (p_earc->chipinfo->rx_enable) {
- 		/* disconnect when suspend: earcrx_5v and the registers are the mutex's */
-@@ -3874,15 +3909,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
+ 	/* from here no hot-plug queues work: see struct earc's suspending */
+@@ -3979,15 +4014,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
  	return 0;
  }
  
