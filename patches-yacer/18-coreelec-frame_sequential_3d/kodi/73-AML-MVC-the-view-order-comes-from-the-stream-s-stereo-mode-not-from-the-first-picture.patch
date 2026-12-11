@@ -22,7 +22,8 @@ The layout is now the player's copy when it has one and the stream's own
 as GetPicture applies it) before that, and a change of it, the first
 picture arriving after SetVideoRect first ran included, applies the view
 order again. The same layout feeds the halves of a side-by-side or
-top-and-bottom film, which had the same hole. The stream's own layout with
+top-and-bottom film and the frame-packed output chosen for one (the
+non-MVC branch), which had the same hole. The stream's own layout with
 Invert is one helper (StreamStereoMode), which GetPicture now uses too, so the
 two cannot disagree.
 
@@ -33,7 +34,7 @@ checked from the log at every start.
 Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
 ---
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
-index 7c33b8d..b6536fb 100644
+index 7c33b8d..bf021f4 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.cpp
 @@ -3761,11 +3761,7 @@ CDVDVideoCodec::VCReturn CAMLCodec::GetPicture(VideoPicture *pVideoPicture)
@@ -117,6 +118,16 @@ index 7c33b8d..b6536fb 100644
            switch (m_guiStereoMode)
            {
              case RenderStereoMode::HARDWAREBASED:
+@@ -4264,7 +4296,8 @@ void CAMLCodec::SetVideoRect(const CRect &SrcRect, const CRect &DestRect)
+         }
+       default:
+         {
+-          const std::string videoStereoMode{m_processInfo.GetVideoStereoMode()};
++          // the layout known before the first picture reaches the player, as for MVC above
++          const std::string& videoStereoMode = stereoLayout;
+           unsigned int mode{MODE_3D_DISABLE};
+ 
+           if (m_guiStereoMode == RenderStereoMode::HARDWAREBASED &&
 diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
 index 1de525e..c02d81a 100644
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/AMLCodec.h
