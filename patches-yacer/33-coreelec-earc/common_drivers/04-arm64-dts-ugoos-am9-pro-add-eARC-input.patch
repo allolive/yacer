@@ -1,0 +1,42 @@
+From: allolive <160342668+allolive@users.noreply.github.com>
+Subject: [PATCH] arm64: dts: ugoos am9 pro: add eARC input
+
+The receiver and its sound card link, enabled. The dtb.xml option for them
+(default on) disables both when set off; shipped enabled, a fresh install's
+dtb.xml, which reads its options from the dtb, reads it as on. No hdmitx_5v
+GPIO: the reference soundbar's GPIOH_6 is UART C RX here.
+
+Signed-off-by: allolive <160342668+allolive@users.noreply.github.com>
+
+diff --git a/arch/arm64/boot/dts/amlogic/s6_s905x5_ugoos_am9_pro.dts b/arch/arm64/boot/dts/amlogic/s6_s905x5_ugoos_am9_pro.dts
+index 5833e2f..7442da9 100644
+--- a/arch/arm64/boot/dts/amlogic/s6_s905x5_ugoos_am9_pro.dts
++++ b/arch/arm64/boot/dts/amlogic/s6_s905x5_ugoos_am9_pro.dts
+@@ -17,3 +17,27 @@
+ 		product_desc = "AM9 Pro";
+ 	};
+ };
++
++/*
++ * eARC input: the HDMI port's pins 14 and 19 reach the SoC's eARC receiver.
++ * Both nodes ship enabled; the eARC input option in dtb.xml (default on)
++ * disables them when set off. The status of the two must always be the same.
++ */
++&earc {
++	status = "okay";
++};
++
++&{/auge_sound} {
++	aml-audio-card,dai-link@7 {
++		status = "okay";
++		mclk-fs = <256>;
++		suffix-name = "alsaPORT-earc";
++		cpu {
++			sound-dai = <&earc>;
++			system-clock-frequency = <12288000>;
++		};
++		codec {
++			sound-dai = <&dummy_codec>;
++		};
++	};
++};

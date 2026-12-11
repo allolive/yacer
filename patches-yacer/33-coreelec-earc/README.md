@@ -1,15 +1,20 @@
 # eARC input on the Ugoos AM9 Pro
 
 The AM9 Pro's HDMI port can receive audio sent back by a TV over eARC: its
-S905X5 has an eARC receiver, which the shipped device tree leaves off. These
-patches let the receiver and its sound card come up, and add a switch in
-dtb.xml (default on) that turns both on. Without an eARC partner the receiver's
+S905X5 has an eARC receiver, which upstream's device tree leaves off. These
+patches let the receiver and its sound card come up and ship both enabled (04),
+and a switch in dtb.xml, earc_receiver (default on), turns both off or on again.
+A fresh install reads its dtb.xml options from the dtb, so it starts on; the
+switch's name is new so that an "off" an earlier test build's migration saved
+under the old name, earc_input, is dropped. Without an eARC partner the receiver's
 discovery times out and nothing else happens; a TV set to eARC then sends its
 audio to the box. Measured with a TV playing: eARC connected, Dolby TrueHD
 (MAT) and Dolby Digital Plus with Atmos captured intact, the TrueHD decoding to
 the same samples as the source.
 
-Probe failures unpublish the receiver (05). After a suspend the receiver attends the
+Probe failures unpublish the receiver (05); a hot-plug callback reads the receiver
+under the lock its removal clears it under, so none queues work after the removal
+has cancelled it. After a suspend the receiver attends the
 cable again (06): once every device has resumed, it takes the hot-plug state hdmitx read
 in its own resume, since the board has no hdmitx_5v pin whose pulse would report it.
 

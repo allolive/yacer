@@ -17,6 +17,10 @@ would leave a tx21-only kernel without it). The driver now hands that state to t
 returned, so hdmitx's reading is the one after this resume, whatever order the two
 devices resume in. A cable that went away during the suspend is reported as gone.
 Boards with the pin keep the pulse. Once per resume, never from a timer or a CEC message.
+The resume marks it under earc_mutex, and .complete reads and clears the mark under it,
+then hands the state on through the hot-plug callback, which takes earc_mutex itself, so
+the receiver's init runs under it as from a real hot-plug; hdmitx's state is read with
+no lock of this driver held.
 
 The driver's suspend and resume move from the legacy platform callbacks into dev_pm_ops,
 for .complete: the platform bus ignores the legacy pair once a driver has dev_pm_ops.
@@ -40,7 +44,7 @@ index b2dd8a9..efe6908 100644
  void unregister_earctx_callback(void);
  
 diff --git a/sound/soc/amlogic/auge/earc.c b/sound/soc/amlogic/auge/earc.c
-index 078889f..c7a8cfa 100644
+index bdc7cc2..56d9063 100644
 --- a/sound/soc/amlogic/auge/earc.c
 +++ b/sound/soc/amlogic/auge/earc.c
 @@ -290,6 +290,8 @@ struct earc {
@@ -52,17 +56,18 @@ index 078889f..c7a8cfa 100644
  	/* stream ready to read the channel status and audio type */
  	bool stream_stable;
  	bool bch_err;
-@@ -2436,6 +2438,9 @@ static void earc_resume(struct earc *p_earc)
- 		/* keep 5v low for 300ms */
- 		gpiod_set_value(p_earc->hdmitx_5v_desc, 0);
- 		schedule_delayed_work(&p_earc->hdmitx_5v_work, msecs_to_jiffies(300));
-+		/* no pin to pulse: see earc_platform_complete() */
-+		if (!p_earc->hdmitx_5v_desc && !IS_ERR_OR_NULL(p_earc->rx_top_map))
-+			p_earc->rx_hpd_after_resume = true;
- 	}
- 	if (!p_earc->chipinfo->tx_enable) {
- 		p_earc->resumed = true;
-@@ -3708,9 +3713,9 @@ int earc_platform_remove(struct platform_device *pdev)
+@@ -2453,6 +2455,10 @@ static void earc_resume(struct earc *p_earc)
+ 	/* the held flags are earc_mutex's, as at every other enable */
+ 	mutex_lock(&earc_mutex);
+ 	earc_clock_enable(p_earc);
++	/* no pin to pulse: see earc_platform_complete() */
++	if (p_earc->chipinfo->rx_enable && !p_earc->hdmitx_5v_desc &&
++	    !IS_ERR_OR_NULL(p_earc->rx_top_map))
++		p_earc->rx_hpd_after_resume = true;
+ 	mutex_unlock(&earc_mutex);
+ 
+ 	if (p_earc->chipinfo->rx_enable) {
+@@ -3745,9 +3751,9 @@ int earc_platform_remove(struct platform_device *pdev)
  	return 0;
  }
  
@@ -74,7 +79,7 @@ index 078889f..c7a8cfa 100644
  
  	if (!p_earc->resumed)
  		earc_resume(p_earc);
-@@ -3718,10 +3723,33 @@ static int earc_platform_resume(struct platform_device *pdev)
+@@ -3755,10 +3761,39 @@ static int earc_platform_resume(struct platform_device *pdev)
  	return 0;
  }
  
@@ -92,15 +97,21 @@ index 078889f..c7a8cfa 100644
  {
 -	struct earc *p_earc = dev_get_drvdata(&pdev->dev);
 +	struct earc *p_earc = dev_get_drvdata(dev);
++	bool report;
 +
-+	if (!p_earc->rx_hpd_after_resume)
-+		return;
++	mutex_lock(&earc_mutex);
++	report = p_earc->rx_hpd_after_resume;
 +	p_earc->rx_hpd_after_resume = false;
++	mutex_unlock(&earc_mutex);
++	if (!report)
++		return;
 +	/*
 +	 * hdmitx's own reading: hdmi_tx_ext.c asks tx20 or tx21, whichever is
 +	 * built, and is itself built into the media module whatever hdmitx is
 +	 * configured, as the earcrx callback registration this driver already
-+	 * calls; with no hdmitx started it reads as no cable
++	 * calls; with no hdmitx started it reads as no cable. Read with no lock
++	 * of this driver held; earc_hdmitx_hpdst() takes earc_mutex itself, so
++	 * the receiver's init runs under it, as from the hot-plug callback.
 +	 */
 +	earc_hdmitx_hpdst(get_hpd_state());
 +}
@@ -111,7 +122,7 @@ index 078889f..c7a8cfa 100644
  
  	if (p_earc->chipinfo->rx_enable) {
  		/* disconnect when suspend */
-@@ -3762,15 +3790,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
+@@ -3799,15 +3834,19 @@ static int earc_platform_suspend(struct platform_device *pdev,
  	return 0;
  }
  
