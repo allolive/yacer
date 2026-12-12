@@ -14,8 +14,8 @@
 # (cargo:host, for the target triple the image is built for), offline.
 
 PKG_NAME="yse"
-PKG_VERSION="29a87e3ae2"
-PKG_SHA256="849a64e70395b2c99f74a18fa85f2809b5025ba16fc77730af12072468204081"
+PKG_VERSION="417154f642"
+PKG_SHA256="6c1afdda7dfd3c4cb11e2b518401a0bc3f858ac8a2d48d37db75c1442ab016e3"
 PKG_LICENSE="GPL-2.0-or-later"
 PKG_SITE="https://github.com/allolive/yse"
 PKG_URL="https://github.com/allolive/yse/releases/download/yse-${PKG_VERSION}/yse-${PKG_VERSION}.tar.xz"
